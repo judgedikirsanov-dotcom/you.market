@@ -357,6 +357,23 @@ console.log("== цены из выдачи: FS.priceFromText и priceVia-раз�
   ok(withPrice.length === 1 && withPrice[0].priceVia === "market", "candidate → priceVia market");
 })();
 
+console.log("== формы слова после числа (строки статуса) ==");
+(function(){
+  var P = function(n){ return FS.plural(n, "поисковик", "поисковика", "поисковиков"); };
+  ok(P(1) === "1 поисковик" && P(2) === "2 поисковика" && P(4) === "4 поисковика", "1 поисковик, 2–4 поисковика");
+  ok(P(5) === "5 поисковиков" && P(11) === "11 поисковиков" && P(21) === "21 поисковик" &&
+     P(112) === "112 поисковиков" && P(0) === "0 поисковиков", "5+, 11–14, 21, 112, 0");
+  ok(FS.plural("3", "страница", "страницы", "страниц") === "3 страницы" &&
+     FS.plural(null, "источник", "источника", "источников") === "0 источников", "строка и null на входе");
+  var many = FS.compareHits([
+    { engine: "yandex", title: "SAVA A7L Carbon Road Bike", url: "https://www.savabike.com/a7l", sourceType: "serp" },
+    { engine: "google", title: "SAVA A7L Carbon Road Bike", url: "https://www.savabike.com/a7l", sourceType: "serp" }
+  ], "sava a7l carbon");
+  var c = many.candidates.filter(function(x){ return x.confirmedBy > 1; })[0];
+  var flag = c && FS.serpCandidateToOffer(c).flags[0];
+  ok(flag === "ссылку независимо показали 2 источника: yandex, google", "флаг карточки: «показали 2 источника: …»", flag);
+})();
+
 console.log("");
 if (failed){ console.log("ПРОВАЛЕНО: " + failed); process.exit(1); }
 console.log("ВСЕ КЛИЕНТСКИЕ ТЕСТЫ ЗЕЛЁНЫЕ (" + passed + " проверок)");

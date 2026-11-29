@@ -50,8 +50,10 @@ if (!FB || typeof FB.collect !== "function") return;
 
 var SITE_ORIGIN = "https://judgedikirsanov-dotcom.github.io/you.market";
 // на странице самого сайта скрипт только объявляет себя: страница узнаёт, что
-// клики по закладке не нужны (для «Шаттла» — «выдачи уйдут сами»)
-if (String(location.origin) === SITE_ORIGIN){
+// клики по закладке не нужны (для «Шаттла» — «выдачи уйдут сами»).
+// Сравниваем начало адреса целиком: location.origin не включает путь /you.market
+var onSite = String(location.href).indexOf(SITE_ORIGIN + "/") === 0;
+if (onSite){
   try {
     var ver = (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "";
     window.postMessage({ fsUserjs: String(ver) }, location.origin);

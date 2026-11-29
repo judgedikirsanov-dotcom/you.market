@@ -262,6 +262,7 @@ function acceptBridgePayload(p, origin){
 // Bing рвёт window.opener, но навигации и BroadcastChannel он не запрещает.
 var RELAY_PAUSE_MS = 900;   // пауза на релее «Шаттла» перед следующим источником
 var relayLost = false;     // вкладка шла с маркером шаттла, а очередь не получила
+var relayLoaded = false;   // эта загрузка страницы — адрес-релей (данные в #fsRelay=…)
 function b64urlToUtf8(s){
   s = s.replace(/-/g, "+").replace(/_/g, "/");
   while (s.length % 4) s += "=";
@@ -299,16 +300,19 @@ function shuttleLost(){
   state.shuttle.lost = true;
   addLog("шаттл: вкладка не получила очередь — остальные источники открой кнопками в панели", "warn");
   state.queue.forEach(function(id){
-    if (state.pastedIds.indexOf(id) < 0 && !(state.autos[id] && state.autos[id].state === "err"))
+    if (!sourceArrived(id) && !(state.autos[id] && state.autos[id].state === "err"))
       state.autos[id] = { state: "err", msg: "шаттл потерял очередь", blocked: true };
   });
   renderChips();
   renderStatus();
-  if (state.searching && passSettled()) finishSearch();
+  // поиск не завершаем сами: оставшиеся источники стали кнопками, и строка
+  // статуса говорит, что делать. Итог соберётся кнопкой «собрать итог» или по
+  // первому отчёту из вкладки, которую пользователь открыл вручную
 }
 function handleRelayHash(){
   var m = /(?:^|&)[?]?fsRelay=([A-Za-z0-9_-]+)/.exec(location.hash.slice(1));
   if (!m) return;
+  relayLoaded = true;   // адрес обработчик вычистит ниже — факт загрузки-релея помним здесь
   var payload = null, srcName = "?";
   try {
     payload = JSON.parse(b64urlToUtf8(m[1]));
@@ -616,7 +620,7 @@ function renderStatus(){
   var lf = state.lastFilter;
   var parts = [];
   if (state.searching){
-    var got = state.queue.filter(function(id){ return state.pastedIds.indexOf(id) >= 0; }).length;
+    var got = state.queue.filter(sourceArrived).length;
     parts.push("ищу <b>" + esc(state.query) + "</b>: пришло " + got + " из " + state.queue.length +
       " источников" + (state.plan && state.plan.layoutFixed ? " (раскладка исправлена: «" + esc(state.plan.layoutFixed) + "»)" : ""));
     if (state.channel === "shuttle") parts.push(shuttleLine());
@@ -1003,14 +1007,25 @@ function grabClipboard(){
 
 // новое данное → пересобрать конвейер
 function onSourceArrived(page){
-  if (page.id && SERP_IDS.indexOf(page.id) >= 0){
+  var known = (SERP_IDS.concat(MARKET_IDS)).indexOf(page.id) >= 0;
+  if (page.id && known){
     if (page.block && !page.items.length){
       // страница-заглушка: не «✓», а честная кнопка «вкладкой» с причиной
       state.autos[page.id] = { state: "err", msg: page.block, blocked: true };
       var i = state.pastedIds.indexOf(page.id);
       if (i >= 0) state.pastedIds.splice(i, 1);
-    } else if (state.pastedIds.indexOf(page.id) < 0){
-      state.pastedIds.push(page.id);
+    } else if (page.items.length){
+      // источник отчитался распознанными результатами. Для площадки это
+      // единственная отметка (её страница в pastedIds не попадает — она не
+      // влияет на лестницу запросов); поисковик — ещё и в pastedIds
+      state.autos[page.id] = { state: "ok", n: page.items.length };
+      if (SERP_IDS.indexOf(page.id) >= 0 && state.pastedIds.indexOf(page.id) < 0)
+        state.pastedIds.push(page.id);
+    } else if (state.autos[page.id] && state.autos[page.id].state === "wait"){
+      // страница дошла, но результатов не распознано: не «жду» навсегда, а
+      // честная кнопка «вкладкой» с причиной
+      state.autos[page.id] = { state: "err", msg: "результаты не распознаны", blocked: true };
+      addLog(esc(engineName(page.id)) + ": страница дошла, результатов не распознано — можно открыть вкладкой", "warn");
     }
   }
   renderChips();
@@ -1028,12 +1043,17 @@ function serpCount(){
   state.pages.forEach(function(p){ if (SERP_IDS.indexOf(p.id) >= 0 && p.items.length) seen[p.id] = 1; });
   return Object.keys(seen).length;
 }
+// источник текущего поиска отчитался: поисковик — его страница в pastedIds,
+// площадка — autos[id] = ok
+function sourceArrived(id){
+  return state.pastedIds.indexOf(id) >= 0 ||
+         !!(state.autos[id] && state.autos[id].state === "ok");
+}
 // все источники текущего прохода либо прислали выдачу, либо честно отказались
 function passSettled(){
   if (!state.queue.length) return true;
   return state.queue.every(function(id){
-    return state.pastedIds.indexOf(id) >= 0 ||
-           !!(state.autos[id] && state.autos[id].state === "err");
+    return sourceArrived(id) || !!(state.autos[id] && state.autos[id].state === "err");
   });
 }
 // поисковики плана (площадки от лестницы не зависят — им всегда рыночный текст)
@@ -1130,7 +1150,7 @@ function stopShuttle(){
 function shuttleLine(){
   var s = state.shuttle;
   var left = state.queue.filter(function(id){
-    return state.pastedIds.indexOf(id) < 0 && !(state.autos[id] && state.autos[id].state === "err");
+    return !sourceArrived(id) && !(state.autos[id] && state.autos[id].state === "err");
   });
   if (s && s.lost) return "«Шаттл» потерял очередь — остальные источники открой кнопками в «технических деталях»";
   if (s && s.done) return "«Шаттл» прошёл все источники";
@@ -1305,7 +1325,7 @@ function runShops(){
     return Promise.resolve([]);
   }
   stage(5, "active");
-  det(5, "спрашиваю " + chosen.length + " магазин(ов) напрямую — запросы идут с твоего IP (CORS открыт)");
+  det(5, "спрашиваю " + FS.plural(chosen.length, "магазин", "магазина", "магазинов") + " напрямую — запросы идут с твоего IP (CORS открыт)");
   var reports = [];
   var seq = Promise.resolve();
   chosen.forEach(function(shop){
@@ -1771,8 +1791,8 @@ function finishSearch(){
   var late = (state.channel === "shuttle" && state.shuttle && !state.shuttle.done) ?
     "шаттл ещё идёт по источникам — закладка на следующей выдаче довезёт остальное, итог пересчитается сам" :
     "поздние окна пересчитают его сами";
-  courier("итог собран из " + srcs + " поисковика(ов); " + late + ". Цены с площадок — кнопки в «технических деталях»");
-  addLog("итог собран: " + srcs + " источника(ов), ИИ-ответов: " + state.aiAnswers.length);
+  courier("итог собран из " + FS.plural(srcs, "поисковика", "поисковиков", "поисковиков") + "; " + late + ". Цены с площадок — кнопки в «технических деталях»");
+  addLog("итог собран: " + FS.plural(srcs, "источник", "источника", "источников") + ", ИИ-ответов: " + state.aiAnswers.length);
   renderChips();
   rerunFinal();
 }
@@ -1876,7 +1896,7 @@ function runAll(){
   $("out").innerHTML = "";
   $("hidbox").hidden = true;
   state.finalized = true; state.searching = false; state.note = "";
-  addLog("разбираю вручную: " + state.pages.length + " страниц(ы), запрос «" + state.query + "»");
+  addLog("разбираю вручную: " + FS.plural(state.pages.length, "страница", "страницы", "страниц") + ", запрос «" + state.query + "»");
   rerunFinal();
 }
 
@@ -2080,6 +2100,9 @@ function checkPageVersion(){
 (function(){
   var h = document.documentElement;
   if (!h.classList.contains("relay-mode")) return;
+  // настоящая загрузка-релей: адрес обработчик уже вычистил (replaceState), но
+  // экран релея должен остаться — «передано» показываем именно на нём
+  if (relayLoaded) return;
   if (/(?:^|&)[?]?fsRelay=/.test(location.hash.slice(1))) return;
   h.classList.remove("relay-mode");
   if (Sh && Sh.load()) addLog("в этой вкладке осталась очередь шаттла — она продолжится со следующего нажатия закладки");

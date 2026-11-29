@@ -546,7 +546,7 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
           }
         }
         if (p.fsWorkerDone === 1){
-          finish("готово — итог собран" + (p.srcs ? " из " + p.srcs + " источника(ов)" : "") +
+          finish("готово — итог собран" + (p.srcs ? " из " + window.FSCore.plural(p.srcs, "источника", "источников", "источников") : "") +
                  " и ждёт на главной странице. Закрываю это окно…");
         }
       };

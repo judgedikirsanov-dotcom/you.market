@@ -543,6 +543,14 @@ function hostOf(u){
   var m = /^https?:\/\/([^\/"']+)/.exec(String(u || ""));
   return m ? m[1].replace(/^www\./, "") : "";
 }
+// число и слово в нужной русской форме: plural(2, "поисковик", "поисковика", "поисковиков")
+// → «2 поисковика»; вместо заглушек вида «поисковика(ов)» в строках статуса
+function plural(n, one, few, many){
+  n = Math.abs(Math.round(Number(n) || 0));
+  var m10 = n % 10, m100 = n % 100;
+  var form = (m10 === 1 && m100 !== 11) ? one : (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) ? few : many;
+  return n + " " + form;
+}
 // ключ совпадения — сам адрес (без схемы, «www.», решётки и слэша в конце):
 // «подтверждено двумя источниками» — это одна и та же ссылка, найденная дважды.
 // Прежний ключ «домен + два первых слова названия» склеивал разные товары
@@ -617,8 +625,8 @@ function serpCandidateToOffer(c){
     title: c.title || "", price: c.price || 0, currency: c.currency || "RUB",
     url: c.url, image: c.img || null, available: true, vendor: null,
     tags: [], verified: false, priceVia: c.priceVia || null,
-    flags: (c.confirmedBy > 1 ? ["ссылку независимо показали " + c.confirmedBy +
-      " источника(ов): " + c.engines.join(", ")] : []),
+    flags: (c.confirmedBy > 1 ? ["ссылку независимо показали " + plural(c.confirmedBy, "источник", "источника", "источников") +
+      ": " + c.engines.join(", ")] : []),
     checkedAt: new Date().toISOString()
   };
 }
@@ -916,7 +924,7 @@ var FSCore = {
   extractJsonLd: extractJsonLd, extractOg: extractOg, priceFromLd: priceFromLd,
   availabilityFromLd: availabilityFromLd,
   // сравнение и конвертация
-  compareHits: compareHits, hostOf: hostOf, keyOf: keyOf, priceFromText: priceFromText,
+  compareHits: compareHits, hostOf: hostOf, keyOf: keyOf, priceFromText: priceFromText, plural: plural,
   detectSource: detectSource, parseBySource: parseBySource,
   serpCandidateToOffer: serpCandidateToOffer, marketCardToOffer: marketCardToOffer,
   productHtmlToOffer: productHtmlToOffer,
