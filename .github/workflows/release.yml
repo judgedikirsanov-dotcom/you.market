@@ -106,12 +106,17 @@ jobs:
         run: node apps/helper/build.js --out helper-dist --smoke --log helper-build.log
         env:
           FS_HELPER_REQUIRE_BROWSER: ${{ matrix.require-browser }}
-      # хвост журнала — в аннотации: причину сбоя видно без входа в GitHub
-      - name: Хвост журнала сборки — в аннотации
+      # причина сбоя — в аннотации (без входа в GitHub); «✗» идёт первой:
+      # GitHub показывает не больше десяти аннотаций шага
+      - name: Причина сбоя сборки — в аннотации
         if: failure()
         shell: bash
         run: |
-          tail -n 25 helper-build.log 2>/dev/null | while IFS= read -r line; do
+          {
+            grep -E '^✗' helper-build.log 2>/dev/null | head -3
+            echo '— хвост журнала:'
+            tail -n 10 helper-build.log 2>/dev/null
+          } | head -10 | while IFS= read -r line; do
             printf '::error::%s\n' "${line:0:240}"
           done || true
       - name: Архив носит ожидаемое имя
@@ -174,10 +179,14 @@ jobs:
             echo "подпись: ключ этой сборки — следующую версию придётся ставить с удалением; свой ключ — apps/helper-android/README.md"
           fi
           node apps/helper-android/build.js --sdk "$HOME/android-sdk" --out helper-android "${ARGS[@]}" --log helper-android-build.log
-      - name: Хвост журнала APK — в аннотации
+      - name: Причина сбоя APK — в аннотации
         if: failure()
         run: |
-          tail -n 25 helper-android-build.log 2>/dev/null | while IFS= read -r line; do
+          {
+            grep -E '^✗' helper-android-build.log 2>/dev/null | head -3
+            echo '— хвост журнала:'
+            tail -n 10 helper-android-build.log 2>/dev/null
+          } | head -10 | while IFS= read -r line; do
             printf '::error::%s\n' "${line:0:240}"
           done || true
       - name: Журнал сборки APK
