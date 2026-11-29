@@ -395,7 +395,8 @@ async function browserTests(){
     eq(R.google.items, 3, "Google: 3 результата");
     const bingHtml = String(R.bing.payload.html || "");
     ok(R.bing.items === 0 && /unusual traffic/.test(bingHtml), "Bing с капчей → 0 результатов, html заглушки ушёл странице",
-       "items=" + R.bing.items + ", html " + bingHtml.length + " знаков, начало: " + bingHtml.slice(0, 120));
+       "items=" + R.bing.items + ", html " + bingHtml.length + " знаков, адрес " + String(R.bing.payload.url || R.bing.url || "") +
+       ", начало: " + bingHtml.slice(0, 110));
     eq([R.ddg.items, /Ничего не найдено/.test(R.ddg.payload.html || "")], [0, true], "DuckDuckGo пустой → 0 результатов, html ушёл странице");
     ok(job1.results.every((x) => FB.validatePayload(x.payload)), "каждый отчёт проходит validatePayload страницы");
     eq(Array.from(new Set(job1.results.map((x) => x.payload.q))), [Q], "запрос узнаётся на каждом источнике");
