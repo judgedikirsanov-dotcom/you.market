@@ -85,8 +85,8 @@ function fail(msg){ console.error("✗ " + msg); process.exit(1); }
 
 // ---- где Android SDK -----------------------------------------------------------------
 const SDK = arg("--sdk", process.env.ANDROID_SDK_ROOT || "");
-if (!SDK || !fs.existsSync(SDK)) fail("задай Android SDK: --sdk ПАПКА или ANDROID_SDK_ROOT (там должны быть platforms/android-34 и build-tools/34.0.0)");
-const BT = path.join(SDK, "build-tools", "34.0.0");
+if (!SDK || !fs.existsSync(SDK)) fail("задай Android SDK: --sdk ПАПКА или ANDROID_SDK_ROOT (там должны быть platforms/android-34 и build-tools/35.0.0)");
+const BT = path.join(SDK, "build-tools", "35.0.0");
 const JAR = path.join(SDK, "platforms", "android-34", "android.jar");
 for (const p of [BT, JAR]) if (!fs.existsSync(p)) fail("в SDK нет " + p);
 

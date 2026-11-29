@@ -291,7 +291,7 @@ async function apkTests(sdk){
     if (r.status !== 0) throw new Error("build.js:\n" + (r.stdout || "") + (r.stderr || ""));
     const apk = path.join(out, "fs-helper-android.apk");
     ok(fs.existsSync(apk) && fs.statSync(apk).size > 50000, "APK собрался (" + Math.round(fs.statSync(apk).size / 1024) + " КБ — без AndroidX, только системные классы)");
-    const bt = path.join(sdk, "build-tools", "34.0.0");
+    const bt = path.join(sdk, "build-tools", "35.0.0");
     const verify = spawnSync(path.join(bt, "apksigner"), ["verify", "--print-certs", apk], { encoding: "utf8" });
     ok(verify.status === 0 && /Signer #1 certificate/.test(verify.stdout), "APK подписан и подпись проходит проверку");
     const badging = spawnSync(path.join(bt, "aapt2"), ["dump", "badging", apk], { encoding: "utf8" });
@@ -299,7 +299,8 @@ async function apkTests(sdk){
     ok(/package: name='io\.github\.judgedikirsanovdotcom\.youmarket'/.test(b), "имя пакета");
     ok(/versionName='3\.3\.0'/.test(b), "versionName = 3.3.0");
     ok(/versionCode='30300'/.test(b), "versionCode = 30300");
-    ok(/sdkVersion:'24'/.test(b) && /targetSdkVersion:'34'/.test(b), "минимальный SDK 24, целевой 34");
+    // bt35 пишет minSdkVersion:'24', более старые aapt2 — sdkVersion:'24'
+    ok(/(sdkVersion|minSdkVersion):'24'/.test(b) && /targetSdkVersion:'34'/.test(b), "минимальный SDK 24, целевой 34");
     for (const p of ["android.permission.INTERNET", "android.permission.FOREGROUND_SERVICE",
       "android.permission.FOREGROUND_SERVICE_DATA_SYNC", "android.permission.POST_NOTIFICATIONS"])
       ok(b.indexOf("uses-permission: name='" + p + "'") >= 0, "разрешение " + p.split(".").pop());

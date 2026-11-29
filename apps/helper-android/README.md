@@ -85,7 +85,7 @@ base64 -w0 youmarket.keystore   # это значение — в секрет AN
 
 ## Сборка из исходников
 
-Нужны Node.js 24 и Android SDK (платформа `android-34`, build-tools `34.0.0`;
+Нужны Node.js 24 и Android SDK (платформа `android-34`, build-tools `35.0.0`;
 JDK не обязателен — на JRE используется компилятор `ecj`, укажите его в
 `FS_ECJ_JAR`):
 
