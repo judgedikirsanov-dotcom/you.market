@@ -15,6 +15,8 @@
 //   fslate=N    (Яндекс) выдача появляется через N мс после загрузки — рисует скрипт
 //   fsdrop=1    соединение обрывается без ответа — сбой сети
 //   fsn=N       сколько результатов на странице (по умолчанию 6)
+//   fsscriptslow=N (капча) скрипт капчи в голове грузится N мс — парсер стоит,
+//                страница дозревает позже, как на медленной сети
 //
 // Опции startFakeNet: hosts — дополнительные имена (тем же сервером), siteDir —
 // папка страницы сайта: тогда хост сайта отдаёт её файлы по настоящему адресу
@@ -140,10 +142,13 @@ function page(host, q, o){
   return "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>" + esc(host) + ": " + esc(q) + "</title></head><body>" + body + "</body></html>";
 }
 
-function blockPage(host, q){
+// страница-заглушка «антибот поисковика». fsscriptslow=N — скрипт капчи в
+// голове грузится N миллисекунд (медленная сеть): парсер стоит на нём, и
+// страница «дозревает» только потом — как настоящая капча на плохом канале
+function blockPage(host, q, slow){
   const yandex = /yandex\.ru$|ya\.ru$/.test(host);
   return "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>Подтверждение</title>" +
-         (yandex ? "" : "<script src='https://www.google.com/recaptcha/api.js'></script>") + "</head><body>" +
+         (yandex ? "" : "<script src='https://www.google.com/recaptcha/api.js" + (slow ? "?fsscriptslow=" + slow : "") + "'></script>") + "</head><body>" +
          (yandex ? "<div class='SmartCaptcha'>Подтвердите, что запросы отправлял человек</div>" :
                   "<h1>Our systems have detected unusual traffic from your computer network</h1><div class='g-recaptcha'></div>") +
          "</body></html>";
@@ -191,9 +196,23 @@ async function startFakeNet(opts){
     const q = u.searchParams.get("text") || u.searchParams.get("q") || u.searchParams.get("query") || u.searchParams.get("SearchText") || "";
     hits.push({ host: host, path: u.pathname + u.search, q: q, at: Date.now() });
     if (u.searchParams.get("fsdrop")){ req.socket.destroy(); return; }   // обрыв соединения — как сбой сети
+    // скрипт капчи — настоящий api.js, то есть скрипт, а не страница: страница
+    // поиска под видом JavaScript (как было раньше) режется ORB Chrome 158+
+    // (ERR_BLOCKED_BY_ORB), и парсер страницы капчи стоит на скрипте в голове.
+    // fsscriptslow=N — держать ответ N мс: медленная сеть, страница дозревает позже
+    if (/google\.com$/.test(host) && u.pathname === "/recaptcha/api.js"){
+      const js = "/* fs fake recaptcha */window.grecaptcha=window.grecaptcha||{render:function(){}};";
+      const slowScript = parseInt(u.searchParams.get("fsscriptslow") || "0", 10) || 0;
+      const out = () => {
+        try { res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-store" }); res.end(js); }
+        catch (e){ /* соединение уже оборвано — например, браузер закрыли */ }
+      };
+      if (slowScript) setTimeout(out, slowScript); else out();
+      return;
+    }
     const send = () => {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(u.searchParams.get("fsblock") ? blockPage(host, q) :
+      res.end(u.searchParams.get("fsblock") ? blockPage(host, q, parseInt(u.searchParams.get("fsscriptslow") || "0", 10) || 0) :
               u.searchParams.get("fsblank") ? "<!doctype html><html><body><h1>Ничего не найдено</h1></body></html>" :
               page(host, q, { n: parseInt(u.searchParams.get("fsn") || "6", 10) || 6,
                               late: parseInt(u.searchParams.get("fslate") || "0", 10) || 0 }));

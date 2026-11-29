@@ -413,6 +413,18 @@ async function browserTests(){
     const L = late.results[0];
     ok(L.state === "ok" && L.items >= 3 && L.loaded === true, "выдача, нарисованная через 0,8 с после загрузки, подобрана", json([L.state, L.items, L.loaded, L.error]));
 
+    // капча, у которой скрипт в голове грузится медленно: парсер стоит на нём,
+    // страница дозревает уже после первых опросов — отчёт должен взять полную
+    // страницу, а не огрызок парсера (так ведёт себя реальная капча на плохом
+    // канале; Chrome 158+ показал ровно этот случай через ORB)
+    const sb = run("slowblock", [src("bing", "&fsblock=1&fsscriptslow=2600")]);
+    await sb.done_promise;
+    const SB = sb.results[0];
+    ok(SB.state === "ok" && SB.items === 0 && /unusual traffic/.test(String(SB.payload.html || "")) &&
+       String(SB.payload.html || "").length > 200,
+       "капча с медленным скриптом в голове — отчёт взял полную страницу, а не огрызок парсера",
+       json([SB.state, SB.items, String(SB.payload.html || "").length, SB.error || ""]));
+
     // пауза между источниками
     h.opts.pause = 400;
     t0 = Date.now();

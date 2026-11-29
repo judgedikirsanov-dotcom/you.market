@@ -519,13 +519,18 @@ async function visitSource(b, sessionId, src, job){
     catch (e){ lastErr = e.message; }
     if (j){
       wd = j.wd;
-      if (!best || score(j.p) > score(best)){ best = j.p; bestUrl = j.url; }
+      const hLen = String(j.p.html || "").length;
+      // страница может дозревать: парсер стоял на скрипте в голове (медленная
+      // сеть, капча), первый опрос взял огрызок — при том же счёте берём более
+      // полный документ, а не первый срез
+      if (!best || score(j.p) > score(best) ||
+          (score(j.p) === score(best) && hLen > String(best.html || "").length)){ best = j.p; bestUrl = j.url; }
       goodSince = (score(best) >= GOOD_ITEMS) ? (goodSince || Date.now()) : 0;
       // после загрузки страница без результатов, которая не меняется (капча,
       // согласие, пустая выдача), — ждать нечего; но выдачу, которую страница
       // дорисовывает чуть позже (изменилась длина html — счётчик заново),
       // ещё успеваем подобрать
-      const len = j.p.items.length ? -1 : String(j.p.html || "").length;
+      const len = j.p.items.length ? -1 : hLen;
       if (loadedAt && score(best) === 0 && len === prevLen){ stillSince = stillSince || Date.now(); }
       else stillSince = 0;
       prevLen = len;

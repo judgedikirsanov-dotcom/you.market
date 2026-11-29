@@ -207,6 +207,7 @@ final class WebCrawler implements HelperCore.Crawler {
         });
         String best = null, bestUrl = "", lastErr = "";
         int bestScore = 0, bestN = 0;
+        long bestHl = -1;
         long goodSince = 0, stillSince = 0, prevLen = -1;
         Boolean wd = null;
         while (System.currentTimeMillis() - t0 < NAV_MS && !job.cancelled) {
@@ -217,16 +218,21 @@ final class WebCrawler implements HelperCore.Crawler {
                     boolean ai = Boolean.TRUE.equals(env.get("ai"));
                     String payload = String.valueOf(env.get("p"));
                     int score = n + (ai ? 2 : 0);
-                    if (best == null || score > bestScore) {
+                    long len = n > 0 ? -1 : (long) num(env.get("hl"), -2);
+                    // страница может дозревать: парсер стоял на скрипте в голове
+                    // (медленная сеть, капча), первый опрос взял огрызок — при том
+                    // же счёте берём более полный документ (как visitSource в
+                    // apps/helper/helper.js; проверено его тестом с fsscriptslow)
+                    if (best == null || score > bestScore || (score == bestScore && len > bestHl)) {
                         best = payload;
                         bestUrl = String.valueOf(env.get("url"));
                         bestScore = score;
                         bestN = n;
+                        bestHl = len;
                     }
                     goodSince = bestScore >= GOOD_ITEMS ? (goodSince != 0 ? goodSince : System.currentTimeMillis()) : 0;
                     // после загрузки страница без результатов, которая не меняется (капча,
                     // согласие, пустая выдача), — ждать нечего
-                    long len = n > 0 ? -1 : (long) num(env.get("hl"), -2);
                     if (loaded && bestScore == 0 && len == prevLen) stillSince = stillSince != 0 ? stillSince : System.currentTimeMillis();
                     else stillSince = 0;
                     prevLen = len;
