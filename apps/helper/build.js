@@ -146,11 +146,13 @@ function run(cmd, args, opts){
 }
 
 // вшить блоб в исполняемый файл. На macOS подпись файла нужно снять до вставки
-// и поставить заново (ad-hoc) после — иначе система не запустит файл
+// и поставить заново (ad-hoc) после — иначе система не запустит файл.
+// Имя сегмента Mach-O — NODE_SEA, как в документации Node: по нему загрузчик
+// ищет блоб; с другим именем файл собирается, но падает при запуске
 function inject(exe, blob, fuse, log){
   if (process.platform === "darwin") removeSignature(exe);
   const args = ["--yes", POSTJECT, exe, "NODE_SEA_BLOB", blob, "--sentinel-fuse", fuse];
-  if (process.platform === "darwin") args.push("--macho-segment-name", "node-sea");
+  if (process.platform === "darwin") args.push("--macho-segment-name", "NODE_SEA");
   log("вшиваю блоб (postject, замок " + fuse.slice(0, 13) + "…)");
   const out = run(npxCommand(), args);
   if (!/Injection done/i.test(out)) fail("postject не сообщил о вставке блоба:\n" + out.trim().slice(-1500));
@@ -172,7 +174,7 @@ function verify(exe, version, fuse){
   if (!buf.includes(Buffer.from(versionNeedle(version), "latin1"))) fail("в " + exe + " нет номера версии " + version);
   const r = spawnSync(exe, ["--version"], { encoding: "utf8", timeout: 60000 });
   if (r.error) fail(exe + " не запускается — " + r.error.message);
-  if (r.status !== 0) fail(exe + " --version — код " + r.status + ": " + String(r.stderr).slice(0, 300));
+  if (r.status !== 0) fail(exe + " --version — код " + r.status + (r.signal ? " (сигнал " + r.signal + ")" : "") + ": " + String(r.stderr).slice(0, 300));
   if (r.stdout.trim() !== version) fail(exe + " --version напечатал «" + r.stdout.trim() + "», а должно быть " + version);
   if (String(r.stderr).trim()) fail(exe + " --version пишет в stderr (должно быть пусто): " + String(r.stderr).trim().slice(0, 300));
   return buf.length;

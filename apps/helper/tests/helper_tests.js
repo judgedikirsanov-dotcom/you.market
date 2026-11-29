@@ -393,7 +393,9 @@ async function browserTests(){
     eq(R.ozon.items, 6, "Ozon: 6 карточек");
     ok(R.ozon.payload.items.every((it) => it.price > 0 && it.priceVia === "market"), "Ozon: цена каждой карточки — из разметки площадки", json(R.ozon.payload.items[0]));
     eq(R.google.items, 3, "Google: 3 результата");
-    eq([R.bing.items, /unusual traffic/.test(R.bing.payload.html || "")], [0, true], "Bing с капчей → 0 результатов, html заглушки ушёл странице");
+    const bingHtml = String(R.bing.payload.html || "");
+    ok(R.bing.items === 0 && /unusual traffic/.test(bingHtml), "Bing с капчей → 0 результатов, html заглушки ушёл странице",
+       "items=" + R.bing.items + ", html " + bingHtml.length + " знаков, начало: " + bingHtml.slice(0, 120));
     eq([R.ddg.items, /Ничего не найдено/.test(R.ddg.payload.html || "")], [0, true], "DuckDuckGo пустой → 0 результатов, html ушёл странице");
     ok(job1.results.every((x) => FB.validatePayload(x.payload)), "каждый отчёт проходит validatePayload страницы");
     eq(Array.from(new Set(job1.results.map((x) => x.payload.q))), [Q], "запрос узнаётся на каждом источнике");
