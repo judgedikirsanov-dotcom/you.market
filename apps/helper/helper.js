@@ -1,0 +1,885 @@
+#!/usr/bin/env node
+// ============================================================================
+// helper.js — локальный помощник you.market (этап 3 дорожной карты, вариант В1).
+//
+// Небольшая программа на Node.js без зависимостей. Живёт на 127.0.0.1 и по
+// запросу страницы сама обходит источники из плана — по одному, с паузами, —
+// в браузере пользователя (Chrome / Edge / Brave / Chromium) с ОТДЕЛЬНЫМ
+// профилем. На каждой странице выполняется та же функция сбора, что и в закладке
+// (FSBridge.collect + buildPayload из apps/web/bridge-lib.js), и отчёт
+// возвращается странице по локальному адресу. Для пользователя поиск выглядит
+// так: нажал «искать» — карточки собрались.
+//
+// Как это устроено:
+//   • браузер запускается с --remote-debugging-port=<фиксированный порт> и
+//     --user-data-dir=<свой профиль>. Не --remote-debugging-pipe и не порт 0:
+//     замерено на Chrome 143, что pipe и нулевой порт выставляют
+//     navigator.webdriver = true, а фиксированный порт — нет. Никаких флагов
+//     автоматизации и никакой подмены отпечатка браузера;
+//   • по CDP (встроенный WebSocket в Node.js) помощник открывает одну вкладку
+//     на поиск, внедряет в неё библиотеки страницы (filter-core.js, core.js,
+//     bridge-lib.js — те же файлы, что подключает сайт) и ходит по адресам
+//     из плана; после каждого адреса опрашивает FSBridge.collect() и забирает
+//     лучший отчёт; между источниками — пауза; после поиска браузер закрывается;
+//   • HTTP API на 127.0.0.1 (см. README): GET /ping, POST /search,
+//     GET /job/<sid>?after=N, POST /cancel. Страница вызывает его со своего
+//     origin — только он (и адреса, добавленные ключом --origin) получает CORS;
+//     заголовок Host — только 127.0.0.1 или localhost;
+//   • в один исполняемый файл собирает apps/helper/build.js (Node SEA): туда
+//     вшиваются библиотеки страницы и номер версии.
+//
+//   node apps/helper/helper.js                          — слушать 127.0.0.1:8765
+//   node apps/helper/helper.js --port 8766 --origin http://127.0.0.1:8000
+//   node apps/helper/helper.js --version
+//
+// Аргументы — в --help; протокол — в README.md.
+// ============================================================================
+"use strict";
+
+const http = require("http");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const net = require("net");
+const vm = require("vm");
+const { spawn, spawnSync } = require("child_process");
+
+// СБОРКА: apps/helper/build.js заменяет маркер между комментариями
+// /*__FS_BUILD__*/ и /*__FS_END__*/ на объект
+//   { version, site, embedded: { "filter-core.js": "…", "core.js": "…", "bridge-lib.js": "…" } }
+// — так в одном исполняемом файле оказываются и номер версии, и библиотеки
+// страницы. При запуске из репозитория маркер остаётся пустым — всё читается
+// с диска (version.json и apps/web).
+const BUILD = /*__FS_BUILD__*/null/*__FS_END__*/;
+
+const HERE = __dirname;
+const WEB_DIR = path.join(HERE, "..", "web");
+const LIB_FILES = ["filter-core.js", "core.js", "bridge-lib.js"];
+
+// сайт-агрегатор: только его origin (плюс --origin) может обращаться к помощнику
+const SITE_ORIGIN = "https://judgedikirsanov-dotcom.github.io";
+const LATEST_URL = "https://github.com/judgedikirsanov-dotcom/you.market/releases/latest/download/latest.json";
+const RELEASES_URL = "https://github.com/judgedikirsanov-dotcom/you.market/releases/latest";
+
+// источники, которые помощнику разрешено обходить (id — как на странице)
+const SOURCE_IDS = ["google", "yandex", "bing", "ddg", "brave", "mojeek", "marginalia", "ozon", "avito", "ali"];
+const SOURCE_NAMES = { google: "Google", yandex: "Яндекс", bing: "Bing", ddg: "DuckDuckGo", brave: "Brave",
+                       mojeek: "Mojeek", marginalia: "Marginalia", ozon: "Ozon", avito: "Avito", ali: "AliExpress" };
+
+const DEFAULT_PORT = 8765;
+const SID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_BODY = 64 * 1024;
+const MAX_SOURCES = 12;
+const JOBS_KEEP = 4;                 // сколько последних поисков помнит помощник
+const JOB_TTL_MS = 10 * 60 * 1000;   // и как долго страницу ещё ждут отчёты
+const START_MS = 20000;              // браузер должен открыть порт отладки
+const NAV_MS = 15000;                // предельное время на один источник
+const AFTER_LOAD_MS = 5000;          // после загрузки ждём появления результатов
+const STILL_MS = 1200;               // …но не дольше, чем страница стоит на месте без результатов
+const SETTLE_MS = 600;               // результатов достаточно — даём договориться странице
+const POLL_MS = 350;
+const GOOD_ITEMS = 3;                // «достаточно» результатов у источника
+const CLOSE_MS = 5000;
+const UPDATE_MS = 4000;
+const UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const time = () => new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+// ---- версия и библиотеки страницы: из сборки или с диска -------------------------
+function readBuild(){
+  if (BUILD) return BUILD;
+  let version = "";
+  try { version = String(JSON.parse(fs.readFileSync(path.join(HERE, "..", "..", "version.json"), "utf8")).version || ""); }
+  catch (e){}
+  return { version: version, site: SITE_ORIGIN, embedded: null };
+}
+const BUILD_INFO = readBuild();
+
+function libSource(name){
+  if (BUILD_INFO.embedded && BUILD_INFO.embedded[name]) return BUILD_INFO.embedded[name];
+  return fs.readFileSync(path.join(WEB_DIR, name), "utf8");
+}
+// скрипт, который внедряется в каждую вкладку до/loading страницы источника:
+// библиотеки сайта в том же порядке, что и в <script> страницы, — в своей
+// области видимости, чтобы не мешать скриптам самого источника
+function injectSource(){
+  return "(function(){" + LIB_FILES.map(libSource).join("\n;\n") + "\n;})();";
+}
+// FSBridge на стороне Node (узнать источник по хосту адреса): библиотека
+// выполняется в пустом контексте без window и module и попадает в контекст
+// как FSBridge — тот же файл, что работает в закладке и в расширении
+let FB = null;
+function bridge(){
+  if (!FB){
+    const ctx = vm.createContext({});
+    vm.runInContext(libSource("bridge-lib.js"), ctx, { filename: "bridge-lib.js" });
+    FB = ctx.FSBridge;
+    if (!FB || typeof FB.detectSrcFromHost !== "function") throw new Error("bridge-lib.js не собрался в FSBridge");
+  }
+  return FB;
+}
+
+function cmpVersion(a, b){
+  const pa = String(a || "").split(".").map(Number), pb = String(b || "").split(".").map(Number);
+  for (let i = 0; i < 3; i++){
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+// ---- аргументы командной строки ------------------------------------------------
+function parseOrigin(s){
+  let u;
+  try { u = new URL(String(s)); } catch (e){ return null; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  if ((u.pathname && u.pathname !== "/") || u.search || u.hash) return null;
+  return u.origin;
+}
+
+function parseArgs(argv){
+  const o = { port: DEFAULT_PORT, host: "127.0.0.1", origins: [], browser: null, browserArgs: [],
+              headless: null, dataDir: null, pause: 1500, quiet: false, noBrowser: false,
+              noUpdate: false, version: false, help: false };
+  for (let i = 0; i < argv.length; i++){
+    const a = argv[i];
+    const val = function(what){
+      if (i + 1 >= argv.length) throw new Error(a + " — не хватает значения (" + what + ")");
+      return argv[++i];
+    };
+    switch (a){
+      case "--port": {
+        const p = parseInt(val("число"), 10);
+        if (!(p >= 1 && p <= 65535)) throw new Error("--port — число от 1 до 65535");
+        o.port = p; break;
+      }
+      case "--host": o.host = val("адрес"); break;
+      case "--origin": {
+        const u = parseOrigin(val("адрес"));
+        if (!u) throw new Error("--origin — адрес вида https://site.example[:порт], без пути");
+        o.origins.push(u); break;
+      }
+      case "--browser": o.browser = val("путь к браузеру"); break;
+      case "--browser-arg": o.browserArgs.push(val("флаг браузера")); break;
+      case "--data-dir": o.dataDir = val("папка"); break;
+      case "--pause": {
+        const p = parseInt(val("число"), 10);
+        if (!(p >= 0 && p <= 60000)) throw new Error("--pause — число миллисекунд от 0 до 60000");
+        o.pause = p; break;
+      }
+      case "--headless": o.headless = true; break;
+      case "--headed": o.headless = false; break;
+      case "--no-browser": o.noBrowser = true; break;
+      case "--no-update": o.noUpdate = true; break;
+      case "--quiet": o.quiet = true; break;
+      case "--version": o.version = true; break;
+      case "--help": case "-h": o.help = true; break;
+      default: throw new Error("неизвестный аргумент «" + a + "» — помощник --help");
+    }
+  }
+  // FS_BROWSER и FS_BROWSER_ARGS — то же, что --browser и --browser-arg
+  // (аргументы через «|»); для тестов и диагностики
+  if (!o.browser && process.env.FS_BROWSER) o.browser = process.env.FS_BROWSER;
+  if (process.env.FS_BROWSER_ARGS)
+    String(process.env.FS_BROWSER_ARGS).split("|").map((s) => s.trim()).filter(Boolean).forEach((s) => o.browserArgs.push(s));
+  if (!["127.0.0.1", "localhost", "::1"].includes(o.host))
+    throw new Error("помощник слушает только локальный адрес (127.0.0.1, localhost, ::1), получено «" + o.host + "»");
+  return o;
+}
+
+const HELP = [
+  "локальный помощник you.market — обходит источники поиска в браузере с отдельным профилем",
+  "  node helper.js                        слушать http://127.0.0.1:" + DEFAULT_PORT + " (страница найдёт его сама)",
+  "  --port N                              другой порт (по умолчанию " + DEFAULT_PORT + ")",
+  "  --origin АДРЕС                        дополнительный origin страницы, которому разрешён доступ",
+  "                                        (например http://127.0.0.1:8000 — для локальной страницы)",
+  "  --browser ПУТЬ                        браузер на Chromium (иначе ищется Chrome, Edge, Brave, Chromium)",
+  "  --browser-arg ФЛАГ                    дополнительный флаг запуска браузера (для диагностики и тестов)",
+  "  --data-dir ПАПКА                      папка данных (профиль браузера живёт в ПАПКА/profile)",
+  "  --pause МС                            пауза между источниками (по умолчанию 1500)",
+  "  --headless | --headed                 без окна браузера / с окном (на Linux без экрана — без окна)",
+  "  --no-browser                          только HTTP, браузер не запускать (тесты)",
+  "  --no-update                           не проверять обновление при старте",
+  "  --quiet                               не писать журнал в консоль",
+  "  --version | --help",
+  "Переменные окружения: FS_BROWSER (как --browser), FS_BROWSER_ARGS (флаги через «|»)."
+].join("\n");
+
+// ---- где что лежит --------------------------------------------------------------
+// папка данных помощника в профиле пользователя; её можно удалить — тогда
+// помощник начнёт с чистым профилем браузера
+function dataDir(env){
+  env = env || process.env;
+  if (process.platform === "win32")
+    return path.join(env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "you-market-helper");
+  if (process.platform === "darwin")
+    return path.join(os.homedir(), "Library", "Application Support", "you-market-helper");
+  return path.join(env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "you-market-helper");
+}
+
+// исполняемый файл по PATH (как which); на Windows — с расширениями из PATHEXT
+function whichSync(name){
+  const dirs = String(process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const exts = process.platform === "win32"
+    ? String(process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean) : [""];
+  for (const d of dirs){
+    for (const x of exts){
+      const p = path.join(d, name + x);
+      try {
+        if (!fs.statSync(p).isFile()) continue;
+        if (process.platform !== "win32") fs.accessSync(p, fs.constants.X_OK);
+        return p;
+      } catch (e){}
+    }
+  }
+  return null;
+}
+
+// браузер на Chromium: --browser / FS_BROWSER → стандартные пути → PATH
+function findBrowser(opts){
+  opts = opts || {};
+  const cands = [];
+  const want = opts.browser || process.env.FS_BROWSER;
+  if (want) cands.push({ name: "браузер из " + (opts.browser ? "--browser" : "FS_BROWSER"), path: want });
+  if (process.platform === "win32"){
+    const pf = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean);
+    pf.forEach((d) => {
+      cands.push({ name: "Google Chrome", path: path.join(d, "Google", "Chrome", "Application", "chrome.exe") });
+      cands.push({ name: "Microsoft Edge", path: path.join(d, "Microsoft", "Edge", "Application", "msedge.exe") });
+    });
+    const la = process.env.LOCALAPPDATA;
+    if (la){
+      cands.push({ name: "Google Chrome", path: path.join(la, "Google", "Chrome", "Application", "chrome.exe") });
+      cands.push({ name: "Brave", path: path.join(la, "BraveSoftware", "Brave-Browser", "Application", "brave.exe") });
+    }
+  } else if (process.platform === "darwin"){
+    cands.push({ name: "Google Chrome", path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+               { name: "Microsoft Edge", path: "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" },
+               { name: "Chromium", path: "/Applications/Chromium.app/Contents/MacOS/Chromium" },
+               { name: "Brave", path: "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" });
+  } else {
+    cands.push({ name: "Google Chrome", path: "/opt/google/chrome/google-chrome" },
+               { name: "Google Chrome", path: "/usr/bin/google-chrome" },
+               { name: "Chromium", path: "/usr/bin/chromium" },
+               { name: "Chromium", path: "/usr/bin/chromium-browser" });
+  }
+  for (const c of cands){
+    try { if (fs.statSync(c.path).isFile()) return c; } catch (e){}
+  }
+  for (const n of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+                   "microsoft-edge", "microsoft-edge-stable", "brave-browser"]){
+    const p = whichSync(n);
+    if (p) return { name: n, path: p };
+  }
+  return null;
+}
+
+// номер версии браузера до первого запуска; это только для /ping и журнала —
+// после первого поиска номер сообщает сам браузер (launchBrowser).
+// Linux и macOS — «браузер --version»; Windows — по имени папки версии рядом с
+// браузером (…\Application\158.0.8127.89\): chrome.exe --version там ничего не
+// печатает, а открывает окно браузера
+function versionOfString(s){
+  const m = /(\d+\.\d+\.\d+\.\d+)/.exec(String(s || ""));
+  return m ? m[1] : "";
+}
+function dirVersion(exe){
+  try {
+    const vers = fs.readdirSync(path.dirname(exe)).map(function(n){ return /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(n); })
+      .filter(Boolean).map(function(m){ return m.slice(1, 5).map(Number); });
+    if (!vers.length) return "";
+    vers.sort(function(a, b){ for (let i = 0; i < 4; i++){ if (a[i] !== b[i]) return a[i] - b[i]; } return 0; });
+    return vers[vers.length - 1].join(".");
+  } catch (e){ return ""; }
+}
+function browserVersion(p){
+  if (process.platform === "win32") return dirVersion(p);
+  try {
+    const r = spawnSync(p, ["--version"], { encoding: "utf8", timeout: 4000, killSignal: "SIGKILL" });
+    return versionOfString(String(r.stdout || "") + String(r.stderr || ""));
+  } catch (e){ return ""; }
+}
+
+// без окна: Linux без экрана (сервер, контейнер) или ключ --headless
+function resolveHeadless(opts){
+  if (opts && opts.headless !== null && opts.headless !== undefined) return !!opts.headless;
+  return process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
+}
+function isRoot(){
+  try { return typeof process.getuid === "function" && process.getuid() === 0; } catch (e){ return false; }
+}
+
+// ---- аргументы запуска браузера --------------------------------------------------
+// Только то, без чего нельзя: порт отладки, отдельный профиль, без первых
+// экранов. Никаких флагов автоматизации — для сайта браузер выглядит как
+// обычный Chrome пользователя. Порядок: флаги, последним — about:blank.
+function browserArgs(o){
+  o = o || {};
+  const a = ["--remote-debugging-port=" + o.port, "--user-data-dir=" + o.profile,
+             "--no-first-run", "--no-default-browser-check"];
+  if (o.headless) a.push("--headless=new", "--disable-gpu", "--window-size=1280,900");
+  if (o.root) a.push("--no-sandbox");
+  if (o.linux) a.push("--disable-dev-shm-usage");
+  // macOS: ключ шифрования печенек — внутри профиля, а не в связке ключей
+  // пользователя; иначе браузер с новым профилем спрашивает пароль связки ключей
+  if (o.darwin) a.push("--use-mock-keychain");
+  if (Array.isArray(o.extra)) o.extra.filter(Boolean).forEach((x) => a.push(x));
+  a.push("about:blank");
+  return a;
+}
+
+// ---- CDP: встроенный WebSocket Node.js -------------------------------------------
+// команды — промисы с таймаутом; события — once(method, sessionId): промис,
+// который разрешается параметрами события, а по таймауту или закрытию — null
+class Cdp {
+  constructor(url){
+    this.url = url; this.ws = null; this.nextId = 0;
+    this.waiters = new Map(); this.hooks = new Set(); this.closed = false; this.onclose = null;
+  }
+  open(){
+    return new Promise((resolve, reject) => {
+      const ws = this.ws = new WebSocket(this.url);
+      const timer = setTimeout(() => reject(new Error("браузер не принял соединение отладки за 10 с")), 10000);
+      ws.onopen = () => { clearTimeout(timer); resolve(); };
+      ws.onerror = () => { clearTimeout(timer); reject(new Error("не удалось подключиться к браузеру по отладочному каналу")); };
+      ws.onmessage = (ev) => this._recv(String(ev.data));
+      ws.onclose = () => this._close();
+    });
+  }
+  _recv(text){
+    let m;
+    try { m = JSON.parse(text); } catch (e){ return; }
+    if (m.id !== undefined){
+      const w = this.waiters.get(m.id);
+      if (!w) return;
+      this.waiters.delete(m.id); clearTimeout(w.timer);
+      if (m.error) w.reject(new Error(w.method + ": " + (m.error.message || JSON.stringify(m.error))));
+      else w.resolve(m.result || {});
+      return;
+    }
+    for (const h of Array.from(this.hooks)){
+      if (h.method === m.method && (!h.sessionId || h.sessionId === m.sessionId)){
+        this.hooks.delete(h); clearTimeout(h.timer); h.resolve(m.params || {});
+      }
+    }
+  }
+  _close(){
+    if (this.closed) return;
+    this.closed = true;
+    for (const w of this.waiters.values()){ clearTimeout(w.timer); w.reject(new Error("браузер закрыл соединение")); }
+    this.waiters.clear();
+    for (const h of this.hooks){ clearTimeout(h.timer); h.resolve(null); }
+    this.hooks.clear();
+    if (this.onclose) this.onclose();
+  }
+  send(method, params, sessionId, timeoutMs){
+    if (this.closed) return Promise.reject(new Error("соединение с браузером закрыто"));
+    return new Promise((resolve, reject) => {
+      const id = ++this.nextId;
+      const msg = { id: id, method: method, params: params || {} };
+      if (sessionId) msg.sessionId = sessionId;
+      const ms = timeoutMs || 30000;
+      const timer = setTimeout(() => {
+        this.waiters.delete(id);
+        reject(new Error(method + ": браузер не ответил за " + Math.round(ms / 1000) + " с"));
+      }, ms);
+      timer.unref();
+      this.waiters.set(id, { resolve: resolve, reject: reject, timer: timer, method: method });
+      try { this.ws.send(JSON.stringify(msg)); }
+      catch (e){ clearTimeout(timer); this.waiters.delete(id); reject(new Error(method + ": не удалось отправить команду — " + e.message)); }
+    });
+  }
+  once(method, sessionId, timeoutMs){
+    return new Promise((resolve) => {
+      const h = { method: method, sessionId: sessionId, resolve: resolve, timer: null };
+      h.timer = setTimeout(() => { this.hooks.delete(h); resolve(null); }, timeoutMs || 1000);
+      h.timer.unref();
+      this.hooks.add(h);
+    });
+  }
+}
+
+// ---- запуск и закрытие браузера --------------------------------------------------
+function freePort(){
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.unref();
+    s.on("error", reject);
+    s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
+function stderrTail(s){
+  const lines = String(s || "").trim().split(/\r?\n/).filter(Boolean);
+  return lines.slice(-3).join(" | ").slice(0, 400);
+}
+function killProc(proc){ try { proc.kill("SIGTERM"); } catch (e){} }
+
+// spec: { path, name, args, profile, headless, log } →
+// { proc, cdp, port, name, version, exited, close() }
+async function launchBrowser(spec){
+  let noSandbox = false;
+  for (let attempt = 1; ; attempt++){
+    const port = await freePort();
+    fs.mkdirSync(spec.profile, { recursive: true });
+    const args = browserArgs({ port: port, profile: spec.profile, headless: spec.headless,
+                               root: isRoot() || noSandbox, linux: process.platform === "linux",
+                               darwin: process.platform === "darwin", extra: spec.args });
+    spec.log("запускаю браузер (" + spec.name + ", " + (spec.headless ? "без окна" : "с окном") + ")");
+    const proc = spawn(spec.path, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: false });
+    let stderr = "";
+    proc.stderr.on("data", (d) => { stderr = (stderr + d.toString("utf8")).slice(-6000); });
+    proc.on("error", (e) => { stderr += "\nне удалось запустить: " + e.message; });
+    const exited = new Promise((resolve) => proc.once("exit", (code, sig) => resolve({ code: code, sig: sig })));
+    let ver = null;
+    const t0 = Date.now();
+    while (Date.now() - t0 < START_MS){
+      if (proc.exitCode !== null || proc.signalCode !== null) break;
+      try {
+        const r = await fetch("http://127.0.0.1:" + port + "/json/version", { signal: AbortSignal.timeout(700) });
+        if (r.ok){ ver = await r.json(); break; }
+      } catch (e){}
+      await sleep(120);
+    }
+    if (!ver){
+      const info = await Promise.race([exited, sleep(300).then(() => null)]);
+      if (!info) killProc(proc);
+      const tail = stderrTail(stderr);
+      // песочница браузера недоступна (контейнер, некоторые серверы): один раз
+      // пробуем без неё — браузер при этом остаётся обычным
+      if (info && !noSandbox && /sandbox|namespace/i.test(tail)){
+        noSandbox = true;
+        spec.log("песочница браузера недоступна в этом окружении — запускаю без неё (--no-sandbox)");
+        continue;
+      }
+      if (info)
+        throw new Error("браузер закрылся при запуске" + (tail ? " — " + tail : "") +
+                        ". Если открыт браузер с профилем помощника, закрой его и нажми «искать» снова");
+      throw new Error("браузер не открыл порт отладки за " + Math.round(START_MS / 1000) + " с" +
+                      (tail ? " — " + tail : ""));
+    }
+    const cdp = new Cdp(ver.webSocketDebuggerUrl);
+    try { await cdp.open(); }
+    catch (e){ killProc(proc); throw e; }
+    const handle = {
+      proc: proc, cdp: cdp, port: port, name: spec.name, version: String(ver.Browser || ""), exited: exited, dead: false,
+      close: async function(){
+        try { await cdp.send("Browser.close", {}, null, 2000); } catch (e){}
+        if (!(await Promise.race([exited, sleep(CLOSE_MS).then(() => null)]))){
+          killProc(proc);
+          await Promise.race([exited, sleep(2000)]);
+        }
+      }
+    };
+    cdp.onclose = () => { handle.dead = true; };
+    return handle;
+  }
+}
+
+// ---- сбор на странице ------------------------------------------------------------
+// та же функция, что в закладке: FSBridge.collect() → buildPayload(); в JSON,
+// потому что CDP возвращает значение как примитив
+const COLLECT_EXPR = "(function(){ try { return JSON.stringify({ ok: 1, url: location.href, wd: navigator.webdriver, " +
+                     "p: window.FSBridge.buildPayload(window.FSBridge.collect()) }); } " +
+                     "catch (e) { return JSON.stringify({ ok: 0, error: String(e && e.message || e) }); } })()";
+
+async function evaluate(cdp, sessionId){
+  const r = await cdp.send("Runtime.evaluate", { expression: COLLECT_EXPR, returnByValue: true }, sessionId, 15000);
+  const v = r.result && r.result.value;
+  if (r.exceptionDetails || typeof v !== "string") throw new Error("страница не ответила на сбор данных");
+  const j = JSON.parse(v);
+  if (!j.ok) throw new Error("сбор на странице: " + j.error);
+  return j;   // { url, p }
+}
+function score(p){
+  return (p.items ? p.items.length : 0) + (p.ai && p.ai.text ? 2 : 0);
+}
+
+// один источник: навигация → ожидание загрузки → опрос collect() → лучший отчёт.
+// Опрос начинается сразу: результаты могут появиться раньше события load, а
+// после load страница может дорисовывать выдачу ещё секунду-две
+async function visitSource(b, sessionId, src, job){
+  const t0 = Date.now(), cdp = b.cdp;
+  let loadedAt = 0;
+  cdp.once("Page.loadEventFired", sessionId, NAV_MS + 5000).then((p) => { if (p) loadedAt = Date.now(); });
+  let nav;
+  try { nav = await cdp.send("Page.navigate", { url: src.url }, sessionId, 20000); }
+  catch (e){
+    if (job.cancelled) return { state: "err", error: "отменено", ms: Date.now() - t0 };
+    if (b.dead) return { state: "err", error: "браузер закрылся", ms: Date.now() - t0 };
+    return { state: "err", error: "навигация: " + e.message, ms: Date.now() - t0 };
+  }
+  if (job.cancelled) return { state: "err", error: "отменено", ms: Date.now() - t0 };
+  if (nav.errorText) return { state: "err", error: "сеть: " + nav.errorText, ms: Date.now() - t0 };
+  let best = null, bestUrl = "", goodSince = 0, lastErr = "";
+  let prevLen = -1, stillSince = 0, wd = null;
+  while (Date.now() - t0 < NAV_MS && !job.cancelled){
+    let j = null;
+    try { j = await evaluate(cdp, sessionId); lastErr = ""; }
+    catch (e){ lastErr = e.message; }
+    if (j){
+      wd = j.wd;
+      if (!best || score(j.p) > score(best)){ best = j.p; bestUrl = j.url; }
+      goodSince = (score(best) >= GOOD_ITEMS) ? (goodSince || Date.now()) : 0;
+      // после загрузки страница без результатов, которая не меняется (капча,
+      // согласие, пустая выдача), — ждать нечего; но выдачу, которую страница
+      // дорисовывает чуть позже (изменилась длина html — счётчик заново),
+      // ещё успеваем подобрать
+      const len = j.p.items.length ? -1 : String(j.p.html || "").length;
+      if (loadedAt && score(best) === 0 && len === prevLen){ stillSince = stillSince || Date.now(); }
+      else stillSince = 0;
+      prevLen = len;
+      if (stillSince && Date.now() - stillSince >= STILL_MS) break;
+    }
+    if (goodSince && Date.now() - goodSince >= SETTLE_MS) break;
+    if (loadedAt && Date.now() - loadedAt > AFTER_LOAD_MS) break;
+    await sleep(POLL_MS);
+  }
+  const ms = Date.now() - t0;
+  if (job.cancelled) return { state: "err", error: "отменено", ms: ms };
+  if (!best) return { state: "err", error: lastErr || "страница не загрузилась за " + Math.round(NAV_MS / 1000) + " с", ms: ms };
+  if (!loadedAt && !score(best))
+    return { state: "err", error: "страница не загрузилась за " + Math.round(NAV_MS / 1000) + " с", ms: ms };
+  return { state: "ok", payload: best, url: bestUrl, items: best.items.length, ms: ms, loaded: !!loadedAt, webdriver: wd };
+}
+
+function describeResult(r){
+  if (r.state === "ok") return r.items + " результатов за " + (r.ms / 1000).toFixed(1) + " с";
+  return "не вышло (" + (r.ms / 1000).toFixed(1) + " с) — " + r.error;
+}
+
+// ---- проверка запроса /search ------------------------------------------------------
+//.sources: [{ id, url }] — адрес обязан принадлежать источнику с этим id
+//(та же таблица хостов, что в bridge-lib.js); не более MAX_SOURCES
+function validateSearch(body){
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { error: "тело запроса — объект JSON" };
+  const sid = String(body.sid == null ? "" : body.sid);
+  if (!SID_RE.test(sid)) return { error: "sid — 1–64 знака [A-Za-z0-9_-]" };
+  const q = String(body.q == null ? "" : body.q).slice(0, 500);
+  if (!Array.isArray(body.sources) || !body.sources.length) return { error: "sources — непустой массив" };
+  if (body.sources.length > MAX_SOURCES) return { error: "источников не больше " + MAX_SOURCES };
+  const sources = [], seen = {};
+  for (const s of body.sources){
+    const id = String((s && s.id) || ""), url = String((s && s.url) || "");
+    if (!SOURCE_IDS.includes(id)) return { error: "источник «" + id + "» помощнику не известен" };
+    if (seen[id]) continue;                       // тот же источник дважды — один раз
+    seen[id] = 1;
+    let u;
+    try { u = new URL(url); } catch (e){ return { error: id + ": адрес не разбирается" }; }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return { error: id + ": адрес не http(s)" };
+    if (u.username || u.password) return { error: id + ": адрес с логином и паролем не принимается" };
+    if (bridge().detectSrcFromHost(u.hostname) !== id)
+      return { error: id + ": адрес не принадлежит этому источнику (" + u.hostname + ")" };
+    sources.push({ id: id, url: u.href.slice(0, 4000) });
+  }
+  if (!sources.length) return { error: "sources — непустой массив" };
+  return { sid: sid, q: q, sources: sources };
+}
+
+// ---- помощник: HTTP API + очередь поисков ------------------------------------------
+function createHelper(opts){
+  opts = Object.assign({ port: DEFAULT_PORT, host: "127.0.0.1", origins: [], browser: null, browserArgs: [],
+                         headless: null, dataDir: null, pause: 1500, quiet: false, noBrowser: false,
+                         noUpdate: false, latestUrl: null }, opts || {});
+  const B = BUILD_INFO;
+  const origins = [B.site].concat(opts.origins).filter(Boolean);
+  const latestUrl = opts.latestUrl || LATEST_URL;
+  const lines = [];
+  const log = function(msg, cls){
+    const s = "[" + time() + "] " + msg;
+    if (!opts.quiet) (cls === "warn" ? console.error : console.log)(s);
+    lines.push({ t: Date.now(), s: s, cls: cls || "" });
+    if (lines.length > 40) lines.shift();
+  };
+  const headless = resolveHeadless(opts);
+  const found = opts.noBrowser ? null : findBrowser(opts);
+  const H = {
+    opts: opts, log: log, headless: headless,
+    browser: found ? { name: found.name, path: found.path, version: browserVersion(found.path) } : null,
+    profileDir: path.join(opts.dataDir || dataDir(), "profile"),
+    inject: null, update: null,
+    jobs: new Map(), order: [], current: null, chain: Promise.resolve(),
+    server: null, port: null, listening: false, startedAt: 0, lines: lines,
+    start: start, stop: stop, startJob: startJob, cancelJob: cancelJob, ping: ping, jobView: jobView
+  };
+
+  function hostOk(h){
+    return h === "127.0.0.1:" + H.port || h === "localhost:" + H.port || h === "[::1]:" + H.port;
+  }
+  function sourceName(id){ return SOURCE_NAMES[id] || id; }
+
+  // отчёты источников, до которых поиск не дошёл (отмена, браузер закрылся)
+  function failRest(job){
+    const why = job.cancelled ? "отменено" : (job.error ? "помощник: " + job.error : "источник не обработан");
+    for (const s of job.sources){
+      if (!job.results.some((r) => r.id === s.id)){
+        job.seq++;
+        job.results.push({ seq: job.seq, id: s.id, state: "err", error: why, ms: 0 });
+        job.failed++;
+      }
+    }
+  }
+  function pushResult(job, id, r){
+    job.seq++;
+    r.seq = job.seq; r.id = id;
+    job.results.push(r);
+    if (r.state === "ok") job.done++; else job.failed++;
+  }
+  // пауза между источниками — с небольшой непостоянной добавкой, чтобы заходы
+  // не шли строго по расписанию; отмена прерывает паузу
+  async function pause(job){
+    let ms = H.opts.pause + (H.opts.pause ? Math.floor(Math.random() * 600) : 0);
+    while (ms > 0 && !job.cancelled){ await sleep(Math.min(200, ms)); ms -= 200; }
+  }
+  function summarize(job){
+    return "отчётов " + job.done + ", ошибок " + job.failed + " из " + job.sources.length;
+  }
+
+  async function runJob(job){
+    const t0 = Date.now();
+    let b = null, targetId = null;
+    try {
+      if (!H.browser) throw new Error("не найден браузер на Chromium (Chrome, Edge, Brave, Chromium)");
+      b = job.browser = await launchBrowser({ path: H.browser.path, name: H.browser.name, args: H.opts.browserArgs,
+                                              profile: H.profileDir, headless: H.headless, log: log });
+      H.browser.version = b.version.replace(/^[^0-9]*/, "") || H.browser.version;
+      if (job.cancelled) throw new Error("отменено");
+      const cdp = b.cdp;
+      targetId = (await cdp.send("Target.createTarget", { url: "about:blank" }, null, 15000)).targetId;
+      const sid = job.sessionId = (await cdp.send("Target.attachToTarget", { targetId: targetId, flatten: true }, null, 15000)).sessionId;
+      await cdp.send("Page.enable", {}, sid);
+      await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: H.inject }, sid);
+      log("поиск " + job.sid + ": обхожу " + job.sources.map((s) => sourceName(s.id)).join(" → "));
+      for (let i = 0; i < job.sources.length; i++){
+        const src = job.sources[i];
+        if (job.cancelled) break;
+        job.current = src.id;
+        const r = await visitSource(b, sid, src, job);
+        log("  " + sourceName(src.id) + ": " + describeResult(r));
+        // самопроверка: поисковики не должны видеть в помощнике автоматику
+        if (i === 0 && typeof r.webdriver === "boolean")
+          log(r.webdriver ? "браузер для сайтов выглядит как автоматизация (navigator.webdriver = true)" :
+                            "браузер для сайтов выглядит как обычный (navigator.webdriver = false)", r.webdriver ? "warn" : "");
+        if (r.state === "err") r.error = r.error.slice(0, 200);
+        pushResult(job, src.id, r);
+        // браузер закрыли снаружи (пользователь, система) — остальные источники не обойти
+        if (b.dead) throw new Error("браузер закрылся во время поиска — нажмите «искать» ещё раз");
+        if (i < job.sources.length - 1 && !job.cancelled) await pause(job);
+      }
+    } catch (e){
+      job.error = String(e && e.message || e).slice(0, 300);
+      log("поиск " + job.sid + ": остановлен — " + job.error, "warn");
+    } finally {
+      if (targetId && b && !b.cdp.closed){ try { await b.cdp.send("Target.closeTarget", { targetId: targetId }, null, 2000); } catch (e){} }
+      if (b) await b.close();
+      job.browser = null; job.sessionId = ""; job.current = "";
+      failRest(job);
+      job.running = false; job.finished = Date.now();
+      log("поиск " + job.sid + " завершён за " + ((Date.now() - t0) / 1000).toFixed(1) + " с: " + summarize(job));
+    }
+    return job;
+  }
+
+  function cancelJob(job, why){
+    if (!job || job.cancelled) return;
+    job.cancelled = true; job.why = why || "";
+    // браузер закрываем сразу: страница текущего источника больше не нужна
+    if (job.browser){ try { killProc(job.browser.proc); } catch (e){} }
+  }
+  function startJob(body){
+    sweep();
+    const old = H.jobs.get(body.sid);
+    if (old) return old;                        // тот же поиск прислали повторно — не перезапускаем
+    const job = { sid: body.sid, q: body.q, sources: body.sources, seq: 0, results: [], done: 0, failed: 0,
+                  running: true, finished: 0, current: "", cancelled: false, why: "", error: "",
+                  created: Date.now(), browser: null, sessionId: "", done_promise: null };
+    H.jobs.set(job.sid, job); H.order.push(job.sid);
+    if (H.current && H.current.running) cancelJob(H.current, "заменён новым поиском");
+    H.current = job;
+    job.done_promise = H.chain.then(() => runJob(job));
+    H.chain = job.done_promise.catch(() => {});
+    while (H.order.length > JOBS_KEEP) H.jobs.delete(H.order.shift());
+    return job;
+  }
+  // старые завершённые поиски никто уже не читает
+  function sweep(){
+    for (const sid of H.order.slice()){
+      const j = H.jobs.get(sid);
+      if (j && !j.running && j.finished && Date.now() - j.finished > JOB_TTL_MS){ H.jobs.delete(sid); H.order.splice(H.order.indexOf(sid), 1); }
+    }
+  }
+  function jobView(job, after){
+    sweep();
+    if (!H.jobs.has(job.sid)) return null;
+    return { sid: job.sid, running: job.running, total: job.sources.length, done: job.done, failed: job.failed,
+             finished: !!job.finished, current: job.current,
+             results: job.results.filter((r) => r.seq > (after || 0)) };
+  }
+  function ping(){
+    return { fsHelper: true, v: B.version, port: H.port,
+             browser: H.browser ? { ok: true, name: H.browser.name, version: H.browser.version || null } :
+                       { ok: false, error: "не найден браузер на Chromium (Chrome, Edge, Brave, Chromium)" },
+             running: !!(H.current && H.current.running), update: H.update };
+  }
+
+  // ---- запросы -------------------------------------------------------------------
+  function humanPage(){
+    const p = ping();
+    const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const rows = lines.slice(-12).map((l) => "<div class='" + (l.cls || "") + "'>" + esc(l.s) + "</div>").join("");
+    return "<!doctype html><html lang='ru'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>" +
+      "<meta http-equiv='refresh' content='5'><title>you.market — локальный помощник</title><style>" +
+      "body{font:16px/1.5 system-ui,sans-serif;color:#222;background:#f3f3f3;margin:0;padding:24px;max-width:640px}" +
+      "h1{font-size:20px;margin:0 0 8px}.card{background:#fff;border:1px solid #ddd;border-radius:10px;padding:16px 18px;margin-bottom:12px}" +
+      ".warn{color:#a60}.muted{color:#777}code{background:#eee;padding:1px 5px;border-radius:4px}</style></head><body>" +
+      "<h1>you.market — локальный помощник работает</h1>" +
+      "<div class='card'>Версия <b>" + esc(p.v || "разработка") + "</b> · адрес <code>http://127.0.0.1:" + H.port + "</code><br>" +
+      "Браузер: " + (p.browser.ok ? esc(p.browser.name) + (p.browser.version ? " " + esc(p.browser.version) : "") : "<span class='warn'>" + esc(p.browser.error) + "</span>") + "<br>" +
+      "Сейчас: " + (p.running ? "идёт поиск (" + esc(H.current ? H.current.current : "") + ")" : "ожидаю запрос со страницы") + "<br>" +
+      (p.update ? "<span class='warn'>Вышла версия помощника " + esc(p.update.version) + " — <a href='" + RELEASES_URL + "'>скачать</a></span><br>" : "") +
+      "<span class='muted'>Оставь это окно открытым (можно свернуть): страница сама найдёт помощника. Остановка — закрыть окно консоли помощника или Ctrl+C.</span></div>" +
+      "<div class='card muted' style='font-size:13px;line-height:1.45'>" + (rows || "журнал пуст") + "</div>" +
+      "</body></html>";
+  }
+
+  async function checkUpdate(){
+    if (opts.noUpdate || !B.version) return;
+    try {
+      const r = await fetch(latestUrl, { signal: AbortSignal.timeout(UPDATE_MS), redirect: "follow" });
+      if (!r.ok) return;
+      const j = await r.json();
+      const v = j && j.helper && j.helper.version ? String(j.helper.version) : "";
+      if (v && cmpVersion(v, B.version) > 0){
+        H.update = { version: v, url: RELEASES_URL };
+        log("вышла версия помощника " + v + " (у вас " + B.version + ") — скачать: " + RELEASES_URL, "warn");
+      }
+    } catch (e){ /* сети нет — проверим в следующий раз */ }
+  }
+
+  const server = H.server = http.createServer((req, res) => {
+    const origin = req.headers.origin || "";
+    const cors = origins.includes(origin);
+    let u;
+    try { u = new URL(req.url, "http://" + (req.headers.host || "127.0.0.1")); } catch (e){ u = new URL("http://127.0.0.1/"); }
+    const reply = function(code, obj){
+      const text = typeof obj === "string" ? obj : JSON.stringify(obj);
+      const h = { "Content-Type": typeof obj === "string" ? "text/html; charset=utf-8" : "application/json; charset=utf-8",
+                  "Content-Length": Buffer.byteLength(text), "Cache-Control": "no-store" };
+      if (cors){ h["Access-Control-Allow-Origin"] = origin; h["Vary"] = "Origin"; }
+      res.writeHead(code, h);
+      res.end(text);
+    };
+    // имя хоста — только петля: защита от подмены DNS (страница в чужом домене
+    // не сможет обратиться к помощнику, даже если он отвечает на 127.0.0.1)
+    if (!hostOk(req.headers.host || "")) return reply(403, { error: "Host должен быть 127.0.0.1 или localhost" });
+    if (req.method === "OPTIONS"){
+      if (!cors) return reply(403, { error: "origin не разрешён" });
+      res.writeHead(204, { "Access-Control-Allow-Origin": origin, "Vary": "Origin", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                           "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600" });
+      return res.end();
+    }
+    if (req.method === "GET"){
+      if (origin && !cors) return reply(403, { error: "origin не разрешён" });
+      if (u.pathname === "/ping") return reply(200, ping());
+      if (u.pathname === "/") return reply(200, humanPage());
+      const m = /^\/job\/([A-Za-z0-9_-]{1,64})$/.exec(u.pathname);
+      if (m){
+        const job = H.jobs.get(m[1]);
+        const view = job ? jobView(job, parseInt(u.searchParams.get("after") || "0", 10) || 0) : null;
+        if (!view) return reply(404, { error: "поиск не найден — помощник, возможно, перезапускался" });
+        return reply(200, view);
+      }
+      return reply(404, { error: "нет такого адреса" });
+    }
+    if (req.method === "POST"){
+      if (!cors) return reply(403, { error: "origin не разрешён" });
+      // только JSON: «простой» запрос из чужой вкладки без предзапроса не пройдёт
+      if (!/^application\/json\b/i.test(String(req.headers["content-type"] || ""))) return reply(415, { error: "нужен Content-Type: application/json" });
+      let body = "";
+      let over = false;
+      req.on("data", (d) => {
+        body += d;
+        // слишком большое тело: отвечаем и остальное просто вычитываем, чтобы
+        // клиент получил ответ, а не обрыв соединения
+        if (body.length > MAX_BODY && !over){ over = true; reply(413, { error: "тело запроса больше 64 КБ" }); req.resume(); }
+      });
+      req.on("error", () => {});
+      req.on("end", () => {
+        if (over) return;
+        let j;
+        try { j = JSON.parse(body); } catch (e){ return reply(400, { error: "тело — не JSON" }); }
+        if (u.pathname === "/search"){
+          const v = validateSearch(j);
+          if (v.error) return reply(400, v);
+          const job = startJob(v);
+          return reply(202, { sid: job.sid, accepted: true, total: job.sources.length });
+        }
+        if (u.pathname === "/cancel"){
+          const job = H.jobs.get(String((j && j.sid) || ""));
+          if (job) cancelJob(job, "отменён страницей");
+          return reply(200, { cancelled: !!job });
+        }
+        return reply(404, { error: "нет такого адреса" });
+      });
+      return;
+    }
+    reply(405, { error: "метод не поддерживается" });
+  });
+
+  let updater = null;
+  async function start(){
+    H.inject = injectSource();
+    if (!opts.noBrowser && !H.browser) log("браузер на Chromium не найден — поиск через помощник невозможен (установи Chrome, Edge, Brave или Chromium)", "warn");
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(opts.port, opts.host, () => { server.removeListener("error", reject); resolve(); });
+    });
+    H.port = server.address().port;
+    H.listening = true;
+    H.startedAt = Date.now();
+    // проверка обновления — сразу и дальше раз в несколько часов; адрес манифеста
+    // можно подменить (opts.latestUrl) — только для тестов
+    if (!opts.noUpdate && B.version){ updater = setInterval(() => { checkUpdate(); }, UPDATE_EVERY_MS); if (updater) updater.unref(); }
+    H.updateChecked = checkUpdate();
+  }
+  async function stop(){
+    if (H.current && H.current.running) cancelJob(H.current, "помощник останавливается");
+    if (updater){ clearInterval(updater); updater = null; }
+    await H.chain.catch(() => {});
+    await new Promise((resolve) => { if (H.listening) server.close(() => resolve()); else resolve(); });
+    H.listening = false;
+  }
+  return H;
+}
+
+async function main(){
+  let opts;
+  try { opts = parseArgs(process.argv.slice(2)); }
+  catch (e){ console.error("✗ " + e.message); process.exit(2); }
+  if (opts.version){ console.log(BUILD_INFO.version || "разработка (номер версии не задан)"); return; }
+  if (opts.help){ console.log(HELP); return; }
+  const H = createHelper(opts);
+  try { await H.start(); }
+  catch (e){
+    console.error("✗ не удалось слушать " + opts.host + ":" + opts.port + " — " + e.message +
+                  (e.code === "EADDRINUSE" ? " (помощник уже запущен?)" : ""));
+    process.exit(1);
+  }
+  H.log("помощник you.market " + (BUILD_INFO.version || "dev") + " слушает http://" + opts.host + ":" + H.port +
+        " — оставь это окно открытым (можно свернуть) и нажми «искать» на странице; остановка — Ctrl+C");
+  if (H.browser) H.log("браузер: " + H.browser.name + (H.browser.version ? " " + H.browser.version : "") + " — отдельный профиль: " + H.profileDir);
+  const bye = () => { H.stop().then(() => process.exit(0)); };
+  process.on("SIGINT", bye);
+  process.on("SIGTERM", bye);
+  process.on("SIGHUP", bye);
+}
+
+if (require.main === module) main();
+
+module.exports = { createHelper: createHelper, parseArgs: parseArgs, parseOrigin: parseOrigin, findBrowser: findBrowser,
+                   browserArgs: browserArgs, browserVersion: browserVersion, dirVersion: dirVersion, dataDir: dataDir, whichSync: whichSync,
+                   resolveHeadless: resolveHeadless, validateSearch: validateSearch, cmpVersion: cmpVersion,
+                   launchBrowser: launchBrowser, visitSource: visitSource, evaluate: evaluate, score: score,
+                   injectSource: injectSource, Cdp: Cdp, BUILD_INFO: BUILD_INFO, SOURCE_IDS: SOURCE_IDS,
+                   SOURCE_NAMES: SOURCE_NAMES, SITE_ORIGIN: SITE_ORIGIN, LATEST_URL: LATEST_URL, RELEASES_URL: RELEASES_URL,
+                   LIB_FILES: LIB_FILES, HELP: HELP };

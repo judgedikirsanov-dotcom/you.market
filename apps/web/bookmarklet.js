@@ -1,13 +1,15 @@
 // ============================================================================
 // bridge-lib.js — единая библиотека «скрипт-моста» честного поиска товаров.
 //
-// Работает в трёх ролях из ОДНОГО исходника (без расползания копий):
+// Работает в четырёх ролях из ОДНОГО исходника (без расползания копий):
 //   • на сайте агрегатора: window.FSBridge — приём/валидация payload'ов;
 //   • в пользовательском скрипте (Violentmonkey/Tampermonkey): подключается
 //     через @require — авто-отчёт вкладки + кнопка/Alt+S;
 //   • в букмарклете: целиком инлайнится скриптом build_bookmarklet.js
 //     (CSP страницы букмарклет не запрещает, но внешние <script src> — да,
-//     поэтому код букмарклета самодостаточен).
+//     поэтому код букмарклета самодостаточен);
+//   • в расширении-мосте: та же копия лежит в apps/ext/bridge-lib.js (её
+//     сверяют tools/check_versions.js) и собирает выдачу в СВОИХ вкладках.
 //
 // Философия: мы не конкуренты поисковикам, мы их продвинутые пользователи.
 // Всё выполняется В БРАУЗЕРЕ ПОЛЬЗОВАТЕЛЯ от его лица: его IP, его куки,
@@ -470,11 +472,10 @@ function legacyCopy(text){
 // приём на стороне агрегатора: валидация payload'а (сам парсинг делает app.js)
 // ----------------------------------------------------------------------------
 function validatePayload(p){
-  return !!(p && p.fsBridge === 1 && p.src && detectSrcFromHostHostAlias(p.src) &&
-            (Array.isArray(p.items) || typeof p.html === "string"));
+  return !!(p && p.fsBridge === 1 && p.src && isKnownSrc(p.src) && (Array.isArray(p.items) || typeof p.html === "string"));
 }
-function detectSrcFromHostHostAlias(src){
-  // src в payload — id источника: 7 поисковиков или маркетплейс с ценами
+// src в payload — id источника: 7 поисковиков или маркетплейс с ценами
+function isKnownSrc(src){
   return /^(google|yandex|bing|ddg|brave|mojeek|marginalia|ozon|avito|ali)$/.test(String(src));
 }
 

@@ -18,10 +18,32 @@ jobs:
       - run: node apps/web/tests/planner_tests.js
       - run: node apps/web/tests/shuttle_tests.js
       - run: node tools/test_bridge_lib.js
+      # расширение-мост: фон на фальшивом chrome (без браузера); манифесты против
+      # списка адресов сверяет check_versions.js ниже
+      - run: node apps/ext/tests/bg_tests.js
       # сборка и версии: закладка собрана, номер один во всех частях
       - run: node tools/build_bookmarklet.js --check
       - run: node tools/check_versions.js
-      # выпуск (шаг 5): папка dist/ собирается, воспроизводится и описывается
+      # сквозной проход расширения в настоящем Chromium: поиск со страницы без
+      # кликов, чужие вкладки не трогает, вкладка переживает засыпание фона
+      - run: node apps/ext/tests/ext_e2e.js
+        env:
+          FS_EXT_REQUIRE_BROWSER: "1"
+      # помощник (этап 3): HTTP API, настоящий обход источников в Chromium
+      # (на машине сборки есть Chrome), сборщик одного исполняемого файла (шаг 6)
+      # и проверка готового файла — в том числе настоящим обходом источников
+      - run: node apps/helper/tests/helper_tests.js
+        env:
+          FS_HELPER_REQUIRE_BROWSER: "1"
+      - run: node apps/helper/tests/build_tests.js
+      - run: node apps/helper/build.js --out helper-build --smoke
+        env:
+          FS_HELPER_REQUIRE_BROWSER: "1"
+      # выпуск (шаги 5 и 6): папка dist/ собирается, воспроизводится и описывается
+      # заметками. Архив помощника этой системы (helper-build) в неё не
+      # подставляется: помощник входит в выпуск всеми тремя системами сразу
+      # (сценарий release), а с одним архивом сборщик выпуска отказывает —
+      # правила приёма архивов проверяют tools/test_release_dist.js
       - run: node tools/test_release_dist.js
       - run: node tools/make_release_dist.js
       - run: node tools/make_release_dist.js --check

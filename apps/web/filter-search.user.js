@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Честный фильтр выдачи — скрипт-мост (Firefox/Chrome, тихий)
 // @namespace    fs-bridge
-// @version      3.1.0
+// @version      3.2.0
 // @description  Авто-режим ТОЛЬКО для вкладок, открытых сайтом агрегатора (маркер &fsx=1 в адресе или наш referrer): вкладка парсит выдачу (включая ИИ-ответ: Google AI Overview, Яндекс Нейро, Bing Copilot, Brave AI и цены маркетплейсов), отдаёт её агрегатору через страницу-релей и — во «Шаттле» — сама идёт к следующему источнику. Твои обычные поиски из адресной строки скрипт НЕ трогает — на чужих вкладках лишь маленькая кнопка «📨 в фильтр» и Alt+S для добровольной отправки. Расширение не нужно.
 // @author       filter-search
 // @match        https://www.google.com/search*
@@ -22,8 +22,8 @@
 // @run-at       document-idle
 // @noframes
 // @grant        none
-// @require      https://judgedikirsanov-dotcom.github.io/you.market/bridge-lib.js?v=3.1.0
-// @require      https://judgedikirsanov-dotcom.github.io/you.market/core.js?v=3.1.0
+// @require      https://judgedikirsanov-dotcom.github.io/you.market/bridge-lib.js?v=3.2.0
+// @require      https://judgedikirsanov-dotcom.github.io/you.market/core.js?v=3.2.0
 // @updateURL    https://judgedikirsanov-dotcom.github.io/you.market/filter-search.user.js
 // @downloadURL  https://judgedikirsanov-dotcom.github.io/you.market/filter-search.user.js
 // ==/UserScript==

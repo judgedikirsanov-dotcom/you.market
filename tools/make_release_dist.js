@@ -1,18 +1,31 @@
 // ============================================================================
 // make_release_dist.js — сборщик папки выпуска dist/: архив расширения,
-// пользовательский скрипт, суммы SHA-256 и манифест latest.json.
+// пользовательский скрипт, архивы помощника для трёх систем, суммы SHA-256 и
+// манифест latest.json.
 //
-//   node tools/make_release_dist.js              — собрать в dist/
-//   node tools/make_release_dist.js --out ПАПКА  — собрать в другую папку
-//   node tools/make_release_dist.js --check      — ничего не писать: собрать
+//   node tools/make_release_dist.js                      — собрать в dist/
+//   node tools/make_release_dist.js --out ПАПКА          — собрать в другую папку
+//   node tools/make_release_dist.js --helper-dir ПАПКА   — где лежат архивы помощника
+//        (по умолчанию apps/helper/build/; папки нет — архивы помощника не входят)
+//   node tools/make_release_dist.js --require-helper     — без трёх архивов помощника
+//        выпуск не собирается (код 1)
+//   node tools/make_release_dist.js --check …            — ничего не писать: собрать
 //        в памяти и сравнить с папкой; расхождение → код 1
 //
-// Архив собирается здесь же, без внешнего zip: записи без сжатия и с одной
-// датой у всех файлов, поэтому байты архива зависят только от содержимого.
+// Архив расширения собирается здесь же, без внешнего zip: записи без сжатия и с
+// одной датой у всех файлов, поэтому байты архива зависят только от содержимого.
 // Повторная сборка на другой машине или в другой версии Node даёт тот же
 // файл: суммы из релиза можно проверить, пересобрав выпуск из исходников.
 // Файлы расширения лежат в корне архива — распакованную папку браузер
 // принимает как есть («Загрузить распакованное»).
+//
+// Архивы помощника (шаг 6) собирает apps/helper/build.js на трёх машинах
+// сборки — Windows, macOS, Linux — и приносит сценарий release. Здесь они
+// проверяются: состав архива, номер версии в build-info.json и в самом
+// исполняемом файле, право запуска, — чтобы в выпуск не попал устаревший или
+// чужой файл. Эти архивы пересборкой не воспроизводятся (исполняемый файл
+// зависит от сборки Node на машине сборки) — их проверяют по SHA256SUMS.txt
+// и аттестату.
 //
 // Сборка не начинается, если версии в репозитории не согласованы
 // (tools/check_versions.js): в выпуск не может попасть файл со старым номером.
@@ -20,6 +33,7 @@
 // ============================================================================
 const fs = require("fs");
 const path = require("path");
+const zlib = require("zlib");
 const crypto = require("crypto");
 const versions = require("./versions");
 const checkVersions = require("./check_versions");
@@ -38,8 +52,24 @@ const SUMS = "SHA256SUMS.txt";
 const LATEST = "latest.json";
 // минимальная версия страницы, которая понимает формат данных с этим номером
 // (поле format в version.json; номер 1 существует с версии 3.0.0, когда поле
-// и появилось). Страница старше этой версии манифест не поймёт.
+// и появилось). Страница старее этой версии манифест не поймёт.
 const FORMAT_MIN_PAGE = { 1: "3.0.0" };
+
+// архивы помощника: по одному на систему сборки; порядок фиксированный
+const HELPER_DIR = path.join(ROOT, "apps", "helper", "build");
+const HELPER_ZIPS = ["fs-helper-windows-x64.zip", "fs-helper-macos-arm64.zip", "fs-helper-linux-x64.zip"];
+const HELPER_EXE = { "fs-helper-windows-x64.zip": "you-market-helper.exe",
+                     "fs-helper-macos-arm64.zip": "you-market-helper",
+                     "fs-helper-linux-x64.zip": "you-market-helper" };
+// состав архива помощника — тот же, что кладёт apps/helper/build.js (по алфавиту)
+function helperFiles(name){
+  return ["LICENSE-nodejs.txt", "README.txt", "build-info.json", HELPER_EXE[name]];
+}
+// строка, по которой в исполняемом файле помощника узнаётся номер версии
+// (совпадает с versionNeedle в apps/helper/build.js)
+const helperNeedle = (v) => '"name":"you-market-helper","version":"' + v + '"';
+// страница с каналом помощника (понимает /search и /job на 127.0.0.1) — с 3.2.0
+const HELPER_MIN_PAGE = "3.2.0";
 
 // ZIP-запись без сжатия. Дата у всех файлов одна — 1980-01-01 00:00 (самая
 // ранняя допустимая в формате): часы сборки на архив не влияют.
@@ -114,12 +144,90 @@ function zipStored(files){
   return Buffer.concat(local.concat([cd, eocd]));
 }
 
+// чтение ZIP по центральному каталогу — записи без сжатия (метод 0) и deflate
+// (метод 8). Так проверяются чужие архивы: помощника в выпуске.
+// → { entries: [{ name, method, time, date, crc, csize, usize, attrs, data }] }
+function readZip(buf){
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0; i--){
+    if (buf.readUInt32LE(i) === 0x06054b50){ eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error("нет записи конца архива");
+  const count = buf.readUInt16LE(eocd + 10), cdOffset = buf.readUInt32LE(eocd + 16);
+  const entries = [];
+  let p = cdOffset;
+  for (let i = 0; i < count; i++){
+    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error("нет записи центрального каталога №" + i);
+    const nameLen = buf.readUInt16LE(p + 28), extraLen = buf.readUInt16LE(p + 30), commentLen = buf.readUInt16LE(p + 32);
+    const e = {
+      name: buf.toString("utf8", p + 46, p + 46 + nameLen),
+      method: buf.readUInt16LE(p + 10), time: buf.readUInt16LE(p + 12), date: buf.readUInt16LE(p + 14),
+      crc: buf.readUInt32LE(p + 16), csize: buf.readUInt32LE(p + 20), usize: buf.readUInt32LE(p + 24),
+      attrs: buf.readUInt32LE(p + 38), offset: buf.readUInt32LE(p + 42)
+    };
+    p += 46 + nameLen + extraLen + commentLen;
+    if (buf.readUInt32LE(e.offset) !== 0x04034b50) throw new Error("нет локального заголовка у " + e.name);
+    const dataStart = e.offset + 30 + buf.readUInt16LE(e.offset + 26) + buf.readUInt16LE(e.offset + 28);
+    const raw = buf.subarray(dataStart, dataStart + e.csize);
+    if (e.method === 0) e.data = Buffer.from(raw);
+    else if (e.method === 8) e.data = zlib.inflateRawSync(raw);
+    else throw new Error("метод сжатия " + e.method + " у " + e.name + " не читается");
+    if (e.data.length !== e.usize) throw new Error("размер " + e.name + " не совпадает с каталогом");
+    if (zlib.crc32(e.data) !== e.crc) throw new Error("CRC-32 " + e.name + " не совпадает");
+    entries.push(e);
+  }
+  return { entries: entries, cdEnd: p, eocd: eocd, size: buf.length };
+}
+
 function sha256(buf){
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
-// собирает все файлы выпуска в памяти → { version, format, files: { имя: Buffer } }
-function build(){
+// архивы помощника из папки dir → [{ name, data, sha256, size }]; нет ни одного
+// и required — ошибка; есть не все — ошибка; архив чужого выпуска — ошибка
+function readHelpers(dir, version, required){
+  const found = HELPER_ZIPS.filter(function(n){ return fs.existsSync(path.join(dir, n)); });
+  const where = path.relative(process.cwd(), dir) || ".";
+  if (!found.length){
+    if (required)
+      throw new Error("в " + where + " нет архивов помощника (нужны " + HELPER_ZIPS.join(", ") + ") — " +
+                      "их собирает node apps/helper/build.js --out ПАПКА на Windows, macOS и Linux");
+    return [];
+  }
+  const missing = HELPER_ZIPS.filter(function(n){ return found.indexOf(n) < 0; });
+  if (missing.length)
+    throw new Error("в " + where + " не все архивы помощника: нет " + missing.join(", "));
+  return HELPER_ZIPS.map(function(name){
+    const data = fs.readFileSync(path.join(dir, name));
+    let z;
+    try { z = readZip(data); }
+    catch (e){ throw new Error(name + ": архив не читается — " + e.message); }
+    const names = z.entries.map(function(e){ return e.name; });
+    const want = helperFiles(name);
+    if (names.join("|") !== want.join("|"))
+      throw new Error(name + ": в архиве " + names.join(", ") + ", а должно быть " + want.join(", "));
+    const entry = function(n){ return z.entries[want.indexOf(n)].data; };
+    let info;
+    try { info = JSON.parse(entry("build-info.json").toString("utf8")); }
+    catch (e){ throw new Error(name + ": build-info.json не читается"); }
+    const platform = name.slice("fs-helper-".length, -".zip".length);
+    if (info.name !== "you-market-helper" || info.version !== version || info.platform !== platform)
+      throw new Error(name + ": build-info.json говорит «" + [info.name, info.version, info.platform].join(" ") + "», а выпускается you-market-helper " + version + " для " + platform);
+    const exe = z.entries[want.length - 1];
+    if (exe.name !== HELPER_EXE[name] || !exe.data.includes(Buffer.from(helperNeedle(version), "latin1")))
+      throw new Error(name + ": в исполняемом файле помощника нет номера версии " + version + " — архив от другого выпуска");
+    if (((exe.attrs >>> 16) & 0o111) === 0)
+      throw new Error(name + ": исполняемый файл в архиве без права запуска");
+    return { name: name, data: data, sha256: sha256(data), size: data.length, node: info.node };
+  });
+}
+
+// собирает все файлы выпуска в память → { version, format, minPageVersion, files: { имя: Buffer }, helpers: [имена] }
+// opts.helperDir   — папка с архивами помощника; undefined — apps/helper/build/,
+//                    null/false — помощник в выпуск не входит (тесты без сборки)
+// opts.requireHelper — без трёх архивов помощника ошибка
+function build(opts){
+  opts = opts || {};
   const res = checkVersions.check();
   if (res.problems.length)
     throw new Error("версии не согласованы — выпуск не собран:\n  " + res.problems.join("\n  "));
@@ -133,32 +241,49 @@ function build(){
   files[EXT_ZIP] = zipStored(ext);
   files[USERJS] = fs.readFileSync(versions.FILES.userjs);
 
-  // суммы в формате coreutils: <сумма>  <имя> — так файл принимает sha256sum -c
+  const helperDir = opts.helperDir === undefined ? HELPER_DIR : opts.helperDir;
+  const helpers = helperDir ? readHelpers(helperDir, res.version, !!opts.requireHelper) : [];
+  const helperNames = helpers.map(function(h){ return h.name; });
+  helperNames.forEach(function(n, i){ files[n] = helpers[i].data; });
+
+  // суммы в формате coreutils: <сумма>  <имя> — так файл принимает sha256sum -c;
+  // строки по алфавиту
   const describe = function(name){ return { sha256: sha256(files[name]), size: files[name].length }; };
-  const installables = [EXT_ZIP, USERJS];
+  const installables = [EXT_ZIP, USERJS].concat(helperNames).sort();
   files[SUMS] = Buffer.from(installables.map(function(n){ return describe(n).sha256 + "  " + n; }).join("\n") + "\n", "utf8");
 
   const minPage = FORMAT_MIN_PAGE[res.format];
   if (!minPage) throw new Error("для формата данных " + res.format + " не задана минимальная версия страницы (FORMAT_MIN_PAGE)");
   const manifest = { version: res.version, format: res.format, minPageVersion: minPage, files: {}, sha256sums: SUMS };
-  installables.forEach(function(n){
+  [EXT_ZIP, USERJS].forEach(function(n){
     const d = describe(n);
     manifest.files[n] = { path: n, sha256: d.sha256, size: d.size };
   });
+  // блок помощника читает сам помощник (checkUpdate: номер версии для обновления);
+  // страница старше HELPER_MIN_PAGE канала помощника не знает
+  if (helpers.length){
+    manifest.helper = { version: res.version, minPageVersion: HELPER_MIN_PAGE, files: {} };
+    helpers.forEach(function(h){ manifest.helper.files[h.name] = { path: h.name, sha256: h.sha256, size: h.size }; });
+  }
   files[LATEST] = Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8");
 
-  return { version: res.version, format: res.format, minPageVersion: minPage, files: files };
+  return { version: res.version, format: res.format, minPageVersion: minPage, files: files, helpers: helperNames };
 }
+
+const plural = function(n, one, few, many){ return n + " " + (n % 10 === 1 && n % 100 !== 11 ? one : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? few : many)); };
 
 if (require.main === module){
   const argv = process.argv.slice(2);
   const CHECK = argv.includes("--check");
-  const oi = argv.indexOf("--out");
+  const REQUIRE = argv.includes("--require-helper");
+  const oi = argv.indexOf("--out"), hi = argv.indexOf("--helper-dir");
   if (oi >= 0 && !argv[oi + 1]){ console.error("✗ --out передан без папки"); process.exit(2); }
+  if (hi >= 0 && !argv[hi + 1]){ console.error("✗ --helper-dir передан без папки"); process.exit(2); }
   const out = path.resolve(oi >= 0 ? argv[oi + 1] : path.join(ROOT, "dist"));
+  const helperDir = hi >= 0 ? path.resolve(argv[hi + 1]) : undefined;
 
   let built;
-  try { built = build(); }
+  try { built = build({ helperDir: helperDir, requireHelper: REQUIRE }); }
   catch (e){ console.error("✗ " + e.message); process.exit(1); }
 
   const names = Object.keys(built.files);
@@ -176,21 +301,25 @@ if (require.main === module){
   if (CHECK){
     if (changed.length){
       console.error("✗ папка выпуска расходится со сборкой (" + built.version + "): " + changed.join(", "));
-      console.error("   исправление: node tools/make_release_dist.js --out " + out);
+      console.error("   исправление: node tools/make_release_dist.js --out " + out + (helperDir ? " --helper-dir " + helperDir : ""));
       process.exit(1);
     }
     console.log("папка выпуска совпадает со сборкой: версия " + built.version + " (format " + built.format + "), " +
-                names.length + " файла в " + path.relative(process.cwd(), out) + "/");
+                plural(names.length, "файл", "файла", "файлов") + " в " + (path.relative(process.cwd(), out) || ".") + "/" +
+                (built.helpers.length ? ", помощник: " + built.helpers.length + " системы" : ""));
   } else {
     const total = names.reduce(function(s, n){ return s + built.files[n].length; }, 0);
     console.log("папка выпуска собрана: версия " + built.version + " (format " + built.format + ", мин. страница " +
-                built.minPageVersion + ") → " + path.relative(process.cwd(), out) + "/ — " +
+                built.minPageVersion + ") → " + (path.relative(process.cwd(), out) || ".") + "/ — " +
                 (changed.length ? "записано " + changed.join(", ") : "все файлы уже актуальны") +
-                " (" + names.length + " файла, " + total + " байт)");
+                " (" + plural(names.length, "файл", "файла", "файлов") + ", " + total + " байт" +
+                (built.helpers.length ? "; помощник для Windows, macOS и Linux" : "; без архивов помощника") + ")");
     names.forEach(function(n){ console.log("  " + sha256(built.files[n]).slice(0, 16) + "…  " + n + "  " + built.files[n].length + " байт"); });
   }
 }
 
-module.exports = { build: build, zipStored: zipStored, crc32: crc32, sha256: sha256,
+module.exports = { build: build, zipStored: zipStored, readZip: readZip, crc32: crc32, sha256: sha256, readHelpers: readHelpers,
+                   helperFiles: helperFiles, helperNeedle: helperNeedle,
                    EXT_FILES: EXT_FILES, EXT_ZIP: EXT_ZIP, USERJS: USERJS, SUMS: SUMS, LATEST: LATEST,
-                   FORMAT_MIN_PAGE: FORMAT_MIN_PAGE };
+                   FORMAT_MIN_PAGE: FORMAT_MIN_PAGE, HELPER_DIR: HELPER_DIR, HELPER_ZIPS: HELPER_ZIPS,
+                   HELPER_EXE: HELPER_EXE, HELPER_MIN_PAGE: HELPER_MIN_PAGE };

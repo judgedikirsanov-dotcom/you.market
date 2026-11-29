@@ -1,8 +1,14 @@
 # ============================================================================
-# release — выпуск по метке. Метка vX.Y.Z, поставленная на вершину main,
-# запускает: проверки → сборку папки выпуска → аттестат сборки → релиз GitHub
-# с файлами и заметками. Порядок выпуска — в apps/web/README.md, раздел
-# «Как выпустить версию».
+# release — выпуск по метке (шаги 5 и 6 дорожной карты). Метка vX.Y.Z,
+# поставленная на вершину main, запускает:
+#   checks  — те же проверки, что и сценарий checks, + тесты помощника;
+#   helper  — три сборщика (Windows, macOS, Linux) собирают исполняемый файл
+#             помощника из одного коммита, каждый на своей машине, проверяют
+#             его и передают архивы дальше;
+#   release — папка выпуска dist/ (архив расширения, скрипт, три архива
+#             помощника, суммы, latest.json) → аттестат сборки → релиз GitHub
+#             с файлами и заметками. Порядок выпуска — в apps/web/README.md,
+#             раздел «Как выпустить версию».
 #
 # Запуск от руки (workflow_dispatch) с именем метки повторяет выпуск той же
 # метки сценарием из main — так чинится сценарий, не передвигая метку: запуск
@@ -27,13 +33,11 @@ permissions:
   id-token: write
   attestations: write
   artifact-metadata: write
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 jobs:
-  release:
+  checks:
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ inputs.tag || github.ref_name }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,13 +46,17 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      # те же проверки, что и в checks
+      # те же проверки, что и в checks (сценарий ci.yml)
       - run: node apps/web/tests/web_tests.js
       - run: node apps/web/tests/planner_tests.js
       - run: node apps/web/tests/shuttle_tests.js
       - run: node tools/test_bridge_lib.js
+      - run: node apps/ext/tests/bg_tests.js
       - run: node tools/build_bookmarklet.js --check
       - run: node tools/check_versions.js
+      - run: node apps/ext/tests/ext_e2e.js
+        env:
+          FS_EXT_REQUIRE_BROWSER: "1"
       - name: Метка совпадает с version.json
         run: node tools/check_versions.js --tag "$TAG"
       - name: Метка стоит на вершине main
@@ -58,14 +66,83 @@ jobs:
             echo "::error::метка $TAG стоит не на вершине main — выпуск остановлен"
             exit 1
           }
+      # помощник (этап 3): HTTP API и настоящий обход источников в Chromium;
+      # сборщик одного исполняемого файла; сборщик выпуска
+      - run: node apps/helper/tests/helper_tests.js
+        env:
+          FS_HELPER_REQUIRE_BROWSER: "1"
+      - run: node apps/helper/tests/build_tests.js
       - name: Тесты сборщика выпуска
         run: node tools/test_release_dist.js
+
+  helper:
+    needs: checks
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: fs-helper-windows-x64
+            require-browser: "0"
+          - os: macos-latest
+            name: fs-helper-macos-arm64
+            require-browser: "0"
+          - os: ubuntu-latest
+            name: fs-helper-linux-x64
+            require-browser: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      # один исполняемый файл (Node.js SEA) и его проверка: командная строка,
+      # HTTP API, настоящий обход источников браузером машины сборки (на Linux
+      # браузер обязателен; на Windows и macOS — если он и openssl есть)
+      - name: Собрать помощника и проверить его
+        run: node apps/helper/build.js --out helper-dist --smoke
+        env:
+          FS_HELPER_REQUIRE_BROWSER: ${{ matrix.require-browser }}
+      - name: Архив носит ожидаемое имя
+        run: test -f "helper-dist/${{ matrix.name }}.zip"
+        shell: bash
+      - uses: actions/upload-artifact@v7
+        with:
+          name: helper-${{ matrix.name }}
+          path: helper-dist/${{ matrix.name }}.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    needs: helper
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Метка совпадает с version.json
+        run: node tools/check_versions.js --tag "$TAG"
+      - name: Скачать архивы помощника с трёх сборщиков
+        uses: actions/download-artifact@v8
+        with:
+          pattern: helper-*
+          path: helper-dist
+          merge-multiple: true
       - name: Собрать папку выпуска
-        run: node tools/make_release_dist.js
-      - name: Сборка воспроизводима, архив цел
+        run: node tools/make_release_dist.js --helper-dir helper-dist --require-helper
+      - name: Сборка воспроизводима, архивы целы
         run: |
-          node tools/make_release_dist.js --check
-          unzip -tq dist/filter-search-ext.zip
+          node tools/make_release_dist.js --helper-dir helper-dist --require-helper --check
+          for z in dist/*.zip; do unzip -tq "$z"; done
       - name: Аттестат сборки
         uses: actions/attest@v4
         with:

@@ -1,8 +1,10 @@
-// content-site.js — на странице агрегатора: мост «страница ↔ расширение».
-// 1) пингует расширение (страница включает режим extMode);
-// 2) пересылает запросы открытия вкладок (fsExtOpen) в фон;
-// 3) принимает от фона payload'ы выдач (fsExtPayload) и вливает их на
-//    страницу обычным postMessage — acceptBridgePayload уже слушает.
+// content-site.js — на странице сайта-агрегатора: мост «страница ↔ расширение».
+// 1) объявляет странице, что расширение есть (app.js включает режим расширения);
+// 2) пересылает запросы открытия вкладок (fsExtOpen) в фон и возвращает ответ
+//    тем же постмесседжем — вместе с id источника: при отказе страница откроет
+//    обычное окно сама;
+// 3) принимает от фона отчёты выдач (fsExtPayload) и вливает их на страницу
+//    обычным postMessage — acceptBridgePayload уже слушает.
 (function(){
 "use strict";
 var api = (typeof browser !== "undefined") ? browser : (typeof chrome !== "undefined" ? chrome : null);
@@ -20,12 +22,13 @@ window.addEventListener("message", function(ev){
   var m = ev.data;
   if (!m || typeof m !== "object") return;
   if (m.fsExtOpen){
-    api.runtime.sendMessage({ fsExtOpen: m.fsExtOpen })
+    var req = m.fsExtOpen;
+    api.runtime.sendMessage({ fsExtOpen: req })
       .then(function(resp){
-        try { window.postMessage({ fsExtOpened: resp || { ok: false } }, window.location.origin); } catch(e){}
+        try { window.postMessage({ fsExtOpened: resp || { ok: false, error: "фон не ответил", id: req.id } }, window.location.origin); } catch(e){}
       })
       .catch(function(err){
-        try { window.postMessage({ fsExtOpened: { ok: false, error: String(err && err.message || err) } },
+        try { window.postMessage({ fsExtOpened: { ok: false, error: String(err && err.message || err), id: req.id } },
           window.location.origin); } catch(e){}
       });
   }

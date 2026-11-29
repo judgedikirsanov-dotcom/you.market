@@ -147,7 +147,7 @@ console.log("выбор канала");
   eq(Ch.pick({ shuttlePossible: true, extensionReady: true, helperEnabled: true, helperReady: true }).channel, "helper", "помощник лучше расширения");
   eq(Ch.pick({ shuttlePossible: true, helperEnabled: true, helperReady: false }).channel, "shuttle", "помощник включён, но не ответил → «Шаттл»");
   eq(Ch.pick({ shuttlePossible: true, extensionReady: true, helperEnabled: true, helperReady: false }).channel, "extension", "помощник не ответил → расширение");
-  eq(Ch.pick({ shuttlePossible: true, helperReady: true }).channel, "shuttle", "помощник выключен (этапа 3 ещё нет) → «Шаттл»");
+  eq(Ch.pick({ shuttlePossible: true, helperReady: true }).channel, "shuttle", "флаг помощника выключен → «Шаттл»");
   eq(Ch.pick({ shuttlePossible: false, extensionReady: false }).channel, "windows", "нет хранилища → окна");
   eq(Ch.pick({ shuttlePossible: false, extensionReady: true }).channel, "extension", "нет хранилища, но есть расширение → расширение");
 
@@ -162,7 +162,9 @@ console.log("выбор канала");
   ["helper", "extension", "shuttle", "windows"].forEach(function(c){
     ok(Ch.label(c) !== c, "у канала «" + c + "» есть название");
   });
-  ok(Ch.HELPER.enabled === false, "помощник выключен до этапа 3 (иначе браузер спросит про локальную сеть)");
+  ok(Ch.HELPER.enabled === true, "помощник включён (этап 3 собран)");
+  ok(Ch.HELPER.probeMs > 0 && Ch.HELPER.slowProbeMs > Ch.HELPER.probeMs, "повторная проверка помощника — дольше первой (браузер мог спросить про локальную сеть)");
+  eq(Ch.pick({ shuttlePossible: true, helperEnabled: false, helperReady: true }).channel, "shuttle", "помощник выключен — не выбирается, даже если ответил");
   ok(Ch.LOCAL_NET_HINT.indexOf("локальн") > 0, "подсказка про локальную сеть подготовлена");
 })();
 

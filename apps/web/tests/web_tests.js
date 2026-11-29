@@ -206,9 +206,9 @@ console.log("== маскированный поток: очередь движк
   ok(FS.nextEngine(["ozon"], null) === "google", "Ozon не входит в SERP-очередь");
 })();
 
-console.log("== авто-каналы: парсинг ответа прокси (без сети, мок allorigins) ==");
+console.log("== парсеры DDG lite и Bing RSS (без сети, моки страниц) ==");
 (function(){
-  // мок: то, что реально отдал allorigins для DDG lite в пробах 2026-11-24
+  // мок DDG lite — серверный HTML, какой отдаёт lite.duckduckgo.com (проба 2026-11-24)
   var mockLite = '<html><body><table>' +
     '<tr><td><a class="result-link" href="https://savadeck-bike.com/products/sava-a7l">SAVA A7L Carbon Road Bike</a></td>' +
     '<td class="result-snippet">carbon road bike 105</td></tr>' +

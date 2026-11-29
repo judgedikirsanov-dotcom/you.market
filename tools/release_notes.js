@@ -94,10 +94,12 @@ function buildNotes(opts){
   catch (e){ throw new Error("в папке выпуска не читается " + dist.LATEST + " — " + e.message); }
   const problems = [];
   if (latest.version !== v) problems.push(dist.LATEST + ": version = «" + latest.version + "», а выпускается " + v);
-  const installables = [dist.EXT_ZIP, dist.USERJS];
+  // что ставится из выпуска: архив, скрипт и (если есть) три архива помощника
+  const helperFiles = latest.helper && latest.helper.files ? latest.helper.files : {};
+  const installables = [dist.EXT_ZIP, dist.USERJS].concat(Object.keys(helperFiles).sort());
   installables.forEach(function(n){
     const have = fs.existsSync(path.join(dir, n)) ? dist.sha256(read(n)) : null;
-    const f = latest.files && latest.files[n];
+    const f = (latest.files && latest.files[n]) || helperFiles[n];
     if (!have) problems.push("в папке выпуска нет файла " + n);
     else if (!f) problems.push(dist.LATEST + " не описывает " + n);
     else if (f.sha256 !== have || f.size !== read(n).length) problems.push(dist.LATEST + " не совпадает с файлом " + n);
@@ -110,7 +112,7 @@ function buildNotes(opts){
     else if (dist.sha256(fs.readFileSync(file)) !== m[1]) problems.push(dist.SUMS + ": сумма не совпадает с файлом " + m[2]);
     return m[2];
   }).filter(Boolean);
-  // суммы не описывают сами себя — в файле ровно две строки: архив и скрипт
+  // суммы не описывают сами себя — в файле ровно по строке на устанавливаемый файл
   installables.forEach(function(n){
     if (sumLines.indexOf(n) < 0) problems.push(dist.SUMS + " не содержит строку для " + n);
   });
@@ -128,9 +130,23 @@ function buildNotes(opts){
   WHAT[dist.USERJS] = "скрипт-мост для менеджеров скриптов (Violentmonkey, Tampermonkey)";
   WHAT[dist.SUMS] = "суммы SHA-256 файлов выпуска";
   WHAT[dist.LATEST] = "манифест: номер версии, формат данных, минимальная версия страницы, суммы и размеры файлов";
+  const HELPER_ZIP = {
+    "fs-helper-windows-x64.zip": "локальный помощник для Windows (x64) — один файл you-market-helper.exe",
+    "fs-helper-macos-arm64.zip": "локальный помощник для macOS на Apple Silicon (arm64) — один файл you-market-helper",
+    "fs-helper-linux-x64.zip": "локальный помощник для Linux (x64) — один файл you-market-helper"
+  };
+  Object.keys(HELPER_ZIP).forEach(function(n){ WHAT[n] = HELPER_ZIP[n]; });
   const rows = installables.concat([dist.SUMS, dist.LATEST]).map(function(n){
     return "| [" + n + "](" + asset(n) + ") | " + human(read(n).length) + " | " + WHAT[n];
   }).join("\n");
+  const helperInstall = Object.keys(helperFiles).length ? [
+    "### Локальный помощник — Windows, macOS, Linux",
+    "",
+    "Скачайте архив для своей системы (`fs-helper-windows-x64.zip`, `fs-helper-macos-arm64.zip` или `fs-helper-linux-x64.zip`), распакуйте и запустите `you-market-helper` (на Windows — `you-market-helper.exe`). Оставьте окно открытым и нажмите «искать» на странице: помощник сам обходит источники в отдельном профиле браузера на Chromium — кликов нет. На macOS после распаковки: `chmod +x you-market-helper && ./you-market-helper`; если система не даёт запустить неподписанный файл — `xattr -d com.apple.quarantine ./you-market-helper`.",
+    "",
+    "Программа не подписана сертификатом: Windows SmartScreen и macOS предупредят о неизвестной программе. Файл собран этим сценарием в этом репозитории — сумму проверьте по `SHA256SUMS.txt`, аттестат: `gh attestation verify " + dist.HELPER_ZIPS[0] + " --repo " + versions.REPO + "`.",
+    "",
+  ] : [];
 
   return [
     "Выпуск " + tag + (commit ? " собран сценарием `release` из коммита `" + commit + "`." : " собирает сценарий `release` по метке.") +
@@ -162,6 +178,7 @@ function buildNotes(opts){
     "",
     "Менеджер скриптов берёт обновления по адресу, записанному в скрипте: сайт публикует текущую версию из ветки `main`.",
     "",
+  ].concat(helperInstall).concat([
     "### Страница",
     "",
     versions.SITE + " — обновляется с каждым изменением `main`. Открытая вкладка сама предупредит, что вышла новая версия.",
@@ -191,7 +208,7 @@ function buildNotes(opts){
     "Последний выпуск — всегда здесь: " + versions.RELEASES + "/latest. Постоянные ссылки на файлы: `" +
       versions.RELEASES + "/latest/download/<имя-файла>`.",
     ""
-  ].join("\n");
+  ]).join("\n");
 }
 
 if (require.main === module){

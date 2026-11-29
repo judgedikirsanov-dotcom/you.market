@@ -8,37 +8,40 @@
 //
 // Конвейер после «искать» (без iframe):
 //   ① планировщик выбирает 3–4 источника под намерение; страница выбирает
-//     канал сбора и открывает источники: по умолчанию — ОДНУ вкладку «Шаттл»
-//     с очередью источников (shuttle.js; запасной режим окон — каскад «друг
-//     под другом» и последним окно-анимация #fsWorker с живым прогрессом);
+//     канал сбора — лучший из доступных прямо сейчас: локальный помощник,
+//     расширение-мост, «Шаттл» (одна вкладка с очередью источников, shuttle.js)
+//     или запасной режим окон (каскад «друг под другом» и последним окно-анимация
+//     #fsWorker с живым прогрессом) — и открывает источники;
 //   ② в каждой вкладке выдача разбирается прямо на месте — букмарклетом
 //     (один клик по закладке «📨 в фильтр товаров», работает в любом браузере),
 //     пользовательским скриптом (Violentmonkey — сам, ноль кликов) или
-//     расширением-мостом (свои вкладки идут «под капотом»); парсеры вынимают
-//     результаты И ИИ-ответы поисковика (AI Overview / Нейро / Copilot /
-//     Brave AI);
+//     расширением-мостом (оно само открывает вкладки выдач, они отчитываются
+//     и закрываются); парсеры вынимают результаты И ИИ-ответы поисковика
+//     (AI Overview / Нейро / Copilot / Brave AI);
 //   ③ данные летят на наш сайт через «страницу-релей»: вкладка навигируется
 //     на наш сайт с данными в адресе (#fsRelay), релей передаёт их агрегатору
 //     по BroadcastChannel (тот же origin) и решает, что делать со вкладкой:
 //     вкладку «Шаттла» ведёт к следующему источнику очереди (копия очереди
 //     живёт в sessionStorage самой вкладки), прочую — закрывает; если браузер
-//     не даёт закрыть — честно показывает «Ctrl+W». Расширение-мост отчитывается
-//     напрямую (FS_BRIDGE_*), без вкладок-релеев;
+//     не даёт закрыть — честно показывает «Ctrl+W». Расширение-мост передаёт
+//     отчёты напрямую: content-скрипт сайта кладёт их странице постмесседжем
+//     того же происхождения — без вкладок-релеев;
 //   ④ сайт принимает, пересобирает карточки с источниками, считает медиану.
 //
 // Каналы сбора (шаг 8) — пользователь их не настраивает, страница берёт лучший
 // из доступных и показывает выбор в строке статуса:
-//   helper     локальный помощник (этап 3, пока выключен) — кликов нет;
-//   extension  расширение-мост — кликов нет;
+//   helper     локальный помощник (этап 3): программа на 127.0.0.1 сама обходит
+//              источники в своём браузере — кликов нет;
+//   extension  расширение-мост: открывает фоновые вкладки выдач, каждая
+//              отчитывается сама и закрывается — кликов нет;
 //   shuttle    «Шаттл» (этап 2): одна вкладка идёт по очереди источников,
 //              на каждой выдаче — закладка «📨 в фильтр товаров»; релей ведёт
 //              вкладку к следующему источнику, после последнего закрывает её;
 //   windows    каскад окон (описан выше в ①).
 //
 // Резервные каналы приёма: Ctrl+V (HTML или JSON), файл, кнопка «забрать из
-// буфера» (permission clipboard-read), расширение-мост в Chrome (FS_BRIDGE_*,
-// вообще без вкладок). Магазины Shopify и подсказки Google — напрямую с твоего
-// IP (у них CORS открыт — прокси не нужен).
+// буфера» (permission clipboard-read). Магазины Shopify и подсказки Google —
+// напрямую с твоего IP (у них CORS открыт — прокси не нужен).
 // ============================================================================
 "use strict";
 (function(){
@@ -54,39 +57,66 @@ var MARKET_IDS = ["ozon", "avito", "ali"];
 var TAB_ENGINES = ["google", "yandex", "bing", "ddg", "brave", "mojeek", "ozon", "avito", "ali", "marginalia"];
 var EXTRA_ENGINES = [];
 
-// ---- состояние ---------------------------------------------------------------
-var state = {
-  query: "", translated: null,
-  plan: null,           // план запроса (planner.js): намерение, сущности, тексты, лестница
-  ladderStep: 0,        // текущий шаг лестницы ослабления (0 — строгий запрос)
-  stepOffered: null,    // шаг, предложенный кнопкой «смягчить запрос» (режим окон)
-  passForced: false,    // итог собран кнопкой «готово» до отчётов всех источников
-  lastFilter: null,     // последний итог: { main, similar, hidden, step }
-  note: "",             // заметка для пользователя в строке статуса
-  pages: [],            // источники: {id, name, query, items, via, block, isProductPage, html}
-  aiAnswers: [],        // ИИ-ответы поисковиков: {src, text, guess, ts, key}
-  shopReports: [], shopOffers: [], shopsPromise: null,
-  offers: [], usedFallback: false,
-  searching: false,
-  finalized: false,
-  queue: [],            // источники текущего поиска (из плана)
-  pastedIds: [],        // id уже принесённых источников
-  openedIds: [],        // какие движки уже открывали вкладкой (не дёргать дважды)
-  extMode: false,       // расширение-мост подключено: вкладки открывает оно (tabs.create)
-  tabsOpened: false,    // вкладки уже открывали в этом поиске
-  lastPayloadTs: 0,     // дедуп отчётов вкладок
-  bridge: { ready: false, version: null },   // расширение-мост (Chrome, опционально)
-  channel: "",          // канал сбора текущего поиска: helper | extension | shuttle | windows
-  channelWhy: "",       // почему выбран канал (журнал)
-  helperReady: false,   // локальный помощник ответил (этап 3)
-  userjs: "",           // версия скрипта-моста, если он установлен (маячок fsUserjs)
-  shuttle: null,        // вкладка-шаттл текущего поиска: { sid, done, link? }
-  staleVersion: "",     // на сайте опубликована другая версия, чем эта вкладка
-  autos: {}             // id канала -> {state: wait|ok|err, n, msg, blocked}
-};
+// ---- состояние -----------------------------------------------------------------
+// Единственное место, где задаётся начальное состояние: им пользуется и первый
+// запуск, и «сброс» (resetAll). Прежде второй список был выписан руками и
+// отставал от первого — после сброса терялся, например, флаг расширения, и до
+// перезагрузки вкладки источников открывались окнами вместо расширения.
+// keep — поля, описывающие браузер, а не поиск: они переживают сброс
+function freshState(keep){
+  keep = keep || {};
+  return {
+    query: "", translated: null,
+    plan: null,           // план запроса (planner.js): намерение, сущности, тексты, лестница
+    ladderStep: 0,        // текущий шаг лестницы ослабления (0 — строгий запрос)
+    stepOffered: null,    // шаг, предложенный кнопкой «смягчить запрос» (режим окон)
+    passForced: false,    // итог собран кнопкой «готово» до отчётов всех источников
+    lastFilter: null,     // последний итог: { main, similar, hidden, step }
+    note: "",             // заметка для пользователя в строке статуса
+    pages: [],            // источники: {id, name, query, items, via, block, isProductPage, html}
+    aiAnswers: [],        // ИИ-ответы поисковиков: {src, text, guess, ts, key}
+    shopReports: [], shopOffers: [], shopsPromise: null,
+    offers: [], usedFallback: false, looseMatch: false,
+    searching: false,
+    finalized: false,
+    queue: [],            // источники текущего поиска (из плана)
+    pastedIds: [],        // id источников, чья выдача уже принята
+    openedIds: [],        // какие движки уже открывали вкладкой (не дёргать дважды)
+    tabsOpened: false,    // вкладки уже открывали в этом поиске
+    seenPayloads: {},      // принятые отчёты «источник|ts» — тот же отчёт не вливаем дважды
+    dedupTs: {},          // дедуп «источник + запрос»: скрипт и расширение могут отчитаться об одном окне
+    channel: "",          // канал сбора текущего поиска: helper | extension | shuttle | windows
+    channelWhy: "",       // почему выбран канал (журнал)
+    helperReady: false,   // локальный помощник ответил (этап 3)
+    helperInfo: null,     // его ответ /ping: браузер, версия, обновление
+    helper: null,         // текущий поиск помощником: { sid, after, total, fails, timer, current }
+    shuttle: null,        // вкладка-шаттл текущего поиска: { sid, done, link? }
+    autos: {},            // id источника -> {state: wait|ok|err, n, msg, blocked}
+    extMode: !!keep.extMode,            // расширение-мост подключено: вкладки открывает оно (tabs.create)
+    userjs: keep.userjs || "",          // версия скрипта-моста, если он установлен (маячок fsUserjs)
+    staleVersion: keep.staleVersion || ""   // на сайте опубликована другая версия, чем эта вкладка
+  };
+}
+var state = freshState();
+// окна поиска, открытые страницей: на «готово» главная страница пробует закрыть
+// их сама (закроются те, где флаг «открыто скриптом» не порван COOP-переходом);
+// в режиме расширения здесь заглушки — вкладку держит расширение
+var popupRefs = {}, workerRef = null;
 
 // ---- утилиты -----------------------------------------------------------------
-function esc(s){ var d = document.createElement("div"); d.textContent = String(s == null ? "" : s); return d.innerHTML; }
+// текст в HTML — и в тексте узла, и внутри одинарных атрибутов (href='…',
+// title='…', data-q='…'), поэтому экранируются и кавычки: ссылка из выдачи с
+// «'» в адресе иначе разрывала разметку карточки
+var ESC_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+function esc(s){
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return ESC_MAP[c]; });
+}
+// адрес для href: только http(s). Ссылки приходят из чужих данных (выдача,
+// вставка, JSON) — исполняемой схемы в атрибуте быть не должно
+function safeUrl(u){
+  u = String(u || "").trim();
+  return /^https?:\/\/[^\s\/?#]+/i.test(u) ? u : "#";
+}
 function fmtPrice(p, cur){
   if (!p) return "—";
   var sym = cur === "USD" ? "$" : cur === "EUR" ? "€" : cur === "RUB" ? " ₽" : " " + (cur || "");
@@ -94,6 +124,8 @@ function fmtPrice(p, cur){
 }
 function normQ(q){ return String(q || "").toLowerCase().replace(/\s+/g, " ").trim(); }
 function now(){ return new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
+// строка журнала — HTML: статические куски разметки callers пишут сами, всё
+// пришедшее извне (запрос, тексты выдач, тексты ошибок) — через esc()
 function addLog(msg, cls){
   var box = $("log");
   var d = document.createElement("div");
@@ -103,60 +135,67 @@ function addLog(msg, cls){
   box.hidden = false;
   box.scrollTop = box.scrollHeight;
 }
-function engineName(id){
-  var def = FS.ENGINE_DEFS.filter(function(e){ return e.id === id; })[0];
-  if (def) return def.name;
-  return { ddg: "DuckDuckGo", bing: "Bing", mojeek: "Mojeek", brave: "Brave" }[id] || id;
-}
-
-// ---- мост в расширение (Chrome, опционально) ----------------------------------
-// Расширение фетчит поисковики сетевым стеком браузера: куки и IP пользователя,
-// без вкладок. Протокол FS_BRIDGE_* сохранён для обратной совместимости.
-var FS_bridge = window.FS_bridge = window.FS_bridge || {};
-(function initBridge(){
-  var reqSeq = 0, pending = {};
-  function onMessage(ev){
-    var m = ev.data;
-    if (!m || typeof m !== "object") return;
-    if (m.type === "FS_BRIDGE_READY"){
-      var first = !state.bridge.ready;
-      state.bridge.ready = true; state.bridge.version = m.version;
-      if (first){
-        addLog("мост с расширением найден (v" + esc(m.version) + ") — поисковики пойдут под капотом с твоими куками, вкладки не нужны");
-        var ind = $("bridgeInd");
-        if (ind){ ind.hidden = false; ind.textContent = "🔌 расширение-мост v" + m.version + " активно: поисковики — под капотом (твои куки и IP), вкладки не открываются"; }
-        var off = $("bridgeOff");
-        if (off) off.hidden = true;
-        renderChips();
-      }
-      return;
-    }
-    if (m.type === "FS_BRIDGE_SERP" && m.reqId && pending[m.reqId]){
-      var cb = pending[m.reqId];
-      delete pending[m.reqId];
-      cb({ ok: !!m.ok, html: m.html, error: m.error });
-    }
-  }
-  window.addEventListener("message", onMessage);
-  FS_bridge.fetchSerp = function(url, cb){
-    var reqId = "r" + (++reqSeq) + "_" + Date.now();
-    pending[reqId] = cb;
-    window.postMessage({ type: "FS_BRIDGE_FETCH_SERP", url: url, reqId: reqId },
-      location.protocol === "file:" ? "*" : location.origin);
-    setTimeout(function(){
-      if (pending[reqId]){ delete pending[reqId]; cb({ ok: false, error: "мост не ответил за 45 с" }); }
-    }, 45000);
-  };
-})();
+// имя источника по id — из таблицы ENGINE_DEFS, словарь строится один раз
+var ENGINE_NAMES = {};
+(FS.ENGINE_DEFS || []).forEach(function(e){ ENGINE_NAMES[e.id] = e.name; });
+function engineName(id){ return ENGINE_NAMES[id] || id || "?"; }
 
 // ---- приём данных со вкладок (букмарклет / пользовательский скрипт) -----------
-// Вкладка выдачи, открытая сайтом, присылает payload через
-// window.opener.postMessage. Валидируем payload fsBridge (v2); origin логируем
-// для прозрачности — самих себя поисковики не пришлют, это делают наши же
-// букмарклет/скрипт, работающие В КОНТЕКСТЕ вкладки пользователя.
-// расширение-мост: готовность (fsExtReady) и подтверждения открытия вкладок.
-// Расширение знает свои вкладки по tabId — отчёты приходят только от них,
-// обычные поиски пользователя оно не читает и не трогает.
+// Два слушателя postMessage — с разными правилами доверия.
+//
+// 1. Сообщения того же происхождения — их шлёт content-скрипт расширения с
+//    нашей же страницы (fsExtReady: расширение есть; fsExtOpened: ответ фона на
+//    запрос открыть вкладку) и скрипт-мост (fsUserjs: его версия).
+// 2. Отчёты fsBridge (v2) — их шлёт ВКЛАДКА ВЫДАЧИ (другой origin): букмарклет,
+//    пользовательский скрипт или content-скрипт расширения. Такая вкладка
+//    годится только если её открыла эта страница — см. trustedSource.
+function extReady(){
+  if (state.extMode) return;
+  state.extMode = true;
+  addLog("расширение-мост подключено: вкладки выдачи откроет оно — только свои, обычные поиски не трогает");
+  var ind = $("bridgeInd");
+  if (ind){
+    ind.hidden = false;
+    ind.textContent = "🔌 расширение-мост подключено: после «искать» оно само откроет вкладки выдач в фоне — они отчитаются и закроются, без кликов";
+  }
+  renderStatus();
+}
+// отказ по этим причинам — не поломка: расширение старее страницы и этого
+// источника не знает (или запрос прислал не сайт). Расширение остаётся, вкладку
+// открываем сами; любой другой отказ — дальше без расширения, иначе каждый
+// источник будет молча теряться
+var EXT_REFUSAL = /^(адрес не из списка|запрос не со страницы)/;
+function extOpened(r){
+  r = r || {};
+  if (r.ok !== false){
+    addLog("расширение: вкладка №" + esc(String(r.tabId || "?")) + " открыта и помечена как наша");
+    return;
+  }
+  var err = String(r.error || "ошибка");
+  addLog("расширение не открыло вкладку (" + esc(err) + ")", "warn");
+  if (!EXT_REFUSAL.test(err)){
+    state.extMode = false;
+    var ind = $("bridgeInd");
+    if (ind) ind.hidden = true;
+    renderStatus();
+    courier("расширение-мост не открыло вкладку — дальше открываю окна сам. Разреши всплывающие окна для этого сайта или переустанови расширение");
+    // остальные источники этого поиска расширение уже не откроет — честно
+    // показываем их кнопками вместо вечного «жду»
+    state.queue.forEach(function(id){
+      if (state.autos[id] && state.autos[id].state === "wait" && !sourceArrived(id))
+        state.autos[id] = { state: "err", msg: "расширение не открыло", blocked: true };
+    });
+  }
+  // источник этого запроса ещё не пришёл — пробуем обычным окном; не вышло
+  // (нет жеста пользователя — браузер чаще всего блокирует) — кнопка в чипах
+  var id = String(r.id || "");
+  if (id && state.queue.indexOf(id) >= 0 && !sourceArrived(id)){
+    if (!openSearchWindow(id, state.openedIds.length, true))
+      state.autos[id] = { state: "err", msg: "окно заблокировано", blocked: true };
+    renderChips();
+    renderStatus();
+  }
+}
 window.addEventListener("message", function(ev){
   if (ev.origin !== location.origin) return;
   var m = ev.data;
@@ -172,28 +211,30 @@ window.addEventListener("message", function(ev){
     }
     return;
   }
-  if (m.fsExtReady){
-    if (!state.extMode){
-      state.extMode = true;
-      addLog("расширение-мост подключено: вкладки выдачи откроет оно — только свои, обычные поиски не трогает");
-    }
-    return;
-  }
-  if (m.fsExtOpened){
-    if (m.fsExtOpened.ok === false){
-      state.extMode = false;
-      addLog("расширение не открыло вкладку (" + esc(String(m.fsExtOpened.error || "ошибка")) + ") — откатываюсь на окна", "warn");
-      courier("расширение-мост не открыло вкладку — открываю окна сам. Разреши всплывающие окна для этого сайта или переустанови расширение");
-    } else {
-      addLog("расширение: вкладка №" + esc(String(m.fsExtOpened.tabId || "?")) + " открыта и помечена как наша");
-    }
-    return;
-  }
+  if (m.fsExtReady){ extReady(); return; }
+  if (m.fsExtOpened){ extOpened(m.fsExtOpened); return; }
 });
 
+// отчёт fsBridge (v2) принимается только от окна, которое открыла эта страница:
+// каскад поиска или «Шаттл» (popupRefs), окно-анимация, ссылка-запаска «Шаттла»
+// (мы её opener), вкладка расширения (тоже opener) — или из нашего
+// происхождения (content-скрипт сайта). Произвольная вкладка, открытая самим
+// пользователем, страницей не открывалась — её сообщения не читаем
+function trustedSource(ev){
+  if (ev.origin === location.origin) return true;
+  var src = ev.source;
+  if (!src || src === window) return false;
+  if (src === workerRef || (state.shuttle && state.shuttle.ref === src)) return true;
+  for (var id in popupRefs) if (popupRefs[id] === src) return true;
+  try { return src.opener === window; } catch(e){ return false; }
+}
 window.addEventListener("message", function(ev){
   var m = ev.data;
   if (!m || typeof m !== "object" || m.fsBridge !== 1) return;
+  if (!trustedSource(ev)){
+    addLog("отчёт от незнакомого окна (" + esc(ev.origin || "?") + ") — игнорирую", "warn");
+    return;
+  }
   if (!FB.validatePayload(m)){
     addLog("мост: payload не распознан (v" + esc(m.v) + ", src=" + esc(m.src) + ")", "warn");
     return;
@@ -202,14 +243,19 @@ window.addEventListener("message", function(ev){
 });
 
 function acceptBridgePayload(p, origin){
-  if (state.lastPayloadTs === p.ts) return;   // тот же отчёт не вливаем дважды
-  state.lastPayloadTs = p.ts;
   var src = (SERP_IDS.concat(MARKET_IDS)).indexOf(p.src) >= 0 ? p.src : null;
   if (!src) return;
+  // тот же отчёт не вливаем дважды. Ключ — источник И метка времени: вкладки
+  // расширения открываются одновременно, и их отчёты получают одну и ту же
+  // миллисекунду — по одной ts такие отчёты считались дублями и терялись
+  var pk = src + "|" + p.ts;
+  if (state.seenPayloads[pk]) return;
+  state.seenPayloads[pk] = 1;
+  var seenKeys = Object.keys(state.seenPayloads);
+  if (seenKeys.length > 60) seenKeys.slice(0, 30).forEach(function(k){ delete state.seenPayloads[k]; });
   // дедуп по источнику+запросу: скрипт-мост и расширение могут отчитаться
   // об одном окне одновременно (ts у них разные — по ts дубль не ловится)
   var dk = src + "|" + (normQ(p.q || "") || "-");
-  state.dedupTs = state.dedupTs || {};
   if (state.dedupTs[dk] && Date.now() - state.dedupTs[dk] < 15000){
     addLog("дубль отчёта от " + esc(engineName(src)) + " — пропущен (уже влит)");
     return;
@@ -263,13 +309,6 @@ function acceptBridgePayload(p, origin){
 var RELAY_PAUSE_MS = 900;   // пауза на релее «Шаттла» перед следующим источником
 var relayLost = false;     // вкладка шла с маркером шаттла, а очередь не получила
 var relayLoaded = false;   // эта загрузка страницы — адрес-релей (данные в #fsRelay=…)
-function b64urlToUtf8(s){
-  s = s.replace(/-/g, "+").replace(/_/g, "/");
-  while (s.length % 4) s += "=";
-  var bin = atob(s), bytes = new Uint8Array(bin.length);
-  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder("utf-8").decode(bytes);
-}
 var relayChannel = ("BroadcastChannel" in window) ? new BroadcastChannel("fs-relay") : null;
 if (relayChannel){
   relayChannel.onmessage = function(ev){
@@ -300,8 +339,7 @@ function shuttleLost(){
   state.shuttle.lost = true;
   addLog("шаттл: вкладка не получила очередь — остальные источники открой кнопками в панели", "warn");
   state.queue.forEach(function(id){
-    if (!sourceArrived(id) && !(state.autos[id] && state.autos[id].state === "err"))
-      state.autos[id] = { state: "err", msg: "шаттл потерял очередь", blocked: true };
+    if (!settled(id)) state.autos[id] = { state: "err", msg: "шаттл потерял очередь", blocked: true };
   });
   renderChips();
   renderStatus();
@@ -315,7 +353,7 @@ function handleRelayHash(){
   relayLoaded = true;   // адрес обработчик вычистит ниже — факт загрузки-релея помним здесь
   var payload = null, srcName = "?";
   try {
-    payload = JSON.parse(b64urlToUtf8(m[1]));
+    payload = JSON.parse(FS.b64ToUtf8(m[1]));   // base64url без заполнения
     srcName = engineName(payload && payload.src);
   } catch(e){
     addLog("релей: не удалось расшифровать данные — " +
@@ -475,7 +513,7 @@ function renderAiCards(){
   box.innerHTML = state.aiAnswers.slice().reverse().map(function(a){
     return "<div class='ai-card'>" +
       "<div class='shop'>🤖 ИИ-ответ · " + esc(engineName(a.src)) + (a.guess ? " (найден эвристикой)" : "") + "</div>" +
-      "<div class='aitext'>" + esc(a.text).slice(0, 1200) + "</div>" +
+      "<div class='aitext'>" + esc(String(a.text || "").slice(0, 1200)) + "</div>" +
       "<div class='meta'>сводка поисковика с твоей вкладки, а не предложение товара — в медиану рынка не входит</div></div>";
   }).join("");
   box.hidden = !state.aiAnswers.length;
@@ -490,40 +528,6 @@ function updatePanelSummary(){
   if (state.aiAnswers.length) parts.push("ИИ-ответы: " + state.aiAnswers.length);
   if (state.lastFilter && state.lastFilter.hidden.length) parts.push("скрыто с причинами: " + state.lastFilter.hidden.length);
   s.textContent = parts.length ? "· " + parts.join(" · ") : "";
-}
-
-// подкапотный fetch поисковика через расширение (Chrome, если стоит)
-var bridgeTried = {};
-// окна поиска, открытые страницей: на «готово» главная страница пробует закрыть
-// их сама (закроются те, где флаг «открыто скриптом» не порван COOP-переходом)
-var popupRefs = {}, workerRef = null;
-function bridgeFetchEngine(id){
-  var url = engineUrl(id);
-  if (!url){ bridgeSettle(id, "нет URL"); return; }
-  bridgeTried[id] = true;
-  state.autos[id + ":bridge"] = { state: "wait" };
-  renderChips();
-  addLog(engineName(id) + ": запрашиваю под капотом (через расширение)…");
-  FS_bridge.fetchSerp(url, function(res){
-    if (!state.searching) return;
-    if (res && res.ok && res.html){
-      var page = addPage(res.html, "bridge", id);
-      detLine(2, "✓ " + esc(engineName(id)) + " (под капотом, твои куки): HTML получен через мост");
-      if (page.items.length){
-        state.autos[id + ":bridge"] = { state: "ok", n: page.items.length };
-        onSourceArrived(page);
-      } else bridgeSettle(id, "пустая выдача");
-    } else {
-      bridgeSettle(id, (res && res.error) || "нет ответа");
-    }
-    renderChips();
-  });
-}
-function bridgeSettle(id, why){
-  delete state.autos[id + ":bridge"];
-  state.autos[id] = { state: "err", msg: why || "", blocked: true };
-  detLine(2, "<span class='warn'>• " + esc(engineName(id)) + " (мост): " + esc(String(why).slice(0, 70)) + " — можно открыть вкладкой</span>");
-  addLog(engineName(id) + ": мост не смог (" + esc(String(why).slice(0, 60)) + ")", "warn");
 }
 
 // ---- стадии ①-⑥ --------------------------------------------------------------
@@ -574,10 +578,11 @@ function renderChips(){
       html += "<span class='chip ok'>" + esc(engineName(id)) + " ✓</span>";
       return;
     }
-    var a = state.autos[id + ":bridge"] || state.autos[id];
+    var a = state.autos[id];
     if (a && a.state === "wait"){
-      var via = state.autos[id + ":bridge"] ? " — под капотом (мост)…" :
-                (state.channel === "shuttle" ? " — шаттл ждёт закладку…" : " — жду окно…");
+      var via = state.channel === "extension" ? " — расширение ждёт выдачу…" :
+                (state.channel === "shuttle" ? " — шаттл ждёт закладку…" :
+                 state.channel === "helper" ? " — помощник зайдёт…" : " — жду окно…");
       html += "<span class='chip wait'>" + esc(engineName(id) + via) + "</span>";
       return;
     }
@@ -585,7 +590,7 @@ function renderChips(){
       html += "<span class='chip ok'>" + esc(engineName(id) + ": " + a.n) + "</span>";
       return;
     }
-    // err или ещё не начинали: кнопка «вкладкой»
+    // err или ещё не начинали: кнопка «вкладкой» (с расширением вкладку откроет оно)
     var why = a && a.msg ? String(a.msg).slice(0, 24) : "открыть окно";
     html += "<button type='button' class='chip btn' data-engine='" + id +
             "' title='" + esc(why + " — окно с твоим запросом; там жми закладку «📨 в фильтр»") + "'>" +
@@ -624,6 +629,7 @@ function renderStatus(){
     parts.push("ищу <b>" + esc(state.query) + "</b>: пришло " + got + " из " + state.queue.length +
       " источников" + (state.plan && state.plan.layoutFixed ? " (раскладка исправлена: «" + esc(state.plan.layoutFixed) + "»)" : ""));
     if (state.channel === "shuttle") parts.push(shuttleLine());
+    if (state.channel === "helper") parts.push(helperLine());
   } else if (lf){
     parts.push("основных карточек: <b>" + lf.main.length + "</b> · похожих: " + lf.similar.length +
       " · скрыто с причинами: " + lf.hidden.length);
@@ -635,8 +641,9 @@ function renderStatus(){
       "шаг " + (state.stepOffered + 1) + " из " + state.plan.ladder.ru.length + " — «" + esc(st ? st.name : "") + "»</button>");
   }
   // единственная видимая подсказка для новичка: как передать выдачу (один раз,
-  // пока в этом браузере не пришла ни одна выдача и нет моста-расширения)
-  if (!state.bridge.ready && !payloadSeen())
+  // пока в этом браузере не пришла ни одна выдача и нет расширения-моста —
+  // с ним передавать нечего, вкладки отчитываются сами)
+  if (!state.extMode && !payloadSeen())
     parts.push("первый раз здесь: <button type='button' class='sbtn ghost' data-act='setup'>как передать выдачу — 1 минута</button>");
   c.innerHTML = parts.map(function(p){ return "<span>" + p + "</span>"; }).join(" ");
   c.hidden = !parts.length;
@@ -829,12 +836,13 @@ function buildReport(){
   addLog("отчёт этапа 0 выгружен: основных " + main.length + ", похожих " + similar.length + ", скрытых " + hidden.length);
 }
 
-// ---- ② источники: вкладки / вставка / файл / буфер / мост ---------------------
+// ---- ② источники: вкладки / вставка / файл / буфер / релей --------------------
+// суффикс канала в имени источника, когда страница разобрана из отчёта вкладки
+function viaLabel(via){ return via === "relay" ? " (вкладка/буфер)" : ""; }
 function addPage(html, via, forcedId){
   var src = FS.detectSource(html);
   if (forcedId){
-    var viaName = via === "bridge" ? " (под капотом)" : via === "relay" ? " (вкладка/буфер)" : "";
-    src = { id: forcedId, name: engineName(forcedId) + viaName, query: state.query };
+    src = { id: forcedId, name: engineName(forcedId) + viaLabel(via), query: state.query };
   }
   var items = [];
   var block = FS.detectBlock(html);
@@ -846,10 +854,9 @@ function addPage(html, via, forcedId){
       isProductPage = !card.notProductPage;
     }
   }
-  if (!forcedId && src.id !== "unknown")
-    items = FS.parseBySource(src.id, html);
-  if (forcedId && (via === "bridge" || via === "relay"))
-    items = FS.parseBySource(forcedId, html);
+  // forcedId — html пришёл отчётом вкладки (вставка и файл приходят без него):
+  // источник известен заранее и разбирается его парсером
+  if (src.id !== "unknown") items = FS.parseBySource(forcedId || src.id, html);
 
   var page = {
     name: src.name, id: src.id, query: src.query, items: items,
@@ -872,12 +879,8 @@ function addPage(html, via, forcedId){
     detLine(2, "• карточка товара — пойдёт в стадию ④");
     addLog("вставлена карточка товара");
   } else if (items.length){
-    var viaLbl = via === "bridge" ? " (под капотом)" : via === "relay" ? " (вкладка/буфер)" : "";
-    // имя источника уже содержит суффикс канала (addPage форсирует id) —
-    // второй раз дописывать нельзя, иначе «(вкладка/буфер) (вкладка/буфер)»
-    if (viaLbl && src.name.indexOf(viaLbl.trim()) >= 0) viaLbl = "";
-    detLine(2, "✓ " + esc(src.name) + viaLbl + ": " + items.length + " результатов");
-    addLog(esc(src.name) + ": распознано " + items.length + " результатов" + viaLbl);
+    detLine(2, "✓ " + esc(src.name) + ": " + items.length + " результатов");
+    addLog(esc(src.name) + ": распознано " + items.length + " результатов");
   } else {
     detLine(2, "<span class='warn'>• " + esc(src.name) + ": результаты не распознаны — вёрстка могла измениться</span>");
     addLog(esc(src.name) + ": 0 результатов (вёрстка не распознана)", "warn");
@@ -906,8 +909,11 @@ function makeDebugHook(){
       ladderStep: state.ladderStep, stepOffered: state.stepOffered,
       lastFilter: state.lastFilter ? { main: state.lastFilter.main.length, similar: state.lastFilter.similar.length,
                                        hidden: state.lastFilter.hidden.length } : null,
-      channel: state.channel, channelWhy: state.channelWhy, userjs: state.userjs,
+      channel: state.channel, channelWhy: state.channelWhy, userjs: state.userjs, extMode: state.extMode,
       shuttle: state.shuttle ? { done: !!state.shuttle.done, lost: !!state.shuttle.lost, link: state.shuttle.link || "" } : null,
+      helperReady: state.helperReady,
+      helperBrowser: state.helperInfo && state.helperInfo.browser ? (state.helperInfo.browser.name || "") + (state.helperInfo.browser.version ? " " + state.helperInfo.browser.version : "") : "",
+      helper: state.helper ? { sid: state.helper.sid, after: state.helper.after, total: state.helper.total, current: state.helper.current } : null,
       autos: JSON.parse(JSON.stringify(state.autos)) };
   };
 }
@@ -1051,10 +1057,7 @@ function sourceArrived(id){
 }
 // все источники текущего прохода либо прислали выдачу, либо честно отказались
 function passSettled(){
-  if (!state.queue.length) return true;
-  return state.queue.every(function(id){
-    return sourceArrived(id) || !!(state.autos[id] && state.autos[id].state === "err");
-  });
+  return !state.queue.length || state.queue.every(settled);
 }
 // поисковики плана (площадки от лестницы не зависят — им всегда рыночный текст)
 function planSerpSources(){
@@ -1075,34 +1078,46 @@ function shuttlePossible(){
   if (!Sh || !Ch || location.protocol === "file:") return false;
   return typeof window.open === "function" && Sh.storageOk();
 }
-// этап 3: проверка помощника на 127.0.0.1. Пока помощника нет — выключена
-// (channels.js: иначе браузер спросит разрешение на локальную сеть раньше времени)
-function probeHelper(cb){
-  if (!Ch || !Ch.HELPER.enabled){ cb(false); return; }
+// этап 3: проверка помощника на 127.0.0.1 (только по «искать», не при загрузке
+// страницы — иначе браузер спросит про локальную сеть у всех). Отвечавший, но
+// без браузера помощник не годится. why: "ok" | "timeout" (молчит — возможно,
+// браузер ждёт ответа на вопрос о локальной сети) | "error" (нет связи или
+// браузер запретил) | "off"
+function probeHelper(cb, ms){
+  if (!Ch || !Ch.HELPER.enabled){ cb(false, "off", null); return; }
   var done = false;
-  var end = function(ok){ if (done) return; done = true; cb(ok); };
+  var end = function(ok, why, j){ if (done) return; done = true; cb(ok, why, j || null); };
   try {
     var ctl = new AbortController();
-    setTimeout(function(){ try { ctl.abort(); } catch(e){} end(false); }, Ch.HELPER.probeMs);
+    setTimeout(function(){ try { ctl.abort(); } catch(e){} end(false, "timeout"); }, ms || Ch.HELPER.probeMs);
     fetch(Ch.HELPER.base + "/ping", { mode: "cors", cache: "no-store", signal: ctl.signal })
       .then(function(r){ return r.ok ? r.json() : null; })
-      .then(function(j){ end(!!(j && j.fsHelper)); }, function(){ end(false); });
-  } catch(e){ end(false); }
+      .then(function(j){
+        var ok = !!(j && j.fsHelper && !(j.browser && j.browser.ok === false));
+        end(ok, ok ? "ok" : "error", j);
+      }, function(){ end(false, "error", null); });
+  } catch(e){ end(false, "error", null); }
 }
 function chooseChannel(){
-  if (!Ch){   // модуль каналов не загрузился — по-старому: мост или окна
-    state.channel = state.bridge.ready ? "extension" : "windows";
+  if (!Ch){   // модуль каналов не загрузился — расширение, если оно есть, иначе окна
+    state.channel = state.extMode ? "extension" : "windows";
     state.channelWhy = "модуль каналов не загрузился";
     return state.channel;
   }
   var r = Ch.pick({
     helperEnabled: Ch.HELPER.enabled, helperReady: state.helperReady,
-    extensionReady: state.bridge.ready,
+    extensionReady: state.extMode,
     shuttlePossible: shuttlePossible(),
     pref: Ch.pref()
   });
   state.channel = r.channel; state.channelWhy = r.why;
   return r.channel;
+}
+// запасной канал, когда основной не состоялся (помощник не принял план или
+// пропал среди поиска): расширение, если оно подключено, — иначе «Шаттл», иначе окна
+function fallbackChannel(){
+  if (state.extMode) return "extension";
+  return shuttlePossible() ? "shuttle" : "windows";
 }
 
 // открыть вкладку-шаттл с очередью ids (без аргумента — вся очередь поиска).
@@ -1149,9 +1164,7 @@ function stopShuttle(){
 // строка статуса для «Шаттла»: что делать и какие источники остались
 function shuttleLine(){
   var s = state.shuttle;
-  var left = state.queue.filter(function(id){
-    return !sourceArrived(id) && !(state.autos[id] && state.autos[id].state === "err");
-  });
+  var left = state.queue.filter(function(id){ return !settled(id); });
   if (s && s.lost) return "«Шаттл» потерял очередь — остальные источники открой кнопками в «технических деталях»";
   if (s && s.done) return "«Шаттл» прошёл все источники";
   var html = "«Шаттл» (одна вкладка):";
@@ -1165,6 +1178,169 @@ function shuttleLine(){
     html += esc(left.map(engineName).join(", "));
   }
   return html;
+}
+
+// ---- локальный помощник (этап 3): страница отдаёт план и принимает отчёты ------
+// Помощник на 127.0.0.1 сам обходит источники в отдельном профиле браузера и
+// присылает по одному отчёты того же вида, что скрипт-мост (acceptBridgePayload).
+// Страница: POST /search с планом → опрос GET /job/<sid>?after=N → когда поиск
+// у помощника закончен — итог. Если помощник не принял план или пропал,
+// оставшиеся источники идут «Шаттлом» или окнами (helperLost).
+var HELPER_POLL_MS = 700;      // пауза между опросами
+var HELPER_HTTP_MS = 8000;     // предельное время одного запроса к помощнику
+var HELPER_FAILS = 3;          // столько сбоев опроса подряд — помощник пропал
+function helperJson(method, p, body){
+  return new Promise(function(resolve, reject){
+    var ctl = null;
+    try { ctl = new AbortController(); } catch(e){}
+    var timer = setTimeout(function(){
+      if (ctl){ try { ctl.abort(); } catch(e){} }
+      reject(new Error("помощник не отвечает"));
+    }, HELPER_HTTP_MS);
+    var opts = { method: method, mode: "cors", cache: "no-store" };
+    if (ctl) opts.signal = ctl.signal;
+    // JSON — «непростой» запрос: браузер сначала спросит помощника (OPTIONS),
+    // а тот отвечает только своему origin; GET — простой, без лишнего запроса
+    if (body !== undefined){ opts.headers = { "Content-Type": "application/json" }; opts.body = JSON.stringify(body); }
+    fetch(Ch.HELPER.base + p, opts).then(function(r){
+      return r.json().catch(function(){ return null; }).then(function(j){
+        if (!r.ok || !j) throw new Error((j && j.error) || ("HTTP " + r.status));
+        return j;
+      });
+    }, function(){ throw new Error("помощник недоступен"); })
+      .then(function(j){ clearTimeout(timer); resolve(j); }, function(e){ clearTimeout(timer); reject(e); });
+  });
+}
+// источник текущего поиска отчитался или честно отказался
+function settled(id){
+  return sourceArrived(id) || !!(state.autos[id] && state.autos[id].state === "err");
+}
+// отдать помощнику источники (без аргумента — вся очередь). true — план отправлен,
+// дальше идёт опрос; false — обходить нечего
+function startHelper(ids){
+  ids = (ids && ids.length) ? ids.slice() : state.queue.slice();
+  var sources = [];
+  ids.forEach(function(id){
+    var u = engineUrl(id);
+    if (u) sources.push({ id: id, url: u });
+  });
+  if (!sources.length || !Ch) return false;
+  var h = state.helper = { sid: "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+                           after: 0, total: sources.length, fails: 0, timer: null, current: "" };
+  ids.forEach(function(id){ state.autos[id] = { state: "wait" }; });
+  addLog("помощник: отдаю план — " + ids.map(engineName).join(" → "));
+  helperJson("POST", "/search", { sid: h.sid, q: state.query, sources: sources }).then(function(j){
+    if (state.helper !== h) return;                  // поиск уже сброшен или заменён
+    h.total = (j && j.total) || sources.length;
+    helperPoll(h);
+  }, function(e){ helperLost(h, e, true); });
+  return true;
+}
+function helperPoll(h){
+  if (state.helper !== h) return;
+  helperJson("GET", "/job/" + h.sid + "?after=" + h.after).then(function(j){
+    if (state.helper !== h) return;
+    h.fails = 0;
+    h.current = j.current || "";
+    (j.results || []).forEach(function(r){
+      if (r.seq > h.after) h.after = r.seq;
+      helperResult(r);
+    });
+    if (j.finished || !j.running){ helperDone(h, j); return; }
+    renderChips();
+    renderStatus();
+    h.timer = setTimeout(function(){ helperPoll(h); }, HELPER_POLL_MS);
+  }, function(e){ helperLost(h, e, false); });
+}
+// один отчёт помощника: отчёт страницы вливается как от скрипта-моста, ошибка
+// источника — честная кнопка «вкладкой» с причиной
+function helperResult(r){
+  var id = String(r.id || "");
+  if ((SERP_IDS.concat(MARKET_IDS)).indexOf(id) < 0) return;
+  var name = engineName(id);
+  if (r.state === "ok" && r.payload && r.payload.fsBridge === 1){
+    addLog("помощник → " + esc(name) + ": " + (r.items != null ? r.items : "—") + " результатов за " +
+           ((r.ms || 0) / 1000).toFixed(1) + " с");
+    acceptBridgePayload(r.payload, "helper");
+    if (!settled(id)) state.autos[id] = { state: "err", msg: "отчёт помощника не принят", blocked: true };
+  } else {
+    var why = String(r.error || "источник не обработан").slice(0, 120);
+    addLog("помощник → " + esc(name) + ": не вышло — " + esc(why), "warn");
+    state.autos[id] = { state: "err", msg: why, blocked: true };
+  }
+}
+// помощник завершил поиск: всё, до чего он не дошёл, — честные кнопки
+function helperDone(h, j){
+  if (state.helper !== h) return;
+  state.helper = null;
+  var left = [];
+  state.queue.forEach(function(id){
+    if (settled(id)) return;
+    left.push(id);
+    state.autos[id] = { state: "err", msg: "помощник не обработал", blocked: true };
+  });
+  addLog("помощник: поиск завершён — отчётов " + ((j && j.done) || 0) + ", ошибок " + ((j && j.failed) || 0) +
+         " из " + h.total + (left.length ? "; без отчёта: " + left.map(engineName).join(", ") : ""));
+  renderChips();
+  renderStatus();
+  if (state.searching && passSettled()) finishSearch();
+}
+// помощник не принял план (final) или пропал среди поиска (сбои опроса подряд,
+// поиск забыт после перезапуска): оставшиеся источники — «Шаттлом» или окнами
+function helperLost(h, e, final){
+  if (state.helper !== h) return;
+  if (!final && ++h.fails < HELPER_FAILS){
+    h.timer = setTimeout(function(){ helperPoll(h); }, HELPER_POLL_MS);
+    return;
+  }
+  state.helper = null;
+  var msg = (e && e.message) || "ошибка";
+  var left = state.queue.filter(function(id){ return !settled(id); });
+  addLog("помощник: " + esc(msg) + (left.length ? " — оставшиеся источники ищу запасным каналом: " + left.map(engineName).join(", ") : ""), "warn");
+  if (!state.searching || !left.length){
+    renderChips();
+    renderStatus();
+    if (state.searching) finishSearch();
+    return;
+  }
+  state.channel = fallbackChannel();
+  state.channelWhy = "помощник пропал — запасной канал";
+  renderChannel();
+  if (state.channel === "shuttle" && startShuttle(left) !== false){
+    state.tabsOpened = true;
+    courier("помощник не закончил — остальные источники идут одной вкладкой «Шаттла»");
+  } else {
+    if (state.channel === "shuttle"){ state.channel = "windows"; renderChannel(); }
+    var opened = openSources(left, false);
+    courier(state.channel === "extension"
+      ? "помощник не закончил — остальные источники расширение откроет вкладками, они отчитаются сами"
+      : "помощник не закончил — остальные источники открыл окнами" +
+        (opened ? "" : " (браузер заблокировал окна — кнопки в «технических деталях»)"));
+  }
+  var bo = $("bridgeOff");
+  if (bo && state.channel !== "extension") bo.hidden = false;
+  renderChips();
+  renderStatus();
+}
+// остановить помощника текущего поиска (сброс, новый поиск): попросить его
+// отменить поиск и закрыть браузер; ответ не ждём
+function stopHelper(){
+  var h = state.helper;
+  state.helper = null;
+  if (!h) return;
+  if (h.timer) clearTimeout(h.timer);
+  try { helperJson("POST", "/cancel", { sid: h.sid }).catch(function(){}); } catch(e){}
+}
+// строка статуса для помощника: он сам идёт по источникам, пользователю —
+// ничего не делать
+function helperLine(){
+  var h = state.helper;
+  var left = state.queue.filter(function(id){ return !settled(id); });
+  if (!h) return left.length ? "помощник больше не идёт — осталось: " + esc(left.map(engineName).join(", ")) +
+                              " (кнопки в «технических деталях»)" : "помощник обошёл все источники";
+  return "помощник сам обходит источники" + (h.current ? " (сейчас — " + esc(engineName(h.current)) + ")" : "") +
+         (left.length ? " — осталось: " + esc(left.map(engineName).join(", ")) : " — осталось договориться") +
+         "; ничего нажимать не нужно";
 }
 
 // ---- окна поиска: открыть / принять / закрыть ---------------------------------
@@ -1191,7 +1367,13 @@ function cascadeFeatures(i, w, h){
   return "popup=yes,width=" + Math.round(w) + ",height=" + Math.round(h) +
          ",left=" + Math.round(L) + ",top=" + Math.round(T);
 }
-function openSearchWindow(id, i){
+// открыть источник вкладкой/окном. С подключённым расширением (и без noExt —
+// «окна» выбраны в панели, либо расширение только что отказало) вкладку
+// открывает оно: tabs.create в фоне, помечает как «нашу» — отчёт придёт сам,
+// вкладку оно же закроет; подтверждение придёт fsExtOpened. Иначе — каскад окон.
+// Возврат: окно (в режиме расширения — заглушка: вкладку держит расширение)
+// или null, если браузер заблокировал окно
+function openSearchWindow(id, i, noExt){
   var url = engineUrl(id);
   if (!url) return null;
   // маркер «нашего» окна: скрипт-мост v2.3 авто-отчитывается только на выдачах
@@ -1199,25 +1381,18 @@ function openSearchWindow(id, i){
   // адресной строки он больше не перехватывает (менеджеры юзерскриптов сами не
   // отличают окно сайта от ручного поиска, поэтому различение — в URL)
   url += (url.indexOf("?") >= 0 ? "&" : "?") + "fsx=1";
-  if (state.extMode){
-    // расширение-мост: вкладку откроет tabs.create и пометит как «нашу» —
-    // отчёт придёт, вкладку расширение закроет само; постмесседж-подтверждение
-    // вернётся fsExtOpened (при отказе — откат на окна)
+  var w = null;
+  if (state.extMode && !noExt){
     try {
       window.postMessage({ fsExtOpen: { url: url, id: id } }, location.origin);
-    } catch(e){ state.extMode = false; return openSearchWindow(id, i); }
-    var stub = { ext: true, closed: false, postMessage: function(){}, close: function(){} };
-    popupRefs[id] = stub;
-    if (state.openedIds.indexOf(id) < 0) state.openedIds.push(id);
-    state.autos[id] = { state: "wait" };
-    return stub;
+      w = { ext: true, closed: false, postMessage: function(){}, close: function(){} };
+    } catch(e){ w = null; }
   }
-  var w = window.open(url, "_blank", cascadeFeatures(i));
   if (!w){
-    // каскад не удался (блокер) — хотя бы обычная вкладка
-    w = window.open(url, "_blank");
+    w = window.open(url, "_blank", cascadeFeatures(i));
+    if (!w) w = window.open(url, "_blank");   // каскад не удался (блокер) — обычная вкладка
     if (!w){
-      addLog("браузер заблокировал окно " + engineName(id) + " — открой его кнопкой в чипах", "warn");
+      addLog("браузер заблокировал окно " + esc(engineName(id)) + " — открой его кнопкой в чипах", "warn");
       return null;
     }
   }
@@ -1226,14 +1401,20 @@ function openSearchWindow(id, i){
   state.autos[id] = { state: "wait" };
   return w;
 }
+// открыть источники вкладками (без «Шаттла» и помощника) — openSearchWindow
+// каждому; не открывшиеся получают честную кнопку в чипах. → сколько открыто
+function openSources(ids, noExt){
+  var opened = 0;
+  ids.forEach(function(id, i){
+    if (openSearchWindow(id, state.openedIds.length + i, noExt)) opened++;
+    else if (!settled(id)) state.autos[id] = { state: "err", msg: "окно заблокировано", blocked: true };
+  });
+  if (opened) state.tabsOpened = true;
+  return opened;
+}
 function openWorkerWindow(q){
   var base = location.href.split("#")[0].split("?")[0];
   var url = base + "?q=" + encodeURIComponent(q) + "#fsWorker";
-  if (state.extMode){
-    // окно-анимация — тоже вкладкой через расширение (активной, поверх)
-    try { window.postMessage({ fsExtOpen: { url: url, active: true } }, location.origin); return true; }
-    catch(e){ state.extMode = false; }
-  }
   var aw = (screen && screen.availWidth) || 1280, ah = (screen && screen.availHeight) || 800;
   var f = "popup=yes,width=780,height=640,left=" + Math.round(Math.max(0, (aw - 780) / 2)) +
           ",top=" + Math.round(Math.max(0, (ah - 640) / 2));
@@ -1247,12 +1428,16 @@ function closeOurWindows(){
   try { if (workerRef && !workerRef.closed) workerRef.close(); } catch(e){}
 }
 function openEngineTab(id){
-  // ручной канал: окно по кнопке в чипах
-  var w = openSearchWindow(id, state.openedIds.length);
-  if (w){
+  // ручной канал: вкладка по кнопке в чипах; с расширением закладка не нужна
+  var w = openSearchWindow(id, state.openedIds.length, state.channel === "windows");
+  if (w && w.ext){
+    courier("открыл <b>" + esc(engineName(id)) + "</b> вкладкой расширения — выдача придёт сама, вкладка закроется" +
+      (state.finalized ? "; итог пересоберётся сам" : ""));
+    addLog("открыл вкладку " + esc(engineName(id)) + " по кнопке — расширением");
+  } else if (w){
     courier("открыл <b>" + esc(engineName(id)) + "</b>: один клик по закладке «📨 в фильтр товаров» — окно само передаст результат и закроется" +
       (state.finalized ? "; итог пересоберётся сам" : ""));
-    addLog("открыл окно " + engineName(id) + " по кнопке");
+    addLog("открыл окно " + esc(engineName(id)) + " по кнопке");
   } else {
     courier("браузер не дал открыть окно — разреши всплывающие окна для этого сайта (значок в адресной строке) и нажми кнопку снова");
   }
@@ -1471,10 +1656,10 @@ function baseFlags(o){
 }
 
 // ---- рендер итогов -------------------------------------------------------------
-// домен-источник в одну строку
-function hostShort(u){
-  var m = /^https?:\/\/([^\/"']+)/.exec(String(u || ""));
-  return m ? m[1].replace(/^www\./, "") : String(u || "");
+// адрес картинки товара из выдачи: только http(s) — иначе плейсхолдер
+function imgUrl(u){
+  u = String(u || "").trim();
+  return /^https?:\/\/[^\s"'<>]+/i.test(u) ? u : "";
 }
 
 // в названии есть и бренд, и модель из плана (модель — слитно, через дефис или
@@ -1602,23 +1787,24 @@ function renderResults(offers, f){
       var approx = o.priceVia === "snippet" ? "≈" : "";
       var tag = o.priceVia === "market" ? "<span class='ec-tag'>маркетплейс</span>" :
                 o.priceVia === "snippet" ? "<span class='ec-tag dim'>≈ из выдачи</span>" : "";
-      return "<a class='ec-src' href='" + esc(o.url) + "' target='_blank' rel='noopener noreferrer' title='" +
+      return "<a class='ec-src' href='" + esc(safeUrl(o.url)) + "' target='_blank' rel='noopener noreferrer' title='" +
         esc(String(o.title || "").slice(0, 140)) + "'>" +
-        "<span class='ec-shop'>" + esc(hostShort(o.url)) + "</span>" +
+        "<span class='ec-shop'>" + esc(FS.hostOf(o.url) || "ссылка") + "</span>" +
         (o.price ? "<span class='ec-price price'>" + approx + " " + esc(fmtPrice(o.price, o.currency)) + "</span>" : "<span class='ec-price price dim'>—</span>") +
         tag + "</a>";
     }).join("");
     var verified = g.srcs.some(function(x){ return x.verified; });
     // картинка товара (из выдачи), если не загрузилась — плейсхолдер с буквой
-    var th = g.img
-      ? "<img class='ec-th' src='" + esc(g.img) + "' alt='' loading='lazy'>"
+    var img = imgUrl(g.img);
+    var th = img
+      ? "<img class='ec-th' src='" + esc(img) + "' alt='' loading='lazy' referrerpolicy='no-referrer'>"
       : "<div class='ec-th ph'>" + esc((g.title || "?").charAt(0).toUpperCase()) + "</div>";
     var whyLine = g.verdict !== "main"
       ? "<div class='why'>" + esc(g.reason || "похожая: неполное совпадение с запросом") + "</div>" : "";
     c.innerHTML =
       th +
       "<div class='ec-name'>" +
-        "<a class='t' href='" + esc(g.url) + "' target='_blank' rel='noopener noreferrer'>" + esc(g.title) + "</a>" +
+        "<a class='t' href='" + esc(safeUrl(g.url)) + "' target='_blank' rel='noopener noreferrer'>" + esc(g.title) + "</a>" +
         whyLine +
         "<div class='ec-meta'>" + (verified ? "проверенная карточка товара · " : "") + "источников: " + g.srcs.length +
           (state.usedFallback ? " · фолбэк" : "") + "</div>" +
@@ -1667,15 +1853,15 @@ function renderHidden(list){
   $("hid").innerHTML = list.map(function(h){
     var o = h.offer || h;
     return "<div class='hid'><div class='r'>✗ " + esc(h.reason || o.reason || "") + "</div>" +
-      "<a href='" + esc(o.url) + "' target='_blank' rel='noopener noreferrer'>" +
+      "<a href='" + esc(safeUrl(o.url)) + "' target='_blank' rel='noopener noreferrer'>" +
       esc(String(o.title || "").slice(0, 90)) + "</a></div>";
   }).join("");
 }
 
 // ============================================================================
-// ПОТОК ПОИСКА: «искать» → открываю вкладки с твоим запросом → в каждой
-// вкладке один клик по закладке «📨 в фильтр» (или ноль кликов со
-// пользовательским скриптом) → вкладка сама шлёт выдачу и закрывается →
+// ПОТОК ПОИСКА: «искать» → страница выбирает канал (помощник, расширение,
+// «Шаттл» или окна) и открывает источники → выдачи приходят сами (помощник,
+// расширение, скрипт-мост) или одним кликом по закладке «📨 в фильтр» →
 // две выдачи → итог с медианой собирается здесь сам.
 // ============================================================================
 function startSearch(){
@@ -1688,13 +1874,14 @@ function startSearch(){
   state.pages = []; state.pastedIds = []; state.openedIds = []; state.autos = {};
   state.dedupTs = {};   // дедуп отчётов — на новый поиск с чистого листа
   state.aiAnswers = [];
-  for (var k in bridgeTried) delete bridgeTried[k];
   state.shopReports = []; state.shopOffers = []; state.usedFallback = false;
   state.query = q; state.finalized = false; state.searching = true;
   state.tabsOpened = false; state.passForced = false; state.stepOffered = null;
   state.lastFilter = null; state.note = "";
   stopShuttle();        // шаттл прежнего поиска больше не нужен
+  stopHelper();         // помощник прежнего поиска — тоже (он закроет браузер)
   state.helperReady = false;
+  state.helperInfo = null;
 
   buildStages();
   ensureQuery(false);
@@ -1715,55 +1902,77 @@ function startSearch(){
   }, function(){ return []; });
 
   // канал страница выбирает сама (шаг 8) и показывает его в строке статуса
-  probeHelper(function(helperOk){
+  probeHelper(function(helperOk, why, info){
     state.helperReady = helperOk;
-    if (Ch && Ch.HELPER.enabled && !helperOk)
-      addLog("помощник не ответил (" + Ch.HELPER.base + "). " + Ch.LOCAL_NET_HINT, "warn");
+    state.helperInfo = info;
+    if (Ch && Ch.HELPER.enabled && !helperOk && why !== "off"){
+      if (info && info.browser && info.browser.ok === false)
+        addLog("помощник работает, но " + esc(info.browser.error || "без браузера") + " — ищу другим каналом", "warn");
+      else if (why === "timeout")
+        addLog("помощник на " + Ch.HELPER.base + " не ответил за секунду. " + Ch.LOCAL_NET_HINT, "warn");
+      else
+        addLog("локальный помощник не запущен (" + Ch.HELPER.base + ") — канал без него");
+      if (why === "timeout")
+        // браузер мог показать вопрос о локальной сети и ждать ответа: смотрим
+        // ещё раз, дольше — ответит, и следующий поиск пройдёт через помощника
+        probeHelper(function(ok2, why2, info2){
+          if (!ok2) return;
+          state.helperReady = true;
+          state.helperInfo = info2;
+          addLog("помощник ответил — следующий поиск пройдёт через него, без кликов");
+        }, Ch.HELPER.slowProbeMs);
+    }
     var channel = chooseChannel();
-    if (channel === "helper"){
-      // этап 3 (помощник) ещё не собран: канал выбирается только при
-      // HELPER.enabled — ветка ждёт его реализации
-      addLog("помощник найден, но этап 3 ещё не собран — ищу «Шаттлом»", "warn");
-      channel = state.channel = shuttlePossible() ? "shuttle" : "windows";
+    if (channel === "helper" && !startHelper()){
+      channel = state.channel = fallbackChannel();
+      state.channelWhy = "помощник не принял план — запасной канал";
     }
     addLog("канал сбора: " + (Ch ? Ch.label(channel) : channel) + " — " + state.channelWhy);
     renderChannel();
+    var intent = state.plan ? state.plan.intentRu : "без плана";
 
-    if (channel === "extension"){
-      // расширение: поисковики плана под капотом с куками пользователя, вкладки
-      // не нужны; площадки мост не фетчит — они остаются кнопками «вкладкой»
-      planSerpSources().forEach(function(id){ if (!bridgeTried[id]) bridgeFetchEngine(id); });
-      state.queue.forEach(function(id){
-        if (MARKET_IDS.indexOf(id) >= 0) state.autos[id] = { state: "err", msg: "площадка — только вкладкой", blocked: true };
-      });
-      courier("мост активен: поисковики идут под капотом с твоими куками, окна не открываются");
-      addLog("ищу «" + esc(q) + "»: поисковики под капотом (расширение), магазины напрямую");
+    if (channel === "helper"){
+      // этап 3: помощник сам обходит источники в отдельном профиле браузера —
+      // окна и закладка не нужны; отчёты принимает helperResult
+      addLog("ищу «" + esc(q) + "» (" + esc(intent) + "): канал — локальный помощник, " +
+             state.queue.length + " источников по одному");
+      courier("помощник сам обходит источники — ничего нажимать не нужно, окна не открываются");
+    } else if (channel === "extension"){
+      // расширение: каждую выдачу открывает фон (tabs.create, в фоне) и помечает
+      // как «нашу» — она отчитывается сама и закрывается. Окна и окно-анимация
+      // не нужны: прогресс виден в чипах и строке статуса
+      var openedE = openSources(state.queue, false);
+      if (!openedE){
+        courier("расширение не открыло ни одной вкладки — открой источники кнопками в «технических деталях» или переустанови расширение");
+      } else {
+        courier("расширение открывает <b>" + openedE + "</b> из " + state.queue.length + " источников: " +
+          esc(state.queue.map(engineName).join(", ")) + " — выдачи придут сами и вкладки закроются, ничего нажимать не нужно");
+      }
+      addLog("ищу «" + esc(q) + "» (" + esc(intent) + "): канал — расширение-мост, открыто " +
+        openedE + " из " + state.queue.length + " источников");
     } else if (channel === "shuttle" && startShuttle() !== false){
       // «Шаттл»: одна вкладка идёт по очереди источников (подсказка — в строке статуса)
       state.tabsOpened = true;
-      addLog("ищу «" + esc(q) + "» (" + (state.plan ? state.plan.intentRu : "без плана") + "): канал «Шаттл», закладка нужна на каждой выдаче");
+      addLog("ищу «" + esc(q) + "» (" + esc(intent) + "): канал «Шаттл», закладка нужна на каждой выдаче");
       var boS = $("bridgeOff");
       if (boS) boS.hidden = false;
     } else {
       state.channel = "windows";
       // окна источников из плана каскадом (друг под другом), последним —
       // окно-анимация: оно перекрывает всю стопку и показывает живой прогресс
-      var opened = 0, failed = [];
-      state.queue.forEach(function(id, i){
-        if (openSearchWindow(id, i)) opened++; else failed.push(engineName(id));
-      });
-      state.tabsOpened = opened > 0;
+      var opened = openSources(state.queue, true);
       var workerOk = opened > 0 && openWorkerWindow(q);
       if (!opened){
         courier("браузер заблокировал окна поиска — разреши всплывающие окна для этого сайта (значок в адресной строке) и нажми «искать» ещё раз, либо открой источники кнопками в «технических деталях»");
         addLog("окна заблокированы браузером", "warn");
       } else {
+        var failed = state.queue.filter(function(id){ var a = state.autos[id]; return !!(a && a.state === "err"); }).map(engineName);
         courier("открыл <b>" + opened + "</b> окон: " + esc(state.queue.map(engineName).join(", ")) +
           ". Со скриптом окна отчитываются сами и закрываются; без него — один клик по закладке «📨 в фильтр» в каждом" +
           (failed.length ? ". Не открылись: " + esc(failed.join(", ")) + " — кнопки в «технических деталях»" : ""));
-        addLog("ищу «" + esc(q) + "» (" + (state.plan ? state.plan.intentRu : "без плана") + "): открыл " + opened +
-          " окон: " + state.queue.map(engineName).join(", ") + (workerOk ? " + окно поиска" : "") +
-          (failed.length ? "; не открылись: " + failed.join(", ") : ""));
+        addLog("ищу «" + esc(q) + "» (" + esc(intent) + "): открыл " + opened +
+          " окон: " + esc(state.queue.map(engineName).join(", ")) + (workerOk ? " + окно поиска" : "") +
+          (failed.length ? "; не открылись: " + esc(failed.join(", ")) : ""));
       }
       var bo = $("bridgeOff");
       if (bo) bo.hidden = false;
@@ -1790,6 +1999,10 @@ function finishSearch(){
   try { window.focus(); } catch(e){}
   var late = (state.channel === "shuttle" && state.shuttle && !state.shuttle.done) ?
     "шаттл ещё идёт по источникам — закладка на следующей выдаче довезёт остальное, итог пересчитается сам" :
+    (state.channel === "helper" && state.helper) ?
+    "помощник ещё идёт по источникам — остальное довезёт сам, итог пересчитается сам" :
+    (state.channel === "extension" && !passSettled()) ?
+    "вкладки расширения ещё идут — довезут остальное сами, итог пересчитается сам" :
     "поздние окна пересчитают его сами";
   courier("итог собран из " + FS.plural(srcs, "поисковика", "поисковиков", "поисковиков") + "; " + late + ". Цены с площадок — кнопки в «технических деталях»");
   addLog("итог собран: " + FS.plural(srcs, "источник", "источника", "источников") + ", ИИ-ответов: " + state.aiAnswers.length);
@@ -1817,9 +2030,9 @@ function rerunFinal(){
 
 // ---- лестница ослабления (P14) -------------------------------------------------
 // Шаг вниз — только когда все источники текущего прохода отчитались (или итог
-// собран кнопкой «готово») и основных карточек меньше трёх. С расширением
-// поисковики переспрашиваются сами; с окнами — кнопка в строке статуса:
-// браузер не даёт открыть окно без клика пользователя
+// собран кнопкой «готово») и основных карточек меньше трёх. Когда поиск идёт
+// расширением, шаг переспрашивается сам (вкладки откроет оно); иначе — кнопка
+// в строке статуса: браузер не даёт открыть вкладку «Шаттла» или окно без клика
 function maybeStepDown(){
   var p = state.plan, lf = state.lastFilter;
   if (!p || !FP || !lf || !state.finalized) return;
@@ -1835,46 +2048,53 @@ function maybeStepDown(){
   var next = state.ladderStep + 1;
   var line = "шаг " + (next + 1) + " из " + (last + 1) + " — " + p.ladder.ru[next].name + ": «" + p.ladder.ru[next].q + "»";
   var whyFew = "основных предложений с ценой меньше трёх (" + mainPriced + ")";
-  if (state.bridge.ready && planSerpSources().length){
-    state.ladderStep = next; state.passForced = false;
-    state.finalized = false; state.searching = true;
-    addLog(whyFew + " — лестница ослабления, " + line, "warn");
-    detLine(6, "<span class='warn'>• лестница ослабления (" + whyFew + "): " + esc(line) + "</span>");
-    renderPlan();
-    for (var k in bridgeTried) delete bridgeTried[k];
-    planSerpSources().forEach(function(id){ bridgeFetchEngine(id); });
-    renderChips();
-    renderStatus();
-  } else {
-    state.stepOffered = next;
-    addLog(whyFew + " — предлагаю лестницу ослабления, " + line, "warn");
-    detLine(6, "<span class='warn'>• лестница ослабления (" + whyFew + "): " + esc(line) + " — кнопка в строке статуса</span>");
-    renderStatus();
-  }
+  var auto = state.channel === "extension" && state.extMode && planSerpSources().length > 0;
+  state.stepOffered = next;
+  addLog(whyFew + (auto ? " — лестница ослабления сама, " : " — предлагаю лестницу ослабления, ") + esc(line), "warn");
+  detLine(6, "<span class='warn'>• лестница ослабления (" + whyFew + "): " + esc(line) +
+    (auto ? "" : " — кнопка в строке статуса") + "</span>");
+  if (auto) openLadderStep(true);
+  else renderStatus();
 }
-function openLadderStep(){
+// шаг лестницы: auto — расширение открывает вкладки шага само; без auto — по
+// кнопке в строке статуса (помощник обойдёт шаг сам, «Шаттл» — новой вкладкой,
+// иначе — окна)
+function openLadderStep(auto){
   var p = state.plan;
   if (!p || state.stepOffered == null) return;
   state.ladderStep = state.stepOffered; state.stepOffered = null; state.passForced = false;
   var st = p.ladder.ru[state.ladderStep];
   var line = "шаг " + (state.ladderStep + 1) + " из " + p.ladder.ru.length + " — " + st.name + ": «" + st.q + "»";
-  addLog("лестница ослабления, " + line);
+  if (auto){
+    // новый проход: отчёты прежнего прохода не считаются — итог пересоберётся,
+    // когда все источники шага отчитаются или откажутся
+    state.pastedIds = [];
+    state.finalized = false; state.searching = true;
+    stage(2, "active");
+  }
+  addLog("лестница ослабления, " + esc(line));
   detLine(6, "• лестница ослабления: " + esc(line));
   renderPlan();
   var serp = planSerpSources();
-  if (state.channel === "shuttle" && serp.length && startShuttle(serp)){
-    // «Шаттл»: новая вкладка с очередью шага, остальное — как в начале поиска
-    addLog("лестница ослабления: шаттл шага — " + serp.map(engineName).join(" → "));
+  if (state.channel === "helper" && state.helperReady && serp.length && startHelper(serp)){
+    // помощник: шаг лестницы он обходит сам, отчёты придут как в начале поиска
+    addLog("лестница ослабления: помощник обходит шаг сам — " + esc(serp.map(engineName).join(" → ")));
     renderChips();
     renderStatus();
     return;
   }
-  var opened = 0, failed = [];
-  planSerpSources().forEach(function(id, i){
-    if (openSearchWindow(id, state.openedIds.length + i)) opened++; else failed.push(engineName(id));
-  });
-  courier("смягчил запрос (" + st.name + "): открыл " + opened + " окон — " +
-    esc(planSerpSources().map(engineName).join(", ")) + (failed.length ? "; не открылись: " + esc(failed.join(", ")) : ""));
+  if (!auto && state.channel === "shuttle" && serp.length && startShuttle(serp)){
+    // «Шаттл»: новая вкладка с очередью шага, остальное — как в начале поиска
+    addLog("лестница ослабления: шаттл шага — " + esc(serp.map(engineName).join(" → ")));
+    renderChips();
+    renderStatus();
+    return;
+  }
+  var opened = openSources(serp, !auto && state.channel === "windows");
+  var failed = serp.filter(function(id){ var a = state.autos[id]; return !!(a && a.state === "err"); }).map(engineName);
+  courier("смягчил запрос (" + esc(st.name) + "): " +
+    (opened ? "открыл " + opened + " окон — " : "окна не открылись — ") +
+    esc(serp.map(engineName).join(", ")) + (failed.length ? "; не открылись: " + esc(failed.join(", ")) : ""));
   renderChips();
   renderStatus();
 }
@@ -1896,7 +2116,7 @@ function runAll(){
   $("out").innerHTML = "";
   $("hidbox").hidden = true;
   state.finalized = true; state.searching = false; state.note = "";
-  addLog("разбираю вручную: " + FS.plural(state.pages.length, "страница", "страницы", "страниц") + ", запрос «" + state.query + "»");
+  addLog("разбираю вручную: " + FS.plural(state.pages.length, "страница", "страницы", "страниц") + ", запрос «" + esc(state.query) + "»");
   rerunFinal();
 }
 
@@ -1943,19 +2163,15 @@ function download(name, content, mime){
 }
 
 // ---- сброс ------------------------------------------------------------------------
+// поиск — с чистого листа; браузер — как был: расширение и скрипт-мост остаются
+// подключёнными, отметка об устаревшей вкладке тоже
 function resetAll(){
   try { if (workerRef && !workerRef.closed) workerRef.close(); } catch(e){}
   workerRef = null;
+  popupRefs = {};
   stopShuttle();
-  state = { query: "", translated: null, plan: null, ladderStep: 0, stepOffered: null,
-            passForced: false, lastFilter: null, note: "",
-            pages: [], aiAnswers: [], shopReports: [], shopOffers: [], shopsPromise: null,
-            offers: [], usedFallback: false, searching: false, finalized: false,
-            queue: [], pastedIds: [], openedIds: [], tabsOpened: false,
-            channel: "", channelWhy: "", helperReady: false, userjs: state.userjs, shuttle: null,
-            staleVersion: state.staleVersion || "",
-            bridge: state.bridge, autos: {} };   // мост переживает сброс
-  for (var k in bridgeTried) delete bridgeTried[k];
+  stopHelper();
+  state = freshState({ extMode: state.extMode, userjs: state.userjs, staleVersion: state.staleVersion });
   $("q").value = "";
   $("prog").innerHTML = ""; $("prog").hidden = true;
   stageEls = {};
@@ -1967,7 +2183,7 @@ function resetAll(){
   ["planBox", "aiBox"].forEach(function(id){ var b = $(id); if (b){ b.innerHTML = ""; b.hidden = true; } });
   var tech = $("tech"); if (tech) tech.open = false;
   var bo = $("bridgeOff");
-  if (bo && !state.bridge.ready) bo.hidden = false;
+  if (bo && !state.extMode) bo.hidden = false;
   renderChannel();
   courier("");
   updatePasteHint();
@@ -1997,10 +2213,6 @@ function runSuggest(){
 
 // ---- события -----------------------------------------------------------------------
 document.addEventListener("paste", handlePasteEvent);
-setTimeout(function pingBridge(){
-  window.postMessage({ type: "FS_BRIDGE_PING" }, location.protocol === "file:" ? "*" : location.origin);
-  setTimeout(pingBridge, 3000);
-}, 400);
 document.addEventListener("dragover", function(e){ e.preventDefault(); });
 document.addEventListener("drop", function(e){
   e.preventDefault();
@@ -2023,7 +2235,7 @@ $("courier").addEventListener("click", function(e){
   var b = t && t.closest ? t.closest("button[data-act]") : null;
   if (!b) return;
   var act = b.getAttribute("data-act");
-  if (act === "step") openLadderStep();
+  if (act === "step") openLadderStep(false);
   else if (act === "setup") openSetup();
 });
 // этап 0: контрольный запрос — подставить и искать; диалект — отметка о проверке

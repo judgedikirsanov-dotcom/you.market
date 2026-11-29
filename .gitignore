@@ -16,3 +16,6 @@ dist/
 .DS_Store
 Thumbs.db
 *.log
+
+# сборка помощника (apps/helper/build.js)
+apps/helper/build/

@@ -4,10 +4,10 @@
 const path = require("path");
 const FB = require(path.join(__dirname, "..", "apps", "web", "bridge-lib.js"));
 
-let fails = 0;
+let passed = 0, fails = 0;
 function check(name, cond, extra){
   console.log((cond ? "✓" : "✗") + " " + name + (extra ? " | " + extra : ""));
-  if (!cond) fails++;
+  if (cond) passed++; else fails++;
 }
 
 // ---- парсеры на синтетических фиксaturах -------------------------------------
@@ -114,4 +114,6 @@ try {
   check("parseBingHtml на реальном HTML", rr.length >= 5, "items=" + rr.length);
 } catch(e){ console.log("(реальный /tmp/r_bing.html недоступен — пропускаю)"); }
 
+if (fails){ console.log("ПРОВАЛЕНО: " + fails); }
+else console.log("ВСЕ ТЕСТЫ БИБЛИОТЕКИ МОСТА ЗЕЛЁНЫЕ (" + passed + " проверок)");
 process.exit(fails ? 1 : 0);

@@ -1,0 +1,231 @@
+// ============================================================================
+// fake_net.js — поддельная сеть для тестов помощника: HTTPS-сервер на 127.0.0.1
+// с самоподписанным сертификатом, который отвечает за все источники поиска.
+//
+// Браузер помощника запускается с --host-resolver-rules (имена источников →
+// этот сервер) и --ignore-certificate-errors, поэтому для страницы в вкладке
+// адрес настоящий — https://yandex.ru/search/?text=… — и FSBridge.collect()
+// работает ровно как на живом сайте: тот же хост, тот же параметр запроса.
+//
+// Страницы собраны по разметке, которую разбирают парсеры bridge-lib.js и
+// core.js. Управление через параметры адреса:
+//   fsblock=1   страница-заглушка (капча) — как антибот поисковика
+//   fsblank=1   пустая страница — результатов нет, уходит html
+//   fsslow=N    ответ держится N миллисекунд — проверка отмены и замены поиска
+//   fslate=N    (Яндекс) выдача появляется через N мс после загрузки — рисует скрипт
+//   fsdrop=1    соединение обрывается без ответа — сбой сети
+//   fsn=N       сколько результатов на странице (по умолчанию 6)
+//
+// Опции startFakeNet: hosts — дополнительные имена (тем же сервером), siteDir —
+// папка страницы сайта: тогда хост сайта отдаёт её файлы по настоящему адресу
+// https://judgedikirsanov-dotcom.github.io/you.market/… — контент-скрипт
+// расширения (apps/ext/tests/ext_e2e.js) работает только на этом хосте.
+// ============================================================================
+"use strict";
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const https = require("https");
+const { spawnSync } = require("child_process");
+
+const HOSTS = ["yandex.ru", "ya.ru", "www.google.com", "google.com", "www.bing.com", "bing.com",
+               "lite.duckduckgo.com", "html.duckduckgo.com", "duckduckgo.com", "search.brave.com", "brave.com",
+               "www.mojeek.com", "mojeek.com", "marginalia-search.com", "www.ozon.ru", "ozon.ru",
+               "www.avito.ru", "avito.ru", "aliexpress.ru"];
+const SITE_HOST = "judgedikirsanov-dotcom.github.io";
+const SITE_PREFIX = "/you.market";
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+                ".json": "application/json; charset=utf-8", ".css": "text/css; charset=utf-8",
+                ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon" };
+
+// где openssl: переменная FS_OPENSSL, затем PATH, затем известные папки Windows
+// (там openssl обычно лежит только внутри Git for Windows и в PATH не попадает)
+function opensslPath(){
+  const cands = [process.env.FS_OPENSSL, process.env.OPENSSL, "openssl"].filter(Boolean);
+  if (process.platform === "win32"){
+    ["C:\\Program Files\\Git\\usr\\bin\\openssl.exe", "C:\\Program Files\\Git\\mingw64\\bin\\openssl.exe",
+     "C:\\Program Files\\OpenSSL-Win64\\bin\\openssl.exe"].forEach((p) => { if (fs.existsSync(p)) cands.push(p); });
+  }
+  for (const c of cands){
+    const r = spawnSync(c, ["version"], { encoding: "utf8", timeout: 5000 });
+    if (!r.error && r.status === 0) return c;
+  }
+  return null;
+}
+
+// есть ли openssl (нужен для самоподписанного сертификата)
+function opensslAvailable(){
+  return !!opensslPath();
+}
+
+// самоподписанный сертификат на два дня — только для тестов; ключ создаётся
+// во временной папке и никуда не попадает
+function makeCert(dir, hosts){
+  fs.mkdirSync(dir, { recursive: true });
+  const key = path.join(dir, "key.pem"), cert = path.join(dir, "cert.pem");
+  const openssl = opensslPath();
+  const base = ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=fs-helper-test"];
+  let r = spawnSync(openssl, base.concat(["-addext", "subjectAltName=" + hosts.map((h) => "DNS:" + h).join(",")]),
+                    { encoding: "utf8", timeout: 20000 });
+  if (r.status !== 0)
+    r = spawnSync(openssl, base, { encoding: "utf8", timeout: 20000 });   // старый openssl без -addext
+  if (r.status !== 0 || !fs.existsSync(key) || !fs.existsSync(cert))
+    throw new Error("openssl не создал сертификат: " + String(r.stderr || r.error || "").slice(0, 300));
+  return { key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
+}
+
+function esc(s){ return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+
+// заголовок результата — с запросом, чтобы проверить, что запрос дошёл до страницы
+function title(q, i){ return esc(q) + " — вариант " + i + ", велосипед горный " + ["Stels", "Forward", "Stark", "Merida", "Trek", "Giant"][i % 6] + " 27,5"; }
+
+function page(host, q, o){
+  const n = o.n;
+  const link = (i) => "https://shop-" + i + ".example/item/" + i + "?q=" + encodeURIComponent(q);
+  let body = "";
+  if (/yandex\.ru$|ya\.ru$/.test(host)){
+    body = "<h1>Яндекс: нашли " + n + " результатов</h1><div id='serp'>";
+    for (let i = 1; i <= n; i++)
+      body += "<div class='serp-item'><a class='organic__url' href='" + link(i) + "'>" + title(q, i) + "</a></div>";
+    body += "</div>";
+    body += "<div class='neuro'><h2>Нейро</h2><div><p>" + esc(q) + ": по выдаче источников видно, что цены на горные велосипеды " +
+            "с колёсами 27,5 дюймов начинаются от двенадцати тысяч рублей; перед покупкой стоит сравнить размеры рамы, " +
+            "тип тормозов и наличие амортизационной вилки в конкретной комплектации выбранной модели.</p></div></div>";
+    // выдача появляется позже события load — как на страницах, которые рисует скрипт
+    if (o.late){
+      const items = [];
+      for (let i = 1; i <= n; i++) items.push("<a class='organic__url' href='" + link(i) + "'>" + title(q, i) + "</a>");
+      body = "<h1>Яндекс</h1><div id='serp'></div><script>setTimeout(function(){ document.getElementById('serp').innerHTML = " +
+             JSON.stringify(items.join("")) + "; }, " + o.late + ");</script>";
+    }
+  } else if (/google\.com$/.test(host)){
+    body = "<h1>Поиск в Google</h1><div id='search'>";
+    for (let i = 1; i <= n; i++)
+      body += "<a href=\"/url?q=" + link(i) + "&amp;sa=U\">" + title(q, i) + "</a><br>";
+    body += "</div>";
+  } else if (/bing\.com$/.test(host)){
+    body = "<ol id='b_results'>";
+    for (let i = 1; i <= n; i++)
+      body += "<li class='b_algo'><h2><a href='" + link(i) + "'>" + title(q, i) + "</a></h2></li>";
+    body += "</ol>";
+  } else if (/duckduckgo\.com$/.test(host)){
+    body = "<div class='results'>";
+    for (let i = 1; i <= n; i++)
+      body += "<a class='result__a' href='//duckduckgo.com/l/?uddg=" + encodeURIComponent(link(i)) + "'>" + title(q, i) + "</a>";
+    body += "</div>";
+  } else if (/ozon\.ru$/.test(host)){
+    const items = [];
+    for (let i = 1; i <= n; i++)
+      items.push({ "@type": "Product", name: title(q, i), url: "https://www.ozon.ru/product/" + (1000 + i) + "/",
+                   offers: { "@type": "Offer", price: 12990 + i * 750, priceCurrency: "RUB" } });
+    body = "<h1>Результаты поиска</h1><script type='application/ld+json'>" + JSON.stringify(items) + "</script>";
+  } else if (/avito\.ru$/.test(host)){
+    body = "<div data-marker='catalog-serp'>";
+    for (let i = 1; i <= n; i++)
+      body += "<div class='item'><a data-marker='item-title' href='/item_" + i + "'>" + title(q, i) + "</a>" +
+              "<meta itemprop='price' content='" + (8500 + i * 300) + "'></div>";
+    body += "</div>";
+  } else if (/aliexpress\.ru$/.test(host)){
+    const parts = [];
+    for (let i = 1; i <= n; i++)
+      parts.push({ itemId: String(100200300 + i), title: title(q, i), formatedAmount: (5990 + i * 100) + " ₽" });
+    body = "<h1>AliExpress</h1><script>window.__INITIAL_STATE__ = " + JSON.stringify({ items: parts }) + ";</script>";
+  } else {   // brave / mojeek / marginalia — generic: длинные заголовки
+    body = "<ul class='results-standard'>";
+    for (let i = 1; i <= n; i++)
+      body += "<li><a class='snippet-title' href='" + link(i) + "'>" + title(q, i) + "</a></li>";
+    body += "</ul>";
+  }
+  return "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>" + esc(host) + ": " + esc(q) + "</title></head><body>" + body + "</body></html>";
+}
+
+function blockPage(host, q){
+  const yandex = /yandex\.ru$|ya\.ru$/.test(host);
+  return "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>Подтверждение</title>" +
+         (yandex ? "" : "<script src='https://www.google.com/recaptcha/api.js'></script>") + "</head><body>" +
+         (yandex ? "<div class='SmartCaptcha'>Подтвердите, что запросы отправлял человек</div>" :
+                  "<h1>Our systems have detected unusual traffic from your computer network</h1><div class='g-recaptcha'></div>") +
+         "</body></html>";
+}
+
+// страница сайта из папки apps/web (+ version.json рядом) — по настоящему
+// адресу: /you.market/ → index.html, /you.market/<файл> → файл из папки.
+// Выход за пределы папки — 404
+function serveSite(req, res, u, dir){
+  const bad = (code, text) => { res.writeHead(code, { "Content-Type": "text/plain; charset=utf-8" }); res.end(text); };
+  let rel;
+  try { rel = decodeURIComponent(u.pathname); } catch(e){ return bad(404, "bad path"); }
+  if (rel === SITE_PREFIX || rel === SITE_PREFIX + "/") rel = SITE_PREFIX + "/index.html";
+  if (rel.indexOf(SITE_PREFIX + "/") !== 0) return bad(404, "нет такого адреса");
+  const file = path.join(dir, rel.slice(SITE_PREFIX.length + 1));
+  const back = path.relative(dir, file);
+  if (back.startsWith("..") || path.isAbsolute(back)) return bad(404, "вне папки");
+  fs.readFile(file, (err, data) => {
+    if (err) return bad(404, "нет файла");
+    res.writeHead(200, { "Content-Type": TYPES[path.extname(file).toLowerCase()] || "application/octet-stream", "Cache-Control": "no-store" });
+    res.end(data);
+  });
+}
+
+// → Promise<{ port, rules, browserArgs, hits, close() }>
+//   rules       — значение --host-resolver-rules
+//   browserArgs — готовые флаги для запуска браузера (правила имён + сертификат)
+//   hits        — запросы источников: { host, path, q, at }
+// opts: hosts — дополнительные имена; siteDir — папка страницы сайта
+async function startFakeNet(opts){
+  opts = opts || {};
+  if (!opensslAvailable()) throw Object.assign(new Error("нет openssl — самоподписанный сертификат для теста не создать"), { code: "ENOSSL" });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-cert-"));
+  const hosts = HOSTS.concat((opts.hosts || []).filter((h) => HOSTS.indexOf(h) < 0));
+  const creds = makeCert(dir, hosts);
+  const site = opts.siteDir ? path.resolve(opts.siteDir) : null;
+  const hits = [];
+  const server = https.createServer(creds, (req, res) => {
+    const u = new URL(req.url, "https://" + (req.headers.host || "yandex.ru"));
+    const host = String(req.headers.host || "").split(":")[0];
+    if (site && host === SITE_HOST){
+      hits.push({ host: host, path: u.pathname, q: "", at: Date.now(), site: true });
+      return serveSite(req, res, u, site);
+    }
+    const q = u.searchParams.get("text") || u.searchParams.get("q") || u.searchParams.get("query") || u.searchParams.get("SearchText") || "";
+    hits.push({ host: host, path: u.pathname + u.search, q: q, at: Date.now() });
+    if (u.searchParams.get("fsdrop")){ req.socket.destroy(); return; }   // обрыв соединения — как сбой сети
+    const send = () => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(u.searchParams.get("fsblock") ? blockPage(host, q) :
+              u.searchParams.get("fsblank") ? "<!doctype html><html><body><h1>Ничего не найдено</h1></body></html>" :
+              page(host, q, { n: parseInt(u.searchParams.get("fsn") || "6", 10) || 6,
+                              late: parseInt(u.searchParams.get("fslate") || "0", 10) || 0 }));
+    };
+    const slow = parseInt(u.searchParams.get("fsslow") || "0", 10) || 0;
+    if (slow) setTimeout(() => { try { send(); } catch (e){ /* соединение уже оборвано — например, браузер закрыли */ } }, slow);
+    else send();
+  });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(opts.port || 0, "127.0.0.1", resolve); });
+  const port = server.address().port;
+  const rules = hosts.map((h) => "MAP " + h + " 127.0.0.1:" + port).join(", ");
+  return {
+    port: port, rules: rules, hits: hits, dir: dir,
+    browserArgs: ["--host-resolver-rules=" + rules, "--ignore-certificate-errors"],
+    close: () => new Promise((resolve) => {
+      server.close(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e){} resolve(); });
+      server.closeAllConnections && server.closeAllConnections();
+    })
+  };
+}
+
+// командная строка: node apps/helper/tests/fake_net.js — поднять сеть, напечатать
+// строку JSON { port, browserArgs } и держать сервер до SIGTERM/SIGINT (так
+// сквозная проверка страницы запускает сеть и настоящего помощника отдельно)
+if (require.main === module){
+  startFakeNet().then((net) => {
+    process.stdout.write(JSON.stringify({ port: net.port, browserArgs: net.browserArgs }) + "\n");
+    const bye = () => net.close().then(() => process.exit(0));
+    process.on("SIGINT", bye);
+    process.on("SIGTERM", bye);
+  }).catch((e) => { console.error(String((e && e.message) || e)); process.exit(1); });
+}
+
+module.exports = { startFakeNet: startFakeNet, opensslAvailable: opensslAvailable, opensslPath: opensslPath,
+                   HOSTS: HOSTS, SITE_HOST: SITE_HOST, SITE_PREFIX: SITE_PREFIX };

@@ -19,16 +19,21 @@ jobs:
       - run: node apps/web/tests/planner_tests.js
       - run: node apps/web/tests/shuttle_tests.js
       - run: node tools/test_bridge_lib.js
+      - run: node apps/ext/tests/bg_tests.js
       - run: node tools/build_bookmarklet.js --check
       - run: node tools/check_versions.js
+      - run: node apps/ext/tests/ext_e2e.js
+        env:
+          FS_EXT_REQUIRE_BROWSER: "1"
       # сайт = все скрипты страницы + сама страница + номер версии;
-      # расширение лежит рядом папкой (filter-search-ext/) — «Загрузить распакованное»
+      # расширение лежит рядом папкой (filter-search-ext/) — «Загрузить распакованное»;
+      # берём только его файлы (в apps/ext есть ещё папка tests/ — ей на сайте не место)
       - name: Собрать папку сайта
         run: |
           mkdir -p dist/filter-search-ext
           cp apps/web/*.js apps/web/index.html dist/
           cp version.json dist/
-          cp apps/ext/* dist/filter-search-ext/
+          cp apps/ext/*.js apps/ext/*.json dist/filter-search-ext/
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:

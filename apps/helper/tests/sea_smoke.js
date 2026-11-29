@@ -1,0 +1,202 @@
+// ============================================================================
+// sea_smoke.js — проверка собранного исполняемого файла помощника (шаг 6):
+// тот же код, что в helper.js, но вшитый в Node.js Single Executable Application
+// (apps/helper/build.js).
+//
+//   node apps/helper/tests/sea_smoke.js ПУТЬ/К/you-market-helper[.exe]
+//   (без пути — apps/helper/build/fs-helper-<система>-<архитектура>/you-market-helper)
+//
+// Проверяет: --version (номер version.json, пустой stderr — без предупреждения
+// об экспериментальной функции), --help, неизвестный ключ, HTTP API без браузера
+// (/ping, /search с отказом «не найден браузер»), а если на машине есть браузер
+// на Chromium и openssl — настоящий обход двух источников по поддельной сети
+// fake_net.js: вшитые библиотеки страницы должны работать внутри вкладки.
+// FS_HELPER_REQUIRE_BROWSER=1 превращает пропуск в провал (CI на Linux).
+//   → «СБОРКА ПОМОЩНИКА ЗЕЛЁНАЯ (N проверок)»
+// ============================================================================
+"use strict";
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const net = require("net");
+const http = require("http");
+const { spawn, spawnSync } = require("child_process");
+const H = require("../helper.js");
+const B = require("../build.js");
+const FN = require("./fake_net.js");
+const FS = require("../../web/core.js");
+
+const ROOT = path.join(__dirname, "..", "..", "..");
+const SITE = H.SITE_ORIGIN;
+const Q = "горный велосипед 27,5";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+var passed = 0, failed = 0, skipped = 0;
+function ok(cond, name, extra){
+  if (cond){ passed++; console.log("  ✓ " + name); }
+  else { failed++; console.log("  ✗ " + name + (extra ? " — " + extra : "")); }
+}
+function eq(got, want, name){
+  const g = JSON.stringify(got), w = JSON.stringify(want);
+  ok(g === w, name, "получено " + g + ", ожидалось " + w);
+}
+async function until(fn, ms, step){
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms){
+    const v = await fn();
+    if (v) return v;
+    await sleep(step || 100);
+  }
+  return null;
+}
+function req(port, method, p, o){
+  o = o || {};
+  return new Promise((resolve, reject) => {
+    const headers = { Host: o.host || ("127.0.0.1:" + port) };
+    if (o.origin) headers.Origin = o.origin;
+    if (o.type) headers["Content-Type"] = o.type;
+    const body = o.body == null ? null : JSON.stringify(o.body);
+    if (body != null) headers["Content-Length"] = Buffer.byteLength(body);
+    const r = http.request({ host: "127.0.0.1", port: port, method: method, path: p, headers: headers, agent: false }, (res) => {
+      let data = "";
+      res.setEncoding("utf8");
+      res.on("data", (d) => { data += d; });
+      res.on("end", () => {
+        let j = null;
+        try { j = JSON.parse(data); } catch (e){}
+        resolve({ status: res.statusCode, json: j, text: data });
+      });
+    });
+    r.on("error", reject);
+    if (body != null) r.write(body);
+    r.end();
+  });
+}
+function freePort(){
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.unref();
+    s.on("error", reject);
+    s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
+const src = (id, extra) => ({ id: id, url: FS.buildEngineUrl(id, Q) + (extra || "") });
+const json = (v) => JSON.stringify(v);
+
+const exe = path.resolve(process.argv[2] || path.join(__dirname, "..", "build", "fs-helper-" + B.PLATFORM, B.EXE_NAME));
+if (!fs.existsSync(exe)){
+  console.error("✗ нет собранного файла " + exe + " — сначала node apps/helper/build.js");
+  process.exit(2);
+}
+const ver = JSON.parse(fs.readFileSync(path.join(ROOT, "version.json"), "utf8")).version;
+
+// запустить собранный файл и дождаться /ping
+async function startExe(args, log){
+  const port = await freePort();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-sea-"));
+  const proc = spawn(exe, ["--port", String(port), "--no-update", "--data-dir", dataDir].concat(args), { stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  const keep = (d) => { out = (out + d.toString("utf8")).slice(-200000); };
+  proc.stdout.on("data", keep);
+  proc.stderr.on("data", keep);
+  const exited = new Promise((resolve) => proc.once("exit", (code, sig) => resolve({ code: code, sig: sig })));
+  const ping = await until(async () => {
+    if (proc.exitCode !== null) return { dead: true, code: proc.exitCode };
+    try { const r = await req(port, "GET", "/ping"); return r.status === 200 ? r.json : null; } catch (e){ return null; }
+  }, 20000, 150);
+  return { proc: proc, port: port, ping: ping, exited: exited, out: () => out, dataDir: dataDir,
+           stop: async () => { try { proc.kill("SIGTERM"); } catch (e){} return exited; } };
+}
+
+(async function(){
+  console.log("собранный файл: " + exe + " (" + fs.statSync(exe).size + " байт)");
+
+  console.log("командная строка");
+  (function(){
+    const v = spawnSync(exe, ["--version"], { encoding: "utf8", timeout: 60000 });
+    ok(v.status === 0 && v.stdout.trim() === ver, "--version печатает номер version.json (" + ver + ")", json([v.status, v.stdout, v.stderr]));
+    ok(String(v.stderr).trim() === "", "--version пишет в stderr пусто — предупреждения об экспериментальной функции нет", String(v.stderr).slice(0, 200));
+    const h = spawnSync(exe, ["--help"], { encoding: "utf8", timeout: 60000 });
+    ok(h.status === 0 && /--port/.test(h.stdout) && /--origin/.test(h.stdout), "--help печатает подсказку", String(h.stderr).slice(0, 200));
+    ok(String(h.stderr).trim() === "", "--help пишет в stderr пусто", String(h.stderr).slice(0, 200));
+    const bad = spawnSync(exe, ["--no-such-flag"], { encoding: "utf8", timeout: 60000 });
+    ok(bad.status === 2 && /неизвестный аргумент/.test(bad.stderr), "неизвестный ключ → код 2 и объяснение", json([bad.status, bad.stderr]));
+  })();
+
+  console.log("HTTP API без браузера");
+  let h = await startExe(["--no-browser", "--quiet"]);
+  try {
+    ok(h.ping && h.ping.fsHelper === true, "файл слушает порт и отвечает на /ping", json(h.ping));
+    eq(h.ping && [h.ping.v, h.ping.browser && h.ping.browser.ok], [ver, false], "/ping: версия " + ver + ", браузер не запускался");
+    ok(h.ping && /не найден браузер/.test(h.ping.browser.error || ""), "/ping объясняет, почему нет браузера");
+    ok((await req(h.port, "GET", "/ping", { host: "evil.example:" + h.port })).status === 403, "чужой Host → 403");
+    ok((await req(h.port, "POST", "/search", { type: "application/json", body: { sid: "x", sources: [src("yandex")] } })).status === 403, "POST /search без Origin → 403");
+    const s = await req(h.port, "POST", "/search", { origin: SITE, type: "application/json",
+                                                     body: { sid: "sea-nobrowser", q: Q, sources: [src("yandex"), src("mojeek")] } });
+    ok(s.status === 202 && s.json.accepted === true && s.json.total === 2, "POST /search с origin сайта принят (202, 2 источника)", s.text.slice(0, 200));
+    const job = await until(async () => {
+      const r = await req(h.port, "GET", "/job/sea-nobrowser");
+      return r.json && r.json.finished ? r.json : null;
+    }, 15000, 150);
+    ok(!!job && job.running === false, "поиск без браузера завершается сам", json(job));
+    eq(job && job.results.map((r) => r.id), ["yandex", "mojeek"], "отчёт по каждому источнику");
+    ok(!!job && job.results.every((r) => r.state === "err" && /не найден браузер/.test(r.error)), "без браузера каждый источник отказывает честно", json(job && job.results.map((r) => r.error)));
+    ok((await req(h.port, "GET", "/", {})).text.indexOf("локальный помощник работает") > 0, "человеческая страница на /");
+  } finally {
+    const ex = await h.stop();
+    if (process.platform !== "win32") ok(ex.code === 0, "по SIGTERM файл останавливается с кодом 0", json(ex));
+  }
+
+  console.log("настоящий обход источников");
+  const browser = H.findBrowser({});
+  const openssl = FN.opensslAvailable();
+  if (!browser || !openssl){
+    const why = !browser ? "нет браузера на Chromium" : "нет openssl";
+    if (process.env.FS_HELPER_REQUIRE_BROWSER === "1"){
+      failed++;
+      console.log("  ✗ нужен браузер и openssl (FS_HELPER_REQUIRE_BROWSER=1) — " + why);
+    } else { skipped++; console.log("  · пропущено: " + why); }
+  } else {
+    const net = await FN.startFakeNet();
+    const extra = [];
+    if (typeof process.getuid === "function" && process.getuid() === 0) extra.push("--browser-arg", "--no-sandbox");
+    h = await startExe(["--headless", "--pause", "0", "--browser", browser.path]
+                       .concat(net.browserArgs.flatMap((a) => ["--browser-arg", a])).concat(extra));
+    try {
+      ok(h.ping && h.ping.browser && h.ping.browser.ok === true, "/ping: браузер найден", json(h.ping));
+      // номер версии браузера проверяем после поиска: его сообщает сам браузер
+      // при запуске (до запуска он известен не на каждой системе)
+      const s = await req(h.port, "POST", "/search", { origin: SITE, type: "application/json",
+                                                       body: { sid: "sea-search", q: Q, sources: [src("yandex", "&fsn=3"), src("google", "&fsn=2")] } });
+      ok(s.status === 202, "поиск принят", s.text.slice(0, 200));
+      const job = await until(async () => {
+        const r = await req(h.port, "GET", "/job/sea-search");
+        return r.json && r.json.finished ? r.json : null;
+      }, 90000, 250);
+      ok(!!job, "поиск завершён за отведённое время");
+      const after = await req(h.port, "GET", "/ping");
+      ok(!!(after.json && after.json.browser && /^\d+/.test(after.json.browser.version || "")), "/ping называет версию браузера", json(after.json && after.json.browser));
+      ok(!!(after.json && after.json.running === false), "после поиска помощник свободен", json(after.json));
+      eq(job && job.results.map((r) => r.id + ":" + r.state), ["yandex:ok", "google:ok"], "оба источника обойдены, по порядку", json(job && job.results.map((r) => r.id + ":" + (r.error || r.state))));
+      eq(job && job.results.map((r) => r.items), [3, 2], "число результатов на страницах", json(job && job.results.map((r) => r.items)));
+      ok(!!job && job.results.every((r) => r.webdriver === false), "браузер для источников выглядит как обычный (navigator.webdriver = false)", json(job && job.results.map((r) => r.webdriver)));
+      const yandex = job && job.results.find((r) => r.id === "yandex");
+      ok(!!yandex && /^https:\/\/yandex\.ru\/search\/\?text=/.test(yandex.url), "вкладка была на настоящем адресе источника", yandex && yandex.url);
+      ok(!!yandex && yandex.payload.items.length === 3 && /shop-1\.example/.test(yandex.payload.items[0].url), "отчёт собран вшитой библиотекой страницы (FSBridge.collect)", json(yandex && yandex.payload.items[0]));
+      ok(h.out().indexOf("браузер для сайтов выглядит как обычный") > 0, "журнал помощника: самопроверка webdriver");
+      ok(h.out().indexOf("помощник you.market " + ver) > 0, "журнал помощника начинается строкой с версией", h.out().slice(0, 300));
+      const ex = await h.stop();
+      if (process.platform !== "win32") ok(ex.code === 0, "после поиска файл останавливается по SIGTERM с кодом 0", json(ex));
+    } finally {
+      await h.stop();
+      await net.close();
+    }
+  }
+
+  console.log("");
+  if (failed){ console.log("ПРОВАЛЕНО: " + failed); process.exit(1); }
+  console.log("СБОРКА ПОМОЩНИКА ЗЕЛЁНАЯ (" + passed + " проверок" + (skipped ? ", пропущено " + skipped : "") + ")");
+})().catch(function(e){
+  console.error("проверка сборки упала с ошибкой: " + (e && e.stack || e));
+  process.exit(1);
+});

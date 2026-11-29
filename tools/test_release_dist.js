@@ -60,10 +60,19 @@ function readZip(buf){
   return { entries: entries, cdEnd: p, eocd: eocd, size: buf.length };
 }
 
-function run(args){
+// dirC — пустая папка: у команд без --helper-dir архивов помощника нет, и выпуск
+// получается детерминированно без них (как на свежей checkout-машине)
+let dirC = null;
+function raw(args){
   const r = spawnSync(process.execPath, [path.join(__dirname, "make_release_dist.js")].concat(args), { encoding: "utf8" });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
+// команды без --helper-dir получают пустую папку помощника; неполные команды
+// (например, --out без значения) идут как есть — иначе ключ съест дописанное
+function run(args){
+  return raw(args.indexOf("--helper-dir") < 0 ? args.concat(["--helper-dir", dirC]) : args);
+}
+const failsWith = function(fn){ try { fn(); return ""; } catch (e){ return e.message; } };
 function runNotes(args){
   const r = spawnSync(process.execPath, [path.join(__dirname, "release_notes.js")].concat(args), { encoding: "utf8" });
   return { code: r.status, out: r.stdout, err: r.stderr };
@@ -73,7 +82,7 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
 
 (async function(){
   const ver = versions.readVersion();
-  const built = dist.build();
+  const built = dist.build({ helperDir: null });
 
   console.log("сборка папки выпуска");
   (function(){
@@ -109,9 +118,13 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
   (function(){
     const z = readZip(built.files[dist.EXT_ZIP]);
     const names = z.entries.map(function(e){ return e.name; });
-    const onDisk = fs.readdirSync(path.join(versions.ROOT, "apps", "ext")).sort();
+    // в папке есть ещё каталог tests/ — в архив идут только файлы по именам
+    const extDir = path.join(versions.ROOT, "apps", "ext");
+    const onDisk = fs.readdirSync(extDir).filter(function(f){ return fs.statSync(path.join(extDir, f)).isFile(); }).sort();
+    ok(fs.readdirSync(extDir).some(function(f){ return f === "tests"; }), "в папке расширения есть каталог tests (не файл выпуска)");
     eq(dist.EXT_FILES.slice().sort(), onDisk, "в архив попадают все файлы apps/ext и только они");
     eq(names, onDisk, "записи архива — файлы apps/ext по алфавиту");
+    ok(!names.some(function(n){ return /^tests\//.test(n); }), "тесты в архив расширения не попадают");
     eq(new Set(names).size, names.length, "имена в архиве не повторяются");
     ok(names.every(function(n){ return !/[\\\/]/.test(n) && /^[\w.-]+\.(js|json)$/.test(n); }), "файлы лежат в корне архива, имена без каталогов");
     z.entries.forEach(function(e){
@@ -138,13 +151,14 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
 
   console.log("воспроизводимость");
   (function(){
-    const again = dist.build();
+    const again = dist.build({ helperDir: null });
     Object.keys(built.files).forEach(function(n){
       ok(built.files[n].equals(again.files[n]), "повторная сборка в памяти: «" + n + "» байт в байт");
     });
   })();
 
-  const dirA = tmp("ym-rel-a-"), dirB = tmp("ym-rel-b-"), dirC = tmp("ym-rel-c-");
+  const dirA = tmp("ym-rel-a-"), dirB = tmp("ym-rel-b-");
+  dirC = tmp("ym-rel-c-");
   try {
     console.log("командная строка");
     let r = run(["--out", dirA]);
@@ -170,10 +184,77 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
     fs.unlinkSync(path.join(dirA, dist.LATEST));
     r = run(["--check", "--out", dirA]);
     ok(r.code === 1 && r.err.indexOf(dist.LATEST) > 0, "--check ловит отсутствующий манифест", r.err.trim().slice(0, 160));
-    r = run(["--out"]);
+    r = raw(["--out"]);
     ok(r.code === 2, "--out без папки: код 2", "код " + r.code);
     r = run(["--check", "--out", dirC]);
     ok(r.code === 1, "--check пустой папки: код 1", "код " + r.code);
+
+    console.log("архивы помощника (шаг 6)");
+    const dirH = tmp("ym-helper-");
+    try {
+      const B = require(path.join(versions.ROOT, "apps", "helper", "build.js"));
+      eq(dist.helperNeedle(ver.version), B.versionNeedle(ver.version), "строка-метка версии у сборщика выпуска и сборщика помощника одна");
+      ok(dist.HELPER_ZIPS.every(function(n){
+        const f = dist.helperFiles(n);
+        return f.join("|") === f.slice().sort().join("|") && f[f.length - 1] === dist.HELPER_EXE[n];
+      }), "состав архива помощника — по алфавиту, исполняемый файл последним");
+      eq(Object.keys(dist.HELPER_EXE), dist.HELPER_ZIPS, "исполняемый файл задан для каждого из трёх архивов");
+      const mk = function(name, version, exeVersion){
+        const platform = name.slice("fs-helper-".length, -".zip".length);
+        return B.zipDeflate([
+          { name: "LICENSE-nodejs.txt", data: Buffer.from("Node.js license\n"), mode: 0o100644 },
+          { name: "README.txt", data: Buffer.from("readme\n"), mode: 0o100644 },
+          { name: "build-info.json", data: Buffer.from(JSON.stringify({ name: "you-market-helper", version: version, platform: platform, node: "v24.0.0" }) + "\n"), mode: 0o100644 },
+          { name: dist.HELPER_EXE[name], data: Buffer.concat([Buffer.from("fake"), Buffer.from(dist.helperNeedle(exeVersion || version)), Buffer.alloc(5000)]), mode: 0o100755 }
+        ]);
+      };
+      const write = function(name, data){ fs.writeFileSync(path.join(dirH, name), data); };
+      dist.HELPER_ZIPS.forEach(function(n){ write(n, mk(n, ver.version)); });
+      const hv = dist.readHelpers(dirH, ver.version, true);
+      eq(hv.map(function(h){ return h.name; }), dist.HELPER_ZIPS, "readHelpers: три архива прочитаны и проверены");
+      eq(hv.map(function(h){ return h.sha256; }), dist.HELPER_ZIPS.map(function(n){ return sha(fs.readFileSync(path.join(dirH, n))); }), "суммы архивов помощника = crypto");
+      eq(hv.map(function(h){ return h.node; }), ["v24.0.0", "v24.0.0", "v24.0.0"], "из build-info.json читается версия Node внутри файла");
+      const hb = dist.build({ helperDir: dirH, requireHelper: true });
+      eq(Object.keys(hb.files), [dist.EXT_ZIP, dist.USERJS].concat(dist.HELPER_ZIPS).concat([dist.SUMS, dist.LATEST]), "с помощником в выпуске семь файлов в фиксированном порядке");
+      const hl = JSON.parse(hb.files[dist.LATEST].toString("utf8"));
+      eq([hl.helper.version, hl.helper.minPageVersion], [ver.version, dist.HELPER_MIN_PAGE], "манифест: блок helper — версия выпуска и минимальная версия страницы");
+      eq(Object.keys(hl.helper.files), dist.HELPER_ZIPS, "манифест: helper.files перечисляет три архива");
+      dist.HELPER_ZIPS.forEach(function(n){
+        eq(hl.helper.files[n], { path: n, sha256: sha(hb.files[n]), size: hb.files[n].length }, "манифест: «" + n + "» — путь, сумма, размер");
+      });
+      const hsums = hb.files[dist.SUMS].toString("utf8").trim().split("\n");
+      eq(hsums.map(function(l){ return l.slice(66); }), [dist.EXT_ZIP, dist.USERJS].concat(dist.HELPER_ZIPS).sort(), "файл сумм: пять строк по алфавиту");
+      hsums.forEach(function(l){ ok(/^[0-9a-f]{64}  \S+$/.test(l), "строка сумм в формате coreutils", l); });
+      fs.unlinkSync(path.join(dirH, dist.HELPER_ZIPS[2]));
+      ok(/не все архивы помощника/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "не хватает одного архива → выпуск не собран");
+      ok(/нет архивов помощника/.test(failsWith(function(){ dist.build({ helperDir: dirC, requireHelper: true }); })), "--require-helper без архивов → выпуск не собран");
+      eq(dist.build({ helperDir: dirC }).helpers, [], "без --require-helper пустая папка помощника — выпуск без помощника");
+      write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], ver.version, "0.0.1"));
+      ok(/нет номера версии/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "архив с исполняемым файлом другой версии → выпуск не собран");
+      write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], "0.0.1"));
+      ok(/build-info\.json говорит/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "build-info.json другой версии → выпуск не собран");
+      write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], ver.version));
+      eq(dist.build({ helperDir: dirH, requireHelper: true }).helpers.length, 3, "возвращённый архив снимает отказ");
+
+      let hr = raw(["--out", dirA, "--helper-dir", dirH, "--require-helper"]);
+      ok(hr.code === 0 && /помощник для Windows, macOS и Linux/.test(hr.out), "командная строка: выпуск с помощником собран", hr.err.slice(0, 200));
+      eq(fs.readdirSync(dirA).sort(), Object.keys(hb.files).sort(), "в папке семь файлов");
+      hr = raw(["--check", "--out", dirA, "--helper-dir", dirH, "--require-helper"]);
+      ok(hr.code === 0 && /7 файлов/.test(hr.out) && /помощник: 3/.test(hr.out), "командная строка: --check с помощником совпадает", hr.out + hr.err);
+      hr = raw(["--check", "--out", dirA, "--helper-dir", dirC]);
+      ok(hr.code === 1, "командная строка: --check без архивов помощника видит расхождение (в папке они есть)", "код " + hr.code);
+      hr = raw(["--helper-dir"]);
+      ok(hr.code === 2, "--helper-dir без папки → код 2", "код " + hr.code);
+      hr = raw(["--out", dirA, "--helper-dir", dirH, "--require-helper"]);
+      const hnotes = runNotes(["--tag", "v" + ver.version, "--dist", dirA]);
+      ok(hnotes.code === 0, "заметки о выпуске с помощником собираются", hnotes.err.slice(0, 200));
+      ok(hnotes.out.indexOf("### Локальный помощник — Windows, macOS, Linux") > 0 && hnotes.out.indexOf(dist.HELPER_ZIPS[0]) > 0, "в заметках есть установка помощника и его архивы");
+      ok(hnotes.out.indexOf("gh attestation verify " + dist.HELPER_ZIPS[0]) > 0, "в заметках есть проверка аттестата архива помощника");
+      eq(hnotes.out.split("\n").filter(function(l){ return /^\| \[/.test(l); }).length, 7, "таблица файлов с помощником: 7 строк");
+      hb.files[dist.SUMS].toString("utf8").trim().split("\n").forEach(function(line){
+        ok(hnotes.out.indexOf(line) >= 0, "в заметках строка сумм помощника: " + line.slice(0, 16) + "…");
+      });
+    } finally { rmrf(dirH); }
 
     console.log("заметки о выпуске");
     const tag = "v" + ver.version;
@@ -206,7 +287,8 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
     try {
       const copies = ["apps/web/index.html", "apps/web/shuttle.js", "apps/web/channels.js", "apps/web/bridge-lib.js",
                       "apps/web/filter-search.user.js", "apps/ext/manifest.json", "apps/ext/manifest.firefox.json",
-                      "apps/ext/bridge-lib.js"];
+                      "apps/ext/bridge-lib.js", "apps/ext/serp_allow.js", "apps/ext/bg.js", "apps/ext/content-site.js",
+                      "apps/ext/content-serp.js"];
       copies.forEach(function(rel){
         const to = path.join(T, rel);
         fs.mkdirSync(path.dirname(to), { recursive: true });
@@ -219,7 +301,7 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       const F = {
         html: path.join(T, "apps/web/index.html"), userjs: path.join(T, "apps/web/filter-search.user.js"),
         manifest: path.join(T, "apps/ext/manifest.json"), manifestFirefox: path.join(T, "apps/ext/manifest.firefox.json"),
-        extLib: path.join(T, "apps/ext/bridge-lib.js")
+        extLib: path.join(T, "apps/ext/bridge-lib.js"), core: path.join(T, "apps/web/core.js")
       };
       eq(checkVersions.check({ root: T, files: F }).problems, [], "копия дерева согласована");
       eq(checkVersions.check({ root: T, files: F, tag: "v" + ver.version }).problems, [], "метка = version.json");
@@ -240,6 +322,61 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       fs.appendFileSync(F.extLib, "// правка\n");
       ok(checkVersions.check({ root: T, files: F }).problems.some(function(p){ return /отличается от/.test(p); }),
          "копия моста в расширении отстала — замечено");
+      fs.copyFileSync(path.join(versions.ROOT, "apps/ext/bridge-lib.js"), F.extLib);
+
+      // статическая проверка расширения: манифесты против списка адресов
+      console.log("манифесты расширения против списка адресов");
+      const extIn = function(rel){ return path.join(T, "apps", "ext", rel); };
+      const restore = function(rel, from){ fs.copyFileSync(from || path.join(versions.ROOT, "apps", "ext", rel), extIn(rel)); };
+      const patch = function(file, from, to){ fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(from, to)); };
+      const flagged = function(re){ return checkVersions.check({ root: T, files: F }).problems.some(re); };
+      ok(checkVersions.validPattern("https://www.google.com/search*") && checkVersions.validPattern("https://*.google.com/search*") &&
+         checkVersions.validPattern("https://duckduckgo.com/?q=*"), "обычные шаблоны манифеста допустимы");
+      ok(!checkVersions.validPattern("https://www.google.*/search*") && !checkVersions.validPattern("https://*google.com/search*") &&
+         !checkVersions.validPattern("https://www.google.com:8080/search*"), "«*» внутри хоста и порт в шаблоне — недопустимы");
+      ok(checkVersions.patternMatches("https://www.google.com/search*", "https://www.google.com/search?q=a&fsx=1") &&
+         checkVersions.patternMatches("https://www.google.com/search*", "https://www.google.com/search"), "шаблон /search* покрывает путь и запрос");
+      ok(!checkVersions.patternMatches("https://www.google.com/search*", "https://www.google.com/") &&
+         !checkVersions.patternMatches("https://www.google.com/search*", "http://www.google.com/search?q=a") &&
+         !checkVersions.patternMatches("https://www.google.com/search*", "https://www.google.co.uk/search?q=a"), "другой путь, схема или хост — не подходят");
+      ok(checkVersions.patternMatches("https://duckduckgo.com/?q=*", "https://duckduckgo.com/?q=a&ia=web") &&
+         !checkVersions.patternMatches("https://duckduckgo.com/?q=*", "https://duckduckgo.com/?ia=web"), "шаблон корня DuckDuckGo требует параметр q");
+      ok(checkVersions.patternMatches("https://*.google.com/search*", "https://www.google.com/search?q=a") &&
+         checkVersions.patternMatches("https://*.google.com/search*", "https://google.com/search?q=a") &&
+         !checkVersions.patternMatches("https://*.google.com/search*", "https://notgoogle.com/search?q=a"), "«*.домен» — сам домен и поддомены");
+      patch(F.manifest, '"https://www.google.de/search*"', '"https://www.google.*/search*"');
+      ok(flagged(function(p){ return /www\.google\.\*\/search\*» недопустим/.test(p); }), "шаблон с «*» внутри хоста — замечен (Chromium не грузит такой манифест)");
+      restore("manifest.json");
+      patch(F.manifest, '"permissions": ["tabs", "storage"]', '"permissions": ["tabs"]');
+      ok(flagged(function(p){ return /Chromium: нет разрешения storage/.test(p); }), "манифест без разрешения storage — замечен (список вкладок не переживёт засыпание фона)");
+      restore("manifest.json");
+      patch(F.manifestFirefox, '"permissions": ["tabs", "storage"]', '"permissions": ["storage"]');
+      ok(flagged(function(p){ return /Firefox: нет разрешения tabs/.test(p); }), "манифест Firefox без разрешения tabs — замечен");
+      restore("manifest.firefox.json");
+      patch(extIn("serp_allow.js"), '"yandex.uz"]', '"yandex.uz", "yandex.com.ua"]');
+      ok(flagged(function(p){ return /источник yandex\.com\.ua\/search есть в serp_allow\.js, но не покрыт/.test(p); }), "источник без шаблона в манифесте — замечен");
+      restore("serp_allow.js");
+      patch(F.manifest, '"https://www.bing.com/search*",', '');
+      ok(flagged(function(p){ return /списки шаблонов выдач в манифестах Chromium и Firefox разные/.test(p); }), "разные списки шаблонов в двух манифестах — замечено");
+      restore("manifest.json");
+      patch(extIn("manifest.json"), '"https://www.bing.com/search*",', '');
+      patch(F.manifestFirefox, '"https://www.bing.com/search*",', '');
+      ok(flagged(function(p){ return /источник www\.bing\.com\/search есть в serp_allow\.js, но не покрыт/.test(p); }) &&
+         flagged(function(p){ return /источник страницы «bing» не покрыт шаблоном/.test(p); }), "шаблон Bing убран — источник и адрес страницы замечены");
+      restore("manifest.json"); restore("manifest.firefox.json");
+      patch(extIn("manifest.json"), '"https://www.bing.com/search*",', '"https://example.com/search*",\n        "https://www.bing.com/search*",');
+      ok(flagged(function(p){ return /шаблон «https:\/\/example\.com\/search\*» не соответствует списку/.test(p); }), "лишний шаблон вне списка адресов — замечен");
+      restore("manifest.json");
+      patch(extIn("bg.js"), 'importScripts("serp_allow.js")', '');
+      ok(flagged(function(p){ return /bg\.js не подгружает serp_allow\.js/.test(p); }), "фон без importScripts(serp_allow.js) — замечен");
+      restore("bg.js");
+      patch(path.join(T, "apps/web/core.js"), "https://www.mojeek.com/search?q=", "https://www.mojeek.com/results?q=");
+      ok(flagged(function(p){ return /источник страницы «mojeek» не проходит список serp_allow\.js/.test(p); }), "адрес источника страницы вне списка — замечен");
+      fs.copyFileSync(path.join(versions.WEB, "core.js"), path.join(T, "apps/web/core.js"));
+      fs.unlinkSync(extIn("content-serp.js"));
+      ok(flagged(function(p){ return /файл «content-serp\.js», на который ссылается манифест, не лежит рядом/.test(p); }), "файл content-скрипта без файла — замечен");
+      restore("content-serp.js");
+      eq(checkVersions.check({ root: T, files: F }).problems, [], "возвращённые файлы снимают все замечания");
     } finally { rmrf(T); }
   } finally { rmrf(dirA); rmrf(dirB); rmrf(dirC); }
 

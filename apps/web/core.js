@@ -3,9 +3,10 @@
 //
 // Порт алгоритмов filter-search v4 в среду браузера: те же парсеры выдач
 // (regex, без DOM), то же сравнение выдач, тот же разбор JSON-LD/OpenGraph.
-// Поиск выполняется ОТ ЛИЦА ПОЛЬЗОВАТЕЛЯ: пользователь сам открывает поисковик
-// или магазин (свой IP, свои куки, антибот видит живого человека), вставляет
-// страницу в наш сайт — а мы раскладываем её по правилам фильтра.
+// Поиск идёт ОТ ЛИЦА ПОЛЬЗОВАТЕЛЯ и целиком в его браузере (свой IP, свои
+// куки — антибот видит живого человека): страницы выдач открывают каналы —
+// помощник, расширение-мост, «Шаттл» или запасные окна — и каждую возвращают
+// разобранной (bridge-lib.js); ручная вставка страницы остаётся запасным путём.
 //
 // Содержит:
 //   • парсеры выдач: Google / Яндекс / Bing RSS / DDG html+lite / Mojeek /
@@ -53,11 +54,12 @@ function stripTags(s){
     .replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
 }
 
-// base64 → utf8 без Buffer (браузер и Node)
+// base64 → utf8 без Buffer (браузер и Node); принимает и base64url без заполнения
 function b64ToUtf8(b64){
+  b64 = String(b64 || "").replace(/-/g, "+").replace(/_/g, "/");
   if (typeof Buffer !== "undefined") return Buffer.from(b64, "base64").toString("utf8");
-  var bin = atob(b64.replace(/-/g, "+").replace(/_/g, "/"));
-  var bytes = new Uint8Array(bin.length);
+  while (b64.length % 4) b64 += "=";   // atob требует длину, кратную четырём
+  var bin = atob(b64), bytes = new Uint8Array(bin.length);
   for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return new TextDecoder("utf-8").decode(bytes);
 }
@@ -112,10 +114,8 @@ function unwrapYandex(u){
   var dec = m[1];
   try { dec = decodeURIComponent(dec); } catch(e){}
   if (/^https?:\/\//i.test(dec)) return dec;
-  var b64 = dec.replace(/-/g, "+").replace(/_/g, "/");
-  while (b64.length % 4) b64 += "=";
   try {
-    var url2 = b64ToUtf8(b64);
+    var url2 = b64ToUtf8(dec);
     if (/^https?:\/\//i.test(url2)) return url2;
   } catch(e){}
   return u;
@@ -842,12 +842,12 @@ function buildEngineUrl(id, q){
 }
 
 // ----------------------------------------------------------------------------
-// две очереди движения к выдаче:
-//  • bridgeQueue — с расширением-мостом: Google и Яндекс в приоритете, их
-//    fetch'ит сервис-воркер расширения с куками и IP пользователя (fetch не
-//    подчиняется X-Frame-Options — это не встраивание), без вкладок и iframe;
-//  • frameFirstQueue — без расширения: Bing + Marginalia во фрейм-панели
-//    (не отдают запретов по живой пробе 2026-11-24), Яндекс — «может быть».
+// две очереди движения к выдаче (порядок источников; сам план собирает
+// planner.js, эти списки — справочные и для тестов):
+//  • bridgeQueue — с мостом (расширение или скрипт-мост): Google и Яндекс в
+//    приоритете, дальше Bing, DDG, Marginalia;
+//  • frameFirstQueue — без моста: Bing + Marginalia во фрейм-панели (не
+//    отдают запретов по живой пробе 2026-11-24), Яндекс — «может быть».
 // ----------------------------------------------------------------------------
 function bridgeQueue(){
   return ["google", "yandex", "bing", "ddg", "marginalia"];
@@ -866,60 +866,13 @@ function nextEngine(pastedIds, queueIds){
   return null;
 }
 
-// ----------------------------------------------------------------------------
-// авто-каналы через публичный прокси allorigins (запрос идёт с IP прокси,
-// НЕ пользователя — честно помечаем в UI; канал может умереть в любой момент,
-// конвейер продолжает работу на остальных источниках)
-// ----------------------------------------------------------------------------
-function fetchText(url, timeoutMs){
-  return new Promise(function(resolve, reject){
-    var done = false;
-    var ctl = ("AbortController" in (root || globalThis)) ? new AbortController() : null;
-    var to = setTimeout(function(){
-      done = true; if (ctl) ctl.abort(); reject(new Error("таймаут"));
-    }, timeoutMs || 15000);
-    fetch(url, ctl ? { signal: ctl.signal } : undefined)
-      .then(function(r){ if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
-      .then(function(t){ if (!done){ clearTimeout(to); resolve(t); } })
-      .catch(function(e){ if (!done){ clearTimeout(to); reject(e); } });
-  });
-}
-
-function viaProxy(targetUrl, timeoutMs){
-  return fetchText("https://api.allorigins.win/raw?url=" + encodeURIComponent(targetUrl),
-                   timeoutMs || 20000);
-}
-
-// DuckDuckGo lite через прокси — единственный живой авто-канал (проверено
-// живой пробой 2026-11-24: HTTP 200, маркеры результатов на месте)
-function autoDdgLite(q){
-  return viaProxy("https://lite.duckduckgo.com/lite/?q=" + encodeURIComponent(q))
-    .then(function(html){
-      var block = detectBlock(html);
-      var items = parseDdgLite(html);
-      if (block) throw new Error(block);
-      if (!items.length) throw new Error("пустая выдача");
-      return items;
-    });
-}
-
-// Bing RSS через прокси — запасной авто-канал (нестабильный, отказы — норма)
-function autoBingRss(q){
-  return viaProxy("https://www.bing.com/search?format=rss&q=" + encodeURIComponent(q))
-    .then(function(xml){
-      var items = parseBingRss(xml);
-      if (!items.length) throw new Error("пустая выдача");
-      return items;
-    });
-}
-
 var FSCore = {
   // парсеры
   parseGoogle: parseGoogle, parseYandex: parseYandex, parseBingRss: parseBingRss, parseBingHtml: parseBingHtml,
   parseDdgHtml: parseDdgHtml, parseDdgLite: parseDdgLite, parseMojeek: parseMojeek,
   parseGenericHtml: parseGenericHtml, parseAvitoSearch: parseAvitoSearch,
   parseAliRuSearch: parseAliRuSearch, parseOzonSearch: parseOzonSearch,
-  detectBlock: detectBlock, unwrapYandex: unwrapYandex, decodeDdgHref: decodeDdgHref,
+  detectBlock: detectBlock, unwrapYandex: unwrapYandex, decodeDdgHref: decodeDdgHref, b64ToUtf8: b64ToUtf8,
   // JSON-LD / OG
   extractJsonLd: extractJsonLd, extractOg: extractOg, priceFromLd: priceFromLd,
   availabilityFromLd: availabilityFromLd,
@@ -928,10 +881,9 @@ var FSCore = {
   detectSource: detectSource, parseBySource: parseBySource,
   serpCandidateToOffer: serpCandidateToOffer, marketCardToOffer: marketCardToOffer,
   productHtmlToOffer: productHtmlToOffer,
-  // конвейер вкладок + авто-каналы + фрейм-панель + мост (расширение)
+  // конвейер вкладок + очереди источников + фрейм-панель
   ENGINE_DEFS: ENGINE_DEFS, buildEngineUrl: buildEngineUrl, nextEngine: nextEngine,
   frameFirstQueue: frameFirstQueue, bridgeQueue: bridgeQueue,
-  autoDdgLite: autoDdgLite, autoBingRss: autoBingRss, viaProxy: viaProxy,
   // каналы
   SHOPS: SHOPS, shopifyChannel: shopifyChannel, shopifySearch: shopifySearch,
   shopifyCatalog: shopifyCatalog, orderShops: orderShops, googleSuggest: googleSuggest
