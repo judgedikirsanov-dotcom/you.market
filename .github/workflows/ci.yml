@@ -31,10 +31,20 @@ jobs:
           FS_EXT_REQUIRE_BROWSER: "1"
       # помощник (этап 3): HTTP API, настоящий обход источников в Chromium
       # (на машине сборки есть Chrome), сборщик одного исполняемого файла (шаг 6)
-      # и проверка готового файла — в том числе настоящим обходом источников
-      - run: node apps/helper/tests/helper_tests.js
+      # и проверка готового файла — в том числе настоящим обходом источников.
+      # Хвост прогона пишется в файл: строки провалов уходят в аннотации —
+      # причину сбоя видно без входа в GitHub
+      - run: |
+          set -o pipefail
+          node apps/helper/tests/helper_tests.js 2>&1 | tee helper-tests.log
         env:
           FS_HELPER_REQUIRE_BROWSER: "1"
+      - name: Провалы тестов помощника — в аннотации
+        if: failure()
+        run: |
+          grep -E '✗|ПРОВАЛ|ОШИБКА' helper-tests.log | head -12 | while IFS= read -r line; do
+            printf '::error::%s\n' "${line:0:240}"
+          done || true
       - run: node apps/helper/tests/build_tests.js
       - run: node apps/helper/build.js --out helper-build --smoke
         env:
@@ -72,7 +82,14 @@ jobs:
         run: node apps/helper/build.js --out helper-build --smoke --log helper-build.log
         env:
           FS_HELPER_REQUIRE_BROWSER: "1"
-      # журнал — в сводку шага: она видна на странице прогона без входа в GitHub
+      # хвост журнала — в аннотации: видно на странице прогона без входа в GitHub
+      - name: Хвост журнала сборки — в аннотации
+        if: failure()
+        shell: bash
+        run: |
+          tail -n 25 helper-build.log 2>/dev/null | while IFS= read -r line; do
+            printf '::error::%s\n' "${line:0:240}"
+          done || true
       - name: Журнал сборки — в сводку
         if: always()
         shell: bash
