@@ -20,6 +20,7 @@ const FILES = {
   userjs: path.join(WEB, "filter-search.user.js"),
   manifest: path.join(ROOT, "apps", "ext", "manifest.json"),
   manifestFirefox: path.join(ROOT, "apps", "ext", "manifest.firefox.json"),
+  androidManifest: path.join(ROOT, "apps", "helper-android", "AndroidManifest.xml"),
   bookmarklet: path.join(WEB, "bookmarklet.js")
 };
 const SITE = "https://judgedikirsanov-dotcom.github.io/you.market/";

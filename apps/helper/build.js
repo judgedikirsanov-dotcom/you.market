@@ -62,7 +62,11 @@ const ZIP_FILES = ["LICENSE-nodejs.txt", "README.txt", "build-info.json", EXE_NA
 const SMOKE_TEST = path.join(__dirname, "tests", "sea_smoke.js");
 
 class BuildError extends Error{}
-const fail = (msg) => { throw new BuildError(msg); };
+// журнал сборки: --log ФАЙЛ — платформа, команды шагов и вывод, чтобы причину сбоя
+// на сборщике (Windows, macOS) была видна по артефакту сценария, без входа в GitHub
+const BUILD_LOG = [];
+const logLine = (s) => { BUILD_LOG.push(String(s)); };
+const fail = (msg) => { logLine("✗ " + msg); throw new BuildError(msg); };
 const help = [
   "build.js — собрать локального помощника в один исполняемый файл",
   "  node apps/helper/build.js                  → apps/helper/build/fs-helper-<система>-<архитектура>.zip",
@@ -70,6 +74,7 @@ const help = [
   "  --smoke          после сборки прогнать apps/helper/tests/sea_smoke.js (FS_HELPER_REQUIRE_BROWSER=1 — браузер обязателен)",
   "  --bundle-only    только текст сборки (.work/helper.bundle.cjs), без postject и архива",
   "  --license ФАЙЛ   лицензия Node.js, если она не нашлась рядом с node",
+  "  --log ФАЙЛ       журнал сборки в файл (артефакт сценария — видно без входа в GitHub)",
   "  --keep           оставить рабочие файлы (.work)"
 ].join("\n");
 
@@ -133,6 +138,8 @@ function run(cmd, args, opts){
   const r = spawnSync(cmd, finalArgs, { cwd: opts.cwd || undefined, encoding: "utf8", timeout: opts.timeout || 600000,
                                         shell: useShell, maxBuffer: 32 * 1024 * 1024 });
   const out = String(r.stdout || "") + String(r.stderr || "");
+  logLine("$ " + path.basename(cmd) + " " + args.join(" "));
+  if (out.trim()) logLine(out.trim().split("\n").slice(-40).join("\n"));
   if (r.error) fail("не удалось запустить " + path.basename(cmd) + " — " + r.error.message);
   if (r.status !== 0) fail(path.basename(cmd) + " " + args.join(" ") + " — код " + r.status + "\n" + out.trim().slice(-1500));
   return out;
@@ -357,7 +364,7 @@ function build(opts){
 }
 
 function main(argv){
-  const o = { out: null, smoke: false, bundleOnly: false, keep: false, license: null };
+  const o = { out: null, smoke: false, bundleOnly: false, keep: false, license: null, logFile: null };
   for (let i = 0; i < argv.length; i++){
     const a = argv[i];
     const val = function(what){ if (i + 1 >= argv.length){ console.error("✗ " + a + " — не хватает значения (" + what + ")"); process.exit(2); } return argv[++i]; };
@@ -366,15 +373,25 @@ function main(argv){
     else if (a === "--bundle-only") o.bundleOnly = true;
     else if (a === "--keep") o.keep = true;
     else if (a === "--license") o.license = val("файл");
+    else if (a === "--log") o.logFile = val("файл");
     else if (a === "--help" || a === "-h"){ console.log(help); return 0; }
     else { console.error("✗ неизвестный ключ «" + a + "» — node apps/helper/build.js --help"); return 2; }
   }
+  logLine("node " + process.version + " · " + process.execPath + " · " + process.platform + "-" + process.arch +
+          " · версия " + (versions.readVersion() || {}).version);
+  if (o.logFile) o.log = function(s){ console.log(s); logLine(s); };
   let res;
+  let code = 0;
   try { res = build(o); }
   catch (e){
     console.error("✗ " + (e instanceof BuildError ? e.message : (e && e.stack || e)));
-    return 1;
+    code = 1;
   }
+  if (o.logFile){
+    try { fs.writeFileSync(o.logFile, BUILD_LOG.join("\n") + "\n"); }
+    catch (e){ console.error("✗ не записался журнал сборки " + o.logFile + " — " + e.message); }
+  }
+  if (code) return 1;
   if (o.bundleOnly){
     console.log("текст сборки готов: " + res.bundle + " (версия " + res.version + ", " + res.platform + ")");
   } else {

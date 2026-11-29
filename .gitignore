@@ -19,3 +19,6 @@ Thumbs.db
 
 # сборка помощника (apps/helper/build.js)
 apps/helper/build/
+
+# сборка помощника Android (apps/helper-android/build.js)
+apps/helper-android/build/

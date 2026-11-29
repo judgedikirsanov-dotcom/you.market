@@ -55,9 +55,15 @@ const LATEST = "latest.json";
 // и появилось). Страница старее этой версии манифест не поймёт.
 const FORMAT_MIN_PAGE = { 1: "3.0.0" };
 
-// архивы помощника: по одному на систему сборки; порядок фиксированный
+// архивы помощника: по одному на систему сборки; порядок фиксированный.
+// Android — не архив, а готовый установочный файл fs-helper-android.apk (ставится
+// одним касанием); рядом с ним лежит build-info-android.json — чем собран и с
+// какой суммой: так папка выпуска проверяется и без Android SDK
 const HELPER_DIR = path.join(ROOT, "apps", "helper", "build");
 const HELPER_ZIPS = ["fs-helper-windows-x64.zip", "fs-helper-macos-arm64.zip", "fs-helper-linux-x64.zip"];
+const HELPER_APK = "fs-helper-android.apk";
+const HELPER_APK_INFO = "build-info-android.json";
+const HELPER_ALL = HELPER_ZIPS.concat([HELPER_APK]);
 const HELPER_EXE = { "fs-helper-windows-x64.zip": "you-market-helper.exe",
                      "fs-helper-macos-arm64.zip": "you-market-helper",
                      "fs-helper-linux-x64.zip": "you-market-helper" };
@@ -183,21 +189,26 @@ function sha256(buf){
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
-// архивы помощника из папки dir → [{ name, data, sha256, size }]; нет ни одного
-// и required — ошибка; есть не все — ошибка; архив чужого выпуска — ошибка
+// файлы помощника из папки dir → [{ name, data, sha256, size }]; нет ни одного
+// и required — ошибка; есть не все (три системы + Android) — ошибка; архив
+// чужого выпуска — ошибка
 function readHelpers(dir, version, required){
-  const found = HELPER_ZIPS.filter(function(n){ return fs.existsSync(path.join(dir, n)); });
+  const found = HELPER_ALL.filter(function(n){ return n !== HELPER_APK ? fs.existsSync(path.join(dir, n)) : false; });
+  const foundApk = fs.existsSync(path.join(dir, HELPER_APK));
   const where = path.relative(process.cwd(), dir) || ".";
-  if (!found.length){
+  if (!found.length && !foundApk){
     if (required)
-      throw new Error("в " + where + " нет архивов помощника (нужны " + HELPER_ZIPS.join(", ") + ") — " +
-                      "их собирает node apps/helper/build.js --out ПАПКА на Windows, macOS и Linux");
+      throw new Error("в " + where + " нет файлов помощника (нужны " + HELPER_ALL.join(", ") + ") — " +
+                      "их собирают node apps/helper/build.js --out ПАПКА на Windows, macOS и Linux " +
+                      "и node apps/helper-android/build.js --sdk ПАПКА --out ПАПКА на Android");
     return [];
   }
-  const missing = HELPER_ZIPS.filter(function(n){ return found.indexOf(n) < 0; });
+  const missing = HELPER_ALL.filter(function(n){
+    return n === HELPER_APK ? !foundApk : found.indexOf(n) < 0;
+  });
   if (missing.length)
-    throw new Error("в " + where + " не все архивы помощника: нет " + missing.join(", "));
-  return HELPER_ZIPS.map(function(name){
+    throw new Error("в " + where + " не все файлы помощника: нет " + missing.join(", ") + " — помощник входит в выпуск всеми системами сразу");
+  const zips = HELPER_ZIPS.map(function(name){
     const data = fs.readFileSync(path.join(dir, name));
     let z;
     try { z = readZip(data); }
@@ -220,6 +231,18 @@ function readHelpers(dir, version, required){
       throw new Error(name + ": исполняемый файл в архиве без права запуска");
     return { name: name, data: data, sha256: sha256(data), size: data.length, node: info.node };
   });
+  // Android: подписанный установочный файл; сумма и размер — из build-info-android.json
+  const apkData = fs.readFileSync(path.join(dir, HELPER_APK));
+  if (apkData.length < 50000) throw new Error(HELPER_APK + ": подозрительно мал (" + apkData.length + " байт)");
+  let apkInfo;
+  try { apkInfo = JSON.parse(fs.readFileSync(path.join(dir, HELPER_APK_INFO), "utf8")); }
+  catch (e){ throw new Error(HELPER_APK_INFO + " не читается — он нужен для проверки " + HELPER_APK); }
+  if (apkInfo.name !== "you-market-helper-android" || apkInfo.platform !== "android" || apkInfo.version !== version)
+    throw new Error(HELPER_APK + ": build-info-android.json говорит «" + [apkInfo.name, apkInfo.version, apkInfo.platform].join(" ") + "», а выпускается you-market-helper " + version + " для android");
+  const apkSum = sha256(apkData);
+  if (apkInfo.sha256 !== apkSum || apkInfo.size !== apkData.length)
+    throw new Error(HELPER_APK + ": сумма или размер из build-info-android.json не совпадают с файлом — файл от другой сборки");
+  return zips.concat([{ name: HELPER_APK, data: apkData, sha256: apkSum, size: apkData.length }]);
 }
 
 // собирает все файлы выпуска в память → { version, format, minPageVersion, files: { имя: Buffer }, helpers: [имена] }
@@ -313,7 +336,7 @@ if (require.main === module){
                 built.minPageVersion + ") → " + (path.relative(process.cwd(), out) || ".") + "/ — " +
                 (changed.length ? "записано " + changed.join(", ") : "все файлы уже актуальны") +
                 " (" + plural(names.length, "файл", "файла", "файлов") + ", " + total + " байт" +
-                (built.helpers.length ? "; помощник для Windows, macOS и Linux" : "; без архивов помощника") + ")");
+                (built.helpers.length ? "; помощник для Windows, macOS, Linux и Android" : "; без файлов помощника") + ")");
     names.forEach(function(n){ console.log("  " + sha256(built.files[n]).slice(0, 16) + "…  " + n + "  " + built.files[n].length + " байт"); });
   }
 }
@@ -322,4 +345,5 @@ module.exports = { build: build, zipStored: zipStored, readZip: readZip, crc32: 
                    helperFiles: helperFiles, helperNeedle: helperNeedle,
                    EXT_FILES: EXT_FILES, EXT_ZIP: EXT_ZIP, USERJS: USERJS, SUMS: SUMS, LATEST: LATEST,
                    FORMAT_MIN_PAGE: FORMAT_MIN_PAGE, HELPER_DIR: HELPER_DIR, HELPER_ZIPS: HELPER_ZIPS,
-                   HELPER_EXE: HELPER_EXE, HELPER_MIN_PAGE: HELPER_MIN_PAGE };
+                   HELPER_EXE: HELPER_EXE, HELPER_MIN_PAGE: HELPER_MIN_PAGE, HELPER_APK: HELPER_APK,
+                   HELPER_APK_INFO: HELPER_APK_INFO, HELPER_ALL: HELPER_ALL };

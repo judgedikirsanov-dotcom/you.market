@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Помощник you.market для Android — манифест. Права объяснены здесь же:
+    INTERNET — помощник открывает страницы поисковиков и магазинов (нужен даже
+               для петли 127.0.0.1, на которой он говорит со страницей сайта);
+    FOREGROUND_SERVICE и FOREGROUND_SERVICE_DATA_SYNC — поиск живёт в фоновом
+               режиме, пока пользователь на странице you.market в Chrome;
+    POST_NOTIFICATIONS — постоянное уведомление «помощник работает» (Android 13+).
+  Никаких других прав: ни контактов, ни файлов, ни геолокации.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.judgedikirsanovdotcom.youmarket"
+    android:versionCode="30300"
+    android:versionName="3.3.0">
+
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
+
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+
+    <application
+        android:label="you.market помощник"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="true"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".HelperService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"/>
+    </application>
+</manifest>

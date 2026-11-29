@@ -1,7 +1,7 @@
 name: checks
 on:
   push:
-    branches: [main]
+    branches: [main, "diag-*"]
   pull_request:
 permissions:
   contents: read
@@ -48,3 +48,74 @@ jobs:
       - run: node tools/make_release_dist.js
       - run: node tools/make_release_dist.js --check
       - run: node tools/release_notes.js > /dev/null
+
+  # сборка помощника для Windows и macOS — та же, что в сценарии release, но на
+  # каждом пуше: эти системы вживую доступны только здесь, и пусть каждая ошибка
+  # сборки видна сразу, а не в день релиза. Журнал сборки (--log) выложен
+  # артефактом — причину сбоя видно без входа в GitHub. Linux собирает job checks
+  helper-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: macos-latest
+            name: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Собрать помощника и проверить его
+        run: node apps/helper/build.js --out helper-build --smoke --log helper-build.log
+        env:
+          FS_HELPER_REQUIRE_BROWSER: "1"
+      - name: Журнал и архив сборки
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: helper-build-${{ matrix.name }}
+          path: |
+            helper-build.log
+            helper-build/fs-helper-${{ matrix.name }}.zip
+          if-no-files-found: warn
+
+  # сборка помощника для Android (APK): чистая Java-часть и сборка файла —
+  # те же тесты, что в сценарии release. SDK ставится один раз и живёт в кэше
+  android-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Кэш Android SDK
+        uses: actions/cache@v6
+        with:
+          path: ~/android-sdk
+          key: android-sdk-platforms-34-buildtools-34.0.0
+      - name: Поставить Android SDK
+        run: |
+          if [ ! -x "$HOME/android-sdk/build-tools/34.0.0/aapt2" ]; then
+            curl -fsSL -o cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q cmdtools.zip -d cmdtools
+            yes | cmdtools/cmdline-tools/bin/sdkmanager --sdk_root="$HOME/android-sdk" "platforms;android-34" "build-tools;34.0.0" > sdkmanager.log 2>&1 || { tail -30 sdkmanager.log; exit 1; }
+          fi
+      - name: Тесты Android-помощника и сборка APK
+        run: node apps/helper-android/tests/android_tests.js --sdk "$HOME/android-sdk" 2>&1 | tee android-build.log
+        env:
+          FS_ANDROID_REQUIRE_JAVA: "1"
+          FS_ANDROID_REQUIRE_SDK: "1"
+      - name: Журнал сборки APK
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: helper-build-android
+          path: android-build.log
+          if-no-files-found: warn

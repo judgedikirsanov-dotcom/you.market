@@ -210,47 +210,69 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       };
       const write = function(name, data){ fs.writeFileSync(path.join(dirH, name), data); };
       dist.HELPER_ZIPS.forEach(function(n){ write(n, mk(n, ver.version)); });
+      // Android: установочный файл и его паспорт (сумма и размер — без Android SDK)
+      const mkApk = function(version){
+        const data = Buffer.concat([Buffer.from("PK-поддельный APK"), Buffer.alloc(60000)]);
+        write(dist.HELPER_APK, data);
+        write(dist.HELPER_APK_INFO, Buffer.from(JSON.stringify({ name: "you-market-helper-android", version: version, platform: "android",
+          sha256: sha(data), size: data.length }) + "\n"));
+      };
+      mkApk(ver.version);
       const hv = dist.readHelpers(dirH, ver.version, true);
-      eq(hv.map(function(h){ return h.name; }), dist.HELPER_ZIPS, "readHelpers: три архива прочитаны и проверены");
-      eq(hv.map(function(h){ return h.sha256; }), dist.HELPER_ZIPS.map(function(n){ return sha(fs.readFileSync(path.join(dirH, n))); }), "суммы архивов помощника = crypto");
-      eq(hv.map(function(h){ return h.node; }), ["v24.0.0", "v24.0.0", "v24.0.0"], "из build-info.json читается версия Node внутри файла");
+      eq(hv.map(function(h){ return h.name; }), dist.HELPER_ALL, "readHelpers: три архива и APK прочитаны и проверены");
+      eq(hv.map(function(h){ return h.sha256; }), dist.HELPER_ALL.map(function(n){ return sha(fs.readFileSync(path.join(dirH, n))); }), "суммы файлов помощника = crypto");
+      eq(hv.slice(0, 3).map(function(h){ return h.node; }), ["v24.0.0", "v24.0.0", "v24.0.0"], "из build-info.json читается версия Node внутри файла");
       const hb = dist.build({ helperDir: dirH, requireHelper: true });
-      eq(Object.keys(hb.files), [dist.EXT_ZIP, dist.USERJS].concat(dist.HELPER_ZIPS).concat([dist.SUMS, dist.LATEST]), "с помощником в выпуске семь файлов в фиксированном порядке");
+      eq(Object.keys(hb.files), [dist.EXT_ZIP, dist.USERJS].concat(dist.HELPER_ZIPS).concat([dist.HELPER_APK]).concat([dist.SUMS, dist.LATEST]), "с помощником в выпуске восемь файлов в фиксированном порядке");
       const hl = JSON.parse(hb.files[dist.LATEST].toString("utf8"));
       eq([hl.helper.version, hl.helper.minPageVersion], [ver.version, dist.HELPER_MIN_PAGE], "манифест: блок helper — версия выпуска и минимальная версия страницы");
-      eq(Object.keys(hl.helper.files), dist.HELPER_ZIPS, "манифест: helper.files перечисляет три архива");
-      dist.HELPER_ZIPS.forEach(function(n){
+      eq(Object.keys(hl.helper.files), dist.HELPER_ALL, "манифест: helper.files перечисляет три архива и APK");
+      dist.HELPER_ALL.forEach(function(n){
         eq(hl.helper.files[n], { path: n, sha256: sha(hb.files[n]), size: hb.files[n].length }, "манифест: «" + n + "» — путь, сумма, размер");
       });
       const hsums = hb.files[dist.SUMS].toString("utf8").trim().split("\n");
-      eq(hsums.map(function(l){ return l.slice(66); }), [dist.EXT_ZIP, dist.USERJS].concat(dist.HELPER_ZIPS).sort(), "файл сумм: пять строк по алфавиту");
+      eq(hsums.map(function(l){ return l.slice(66); }), [dist.EXT_ZIP, dist.USERJS].concat(dist.HELPER_ALL).sort(), "файл сумм: шесть строк по алфавиту");
       hsums.forEach(function(l){ ok(/^[0-9a-f]{64}  \S+$/.test(l), "строка сумм в формате coreutils", l); });
       fs.unlinkSync(path.join(dirH, dist.HELPER_ZIPS[2]));
-      ok(/не все архивы помощника/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "не хватает одного архива → выпуск не собран");
-      ok(/нет архивов помощника/.test(failsWith(function(){ dist.build({ helperDir: dirC, requireHelper: true }); })), "--require-helper без архивов → выпуск не собран");
+      ok(/не все файлы помощника/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "не хватает одного архива → выпуск не собран");
+      write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], ver.version));
+      fs.unlinkSync(path.join(dirH, dist.HELPER_APK));
+      ok(/не все файлы помощника/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "нет APK Android → выпуск не собран (помощник выходит всеми системами сразу)");
+      mkApk(ver.version);
+      ok(/нет файлов помощника/.test(failsWith(function(){ dist.build({ helperDir: dirC, requireHelper: true }); })), "--require-helper без файлов помощника → выпуск не собран");
       eq(dist.build({ helperDir: dirC }).helpers, [], "без --require-helper пустая папка помощника — выпуск без помощника");
       write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], ver.version, "0.0.1"));
       ok(/нет номера версии/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "архив с исполняемым файлом другой версии → выпуск не собран");
       write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], "0.0.1"));
       ok(/build-info\.json говорит/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "build-info.json другой версии → выпуск не собран");
       write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], ver.version));
-      eq(dist.build({ helperDir: dirH, requireHelper: true }).helpers.length, 3, "возвращённый архив снимает отказ");
+      mkApk("0.0.1");
+      ok(/build-info-android\.json говорит/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "APK другой версии → выпуск не собран");
+      mkApk(ver.version);
+      const apkData = fs.readFileSync(path.join(dirH, dist.HELPER_APK));
+      write(dist.HELPER_APK_INFO, Buffer.from(JSON.stringify({ name: "you-market-helper-android", version: ver.version, platform: "android",
+        sha256: sha(apkData), size: apkData.length - 1 }) + "\n"));
+      ok(/сумма или размер/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "паспорт APK не совпадает с файлом → выпуск не собран");
+      mkApk(ver.version);
+      eq(dist.build({ helperDir: dirH, requireHelper: true }).helpers.length, 4, "возвращённый APK снимает отказ");
 
       let hr = raw(["--out", dirA, "--helper-dir", dirH, "--require-helper"]);
-      ok(hr.code === 0 && /помощник для Windows, macOS и Linux/.test(hr.out), "командная строка: выпуск с помощником собран", hr.err.slice(0, 200));
-      eq(fs.readdirSync(dirA).sort(), Object.keys(hb.files).sort(), "в папке семь файлов");
+      ok(hr.code === 0 && /помощник для Windows, macOS, Linux и Android/.test(hr.out), "командная строка: выпуск с помощником собран", hr.err.slice(0, 200));
+      eq(fs.readdirSync(dirA).sort(), Object.keys(hb.files).sort(), "в папке восемь файлов");
       hr = raw(["--check", "--out", dirA, "--helper-dir", dirH, "--require-helper"]);
-      ok(hr.code === 0 && /7 файлов/.test(hr.out) && /помощник: 3/.test(hr.out), "командная строка: --check с помощником совпадает", hr.out + hr.err);
+      ok(hr.code === 0 && /8 файлов/.test(hr.out) && /помощник: 4/.test(hr.out), "командная строка: --check с помощником совпадает", hr.out + hr.err);
       hr = raw(["--check", "--out", dirA, "--helper-dir", dirC]);
-      ok(hr.code === 1, "командная строка: --check без архивов помощника видит расхождение (в папке они есть)", "код " + hr.code);
+      ok(hr.code === 1, "командная строка: --check без файлов помощника видит расхождение (в папке они есть)", "код " + hr.code);
       hr = raw(["--helper-dir"]);
       ok(hr.code === 2, "--helper-dir без папки → код 2", "код " + hr.code);
       hr = raw(["--out", dirA, "--helper-dir", dirH, "--require-helper"]);
       const hnotes = runNotes(["--tag", "v" + ver.version, "--dist", dirA]);
       ok(hnotes.code === 0, "заметки о выпуске с помощником собираются", hnotes.err.slice(0, 200));
       ok(hnotes.out.indexOf("### Локальный помощник — Windows, macOS, Linux") > 0 && hnotes.out.indexOf(dist.HELPER_ZIPS[0]) > 0, "в заметках есть установка помощника и его архивы");
+      ok(hnotes.out.indexOf("### Локальный помощник — Android") > 0 && hnotes.out.indexOf(dist.HELPER_APK) > 0, "в заметках есть установка помощника на Android и APK");
       ok(hnotes.out.indexOf("gh attestation verify " + dist.HELPER_ZIPS[0]) > 0, "в заметках есть проверка аттестата архива помощника");
-      eq(hnotes.out.split("\n").filter(function(l){ return /^\| \[/.test(l); }).length, 7, "таблица файлов с помощником: 7 строк");
+      ok(hnotes.out.indexOf("gh attestation verify " + dist.HELPER_APK) > 0, "в заметках есть проверка аттестата APK");
+      eq(hnotes.out.split("\n").filter(function(l){ return /^\| \[/.test(l); }).length, 8, "таблица файлов с помощником: 8 строк");
       hb.files[dist.SUMS].toString("utf8").trim().split("\n").forEach(function(line){
         ok(hnotes.out.indexOf(line) >= 0, "в заметках строка сумм помощника: " + line.slice(0, 16) + "…");
       });
@@ -288,7 +310,7 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       const copies = ["apps/web/index.html", "apps/web/shuttle.js", "apps/web/channels.js", "apps/web/bridge-lib.js",
                       "apps/web/filter-search.user.js", "apps/ext/manifest.json", "apps/ext/manifest.firefox.json",
                       "apps/ext/bridge-lib.js", "apps/ext/serp_allow.js", "apps/ext/bg.js", "apps/ext/content-site.js",
-                      "apps/ext/content-serp.js"];
+                      "apps/ext/content-serp.js", "apps/helper-android/AndroidManifest.xml"];
       copies.forEach(function(rel){
         const to = path.join(T, rel);
         fs.mkdirSync(path.dirname(to), { recursive: true });
@@ -301,6 +323,7 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       const F = {
         html: path.join(T, "apps/web/index.html"), userjs: path.join(T, "apps/web/filter-search.user.js"),
         manifest: path.join(T, "apps/ext/manifest.json"), manifestFirefox: path.join(T, "apps/ext/manifest.firefox.json"),
+        androidManifest: path.join(T, "apps/helper-android/AndroidManifest.xml"),
         extLib: path.join(T, "apps/ext/bridge-lib.js"), core: path.join(T, "apps/web/core.js")
       };
       eq(checkVersions.check({ root: T, files: F }).problems, [], "копия дерева согласована");
@@ -310,8 +333,8 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       eq(wrong.problems, ["метка «v9.9.9» не совпадает с version.json («" + ver.version + "»): выпуск остановлен"], "чужая метка останавливает выпуск");
       eq(checkVersions.check({ root: T, files: F, tag: "v" + ver.version.slice(0, -2) }).problems.length, 1, "метка не вида vX.Y.Z");
       const bumped = checkVersions.check({ root: T, files: F, version: { version: "9.9.9", format: 1 } });
-      ok(bumped.problems.length >= 5, "новый номер без пересборки: замечания по каждому файлу (" + bumped.problems.length + ")");
-      ["index.html", "filter-search.user.js", "manifest.json", "manifest.firefox.json"].forEach(function(f){
+      ok(bumped.problems.length >= 6, "новый номер без пересборки: замечания по каждому файлу (" + bumped.problems.length + ")");
+      ["index.html", "filter-search.user.js", "manifest.json", "manifest.firefox.json", "AndroidManifest.xml"].forEach(function(f){
         ok(bumped.problems.some(function(p){ return p.indexOf(f) > 0; }), "…назван " + f);
       });
       fs.unlinkSync(path.join(T, "apps/web/shuttle.js"));
@@ -330,6 +353,18 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       const restore = function(rel, from){ fs.copyFileSync(from || path.join(versions.ROOT, "apps", "ext", rel), extIn(rel)); };
       const patch = function(file, from, to){ fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(from, to)); };
       const flagged = function(re){ return checkVersions.check({ root: T, files: F }).problems.some(re); };
+
+      // Android-манифест: versionName и versionCode сверяются с version.json
+      const wantCode = Number(ver.version.split(".")[0]) * 10000 + Number(ver.version.split(".")[1]) * 100 + Number(ver.version.split(".")[2]);
+      patch(F.androidManifest, 'android:versionName="' + ver.version + '"', 'android:versionName="0.0.1"');
+      ok(flagged(function(p){ return /AndroidManifest\.xml: android:versionName = «0\.0\.1»/.test(p); }),
+         "чужой versionName в Android-манифесте замечен");
+      fs.copyFileSync(path.join(versions.ROOT, "apps/helper-android/AndroidManifest.xml"), F.androidManifest);
+      patch(F.androidManifest, 'android:versionCode="' + wantCode + '"', 'android:versionCode="1"');
+      ok(flagged(function(p){ return /AndroidManifest\.xml: android:versionCode = 1, а должно быть/.test(p); }),
+         "чужой versionCode в Android-манифесте замечен (X*10000+Y*100+Z)");
+      fs.copyFileSync(path.join(versions.ROOT, "apps/helper-android/AndroidManifest.xml"), F.androidManifest);
+      eq(checkVersions.check({ root: T, files: F }).problems, [], "возвращённый Android-манифест снимает замечания");
       ok(checkVersions.validPattern("https://www.google.com/search*") && checkVersions.validPattern("https://*.google.com/search*") &&
          checkVersions.validPattern("https://duckduckgo.com/?q=*"), "обычные шаблоны манифеста допустимы");
       ok(!checkVersions.validPattern("https://www.google.*/search*") && !checkVersions.validPattern("https://*google.com/search*") &&

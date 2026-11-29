@@ -207,6 +207,20 @@ function check(opts){
     problems.push(rel(F.extLib) + " отличается от " + rel(path.join(path.dirname(F.html), "bridge-lib.js")) +
                   " — исправление: cp apps/web/bridge-lib.js apps/ext/bridge-lib.js");
 
+  // 4bis. манифест Android-помощника: versionName = версии репозитория,
+  //      versionCode = номеру из неё (X.Y.Z → X*10000+Y*100+Z)
+  if (fs.existsSync(F.androidManifest)){
+    const am = read(F.androidManifest);
+    const m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(String(v));
+    const wantCode = m ? Number(m[1]) * 10000 + Number(m[2]) * 100 + Number(m[3]) : null;
+    const vn = /android:versionName="([^"]*)"/.exec(am);
+    const vc = /android:versionCode="(\d+)"/.exec(am);
+    if (!vn) problems.push(rel(F.androidManifest) + ": нет android:versionName");
+    else if (vn[1] !== v) problems.push(rel(F.androidManifest) + ": android:versionName = «" + vn[1] + "», а должно быть " + v);
+    if (!vc) problems.push(rel(F.androidManifest) + ": нет android:versionCode");
+    else if (Number(vc[1]) !== wantCode) problems.push(rel(F.androidManifest) + ": android:versionCode = " + vc[1] + ", а должно быть " + wantCode + " (X*10000+Y*100+Z из версии " + v + ")");
+  }
+
   // 5. метка релиза: vX.Y.Z — ровно номер из version.json
   if (tag !== null){
     if (!tag) problems.push("--tag передан без имени метки");
@@ -225,7 +239,7 @@ if (require.main === module){
     console.error("СВЕРКА ВЕРСИЙ НЕ ПРОЙДЕНА: " + res.problems.length);
     process.exit(1);
   }
-  console.log("версии согласованы: " + res.version + " (format " + res.format + ") — страница, скрипт, манифесты расширения" +
+  console.log("версии согласованы: " + res.version + " (format " + res.format + ") — страница, скрипт, манифесты расширения, Android-манифест" +
               (res.tag !== null ? ", метка " + res.tag : "") + ", расширение сверено со списком адресов");
 }
 

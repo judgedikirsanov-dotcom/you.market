@@ -136,9 +136,21 @@ function buildNotes(opts){
     "fs-helper-linux-x64.zip": "локальный помощник для Linux (x64) — один файл you-market-helper"
   };
   Object.keys(HELPER_ZIP).forEach(function(n){ WHAT[n] = HELPER_ZIP[n]; });
+  WHAT[dist.HELPER_APK] = "помощник для Android — установочный файл, без магазинов и сборок";
   const rows = installables.concat([dist.SUMS, dist.LATEST]).map(function(n){
     return "| [" + n + "](" + asset(n) + ") | " + human(read(n).length) + " | " + WHAT[n];
   }).join("\n");
+  const androidInstall = helperFiles[dist.HELPER_APK] ? [
+    "### Локальный помощник — Android",
+    "",
+    "1. Скачайте `fs-helper-android.apk` на телефон и откройте файл (из «Загрузок» или уведомления браузера).",
+    "2. Android спросит разрешение ставить приложения из этого источника — разрешите (один раз для браузера или проводника).",
+    "3. Откройте приложение «you.market помощник», нажмите «Запустить помощника» — появится постоянное уведомление.",
+    "4. Откройте сайт you.market в Chrome на этом же телефоне и нажмите «искать»: помощник сам обойдёт источники.",
+    "",
+    "Подробная инструкция и ответы на вопросы — в [apps/helper-android/README.md](" + base + "/blob/" + tag + "/apps/helper-android/README.md).",
+    "",
+  ] : [];
   const helperInstall = Object.keys(helperFiles).length ? [
     "### Локальный помощник — Windows, macOS, Linux",
     "",
@@ -146,7 +158,7 @@ function buildNotes(opts){
     "",
     "Программа не подписана сертификатом: Windows SmartScreen и macOS предупредят о неизвестной программе. Файл собран этим сценарием в этом репозитории — сумму проверьте по `SHA256SUMS.txt`, аттестат: `gh attestation verify " + dist.HELPER_ZIPS[0] + " --repo " + versions.REPO + "`.",
     "",
-  ] : [];
+  ].concat(androidInstall) : [];
 
   return [
     "Выпуск " + tag + (commit ? " собран сценарием `release` из коммита `" + commit + "`." : " собирает сценарий `release` по метке.") +
@@ -191,7 +203,8 @@ function buildNotes(opts){
     "- macOS: `shasum -a 256 -c SHA256SUMS.txt`",
     "- Windows (PowerShell): `Get-FileHash .\\" + dist.EXT_ZIP + " -Algorithm SHA256` — сравните с суммой ниже.",
     "",
-    "Аттестат сборки (нужен GitHub CLI): `gh attestation verify " + dist.EXT_ZIP + " --repo " + versions.REPO + "`.",
+    "Аттестат сборки (нужен GitHub CLI): `gh attestation verify " + dist.EXT_ZIP + " --repo " + versions.REPO + "`" +
+      (helperFiles[dist.HELPER_APK] ? "; для Android-файла: `gh attestation verify " + dist.HELPER_APK + " --repo " + versions.REPO + "`" : "") + ".",
     "",
     "### Суммы SHA-256",
     "",
