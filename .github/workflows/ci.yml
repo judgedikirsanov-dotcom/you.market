@@ -72,6 +72,18 @@ jobs:
         run: node apps/helper/build.js --out helper-build --smoke --log helper-build.log
         env:
           FS_HELPER_REQUIRE_BROWSER: "1"
+      # журнал — в сводку шага: она видна на странице прогона без входа в GitHub
+      - name: Журнал сборки — в сводку
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Сборка помощника: ${{ matrix.name }}"
+            echo
+            echo '```'
+            tail -n 60 helper-build.log 2>/dev/null || echo "журнала нет — шаг не дошёл до сборки"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Журнал и архив сборки
         if: always()
         uses: actions/upload-artifact@v7
@@ -112,6 +124,16 @@ jobs:
         env:
           FS_ANDROID_REQUIRE_JAVA: "1"
           FS_ANDROID_REQUIRE_SDK: "1"
+      - name: Журнал сборки APK — в сводку
+        if: always()
+        run: |
+          {
+            echo "### Сборка Android-помощника"
+            echo
+            echo '```'
+            tail -n 80 android-build.log 2>/dev/null || echo "журнала нет"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Журнал сборки APK
         if: always()
         uses: actions/upload-artifact@v7
