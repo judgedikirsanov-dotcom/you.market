@@ -9,6 +9,8 @@
 //   node apps/helper-android/build.js --sdk ПАПКА --keystore ФАЙЛ --ks-pass ПАРОЛЬ
 //                                        → подписать своим ключом (обновления встанут поверх)
 //   node apps/helper-android/build.js --sdk ПАПКА --smoke              → после сборки прогнать тесты файла
+//   node apps/helper-android/build.js --sdk ПАПКА --log ФАЙЛ           → журнал сборки в файл
+//                                        (артефакт сценария release — причину сбоя видно без входа в GitHub)
 //
 // Как это устроено (без Gradle и без зависимостей — как весь проект):
 //   1. assets: три библиотеки страницы (apps/web: filter-core, core, bridge-lib)
@@ -49,6 +51,30 @@ function arg(name, dflt){
   return at >= 0 && process.argv[at + 1] ? process.argv[at + 1] : dflt;
 }
 function has(name){ return process.argv.indexOf(name) >= 0; }
+// журнал сборки: --log ФАЙЛ — как в apps/helper/build.js. Сценарий release
+// передаёт --log и выкладывает файл артефактом: причину сбоя на сборщике видно
+// без входа в GitHub. Пишется и при успехе, и при провале (в том числе если
+// сборка упала на шаге до подписи) — обёртки console и ловушка необработанной
+// ошибки собирают всё, что видит человек в журнале шага
+const LOG = [];
+const LOG_FILE = arg("--log", "");
+{
+  const origLog = console.log.bind(console), origErr = console.error.bind(console);
+  console.log = function(){ const s = Array.prototype.join.call(arguments, " "); LOG.push(s); origLog.apply(null, arguments); };
+  console.error = function(){ const s = Array.prototype.join.call(arguments, " "); LOG.push(s); origErr.apply(null, arguments); };
+  process.on("exit", () => { writeLog(); });
+  process.on("uncaughtException", (e) => {
+    LOG.push("✗ " + String((e && e.message) || e).slice(0, 2500));
+    writeLog();
+    origErr("✗ " + String((e && e.message) || e).slice(0, 2500));
+    process.exit(1);
+  });
+}
+function writeLog(){
+  if (!LOG_FILE) return;
+  try { fs.writeFileSync(LOG_FILE, LOG.join("\n") + "\n"); }
+  catch (e){ /* журнал не пишется — сборка и так падает, молчим */ }
+}
 function run(bin, args, opts){
   const r = spawnSync(bin, args, Object.assign({ encoding: "utf8", timeout: 600000 }, opts || {}));
   const out = String(r.stdout || "") + String(r.stderr || "");
