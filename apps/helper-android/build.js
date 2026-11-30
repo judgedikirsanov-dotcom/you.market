@@ -165,7 +165,9 @@ console.log("  classes.dex — " + classFiles.length + " классов");
 // ---- 5. пакет APK: base + classes.dex, выравнивание ----------------------------------------
 const unsigned = path.join(WORK, "unsigned.apk");
 fs.copyFileSync(baseApk, unsigned);
-run("zip", ["-q", "-X", "-j", unsigned, path.join(WORK, "classes.dex")], { cwd: WORK });
+// без cwd: пути выше — от корня процесса (репозитория); при относительном
+// --out запуск с cwd=WORK ломал бы их (сборка сценария release)
+run("zip", ["-q", "-X", "-j", unsigned, path.join(WORK, "classes.dex")]);
 const aligned = path.join(WORK, "aligned.apk");
 run(path.join(BT, "zipalign"), ["-f", "4", unsigned, aligned]);
 console.log("  пакет собран, выровнен");
