@@ -626,22 +626,32 @@ async function launchBrowser(spec){
   }
 }
 
+// профиль обхода у каждого браузера свой: Edge и Chrome не делят один каталог —
+// чужой профиль браузеры мигрируют по-своему, и смена браузера в приложении не
+// должна ломать поиск. Имя профиля — от файла браузера: msedge, chrome, brave…
+function profileDirOf(opts, b){
+  const base = path.basename(String((b && b.path) || "default")).replace(/\.exe$/i, "");
+  const slug = base.replace(/[^a-z0-9_-]+/gi, "-").toLowerCase().slice(0, 24) || "default";
+  return path.join(opts.dataDir || dataDir(), "profile-" + slug);
+}
+
 // прогрев браузера при первом старте помощника: первый запуск с чистым
 // профилем (Edge/Chrome создают профиль, антивирус проверяет файл, догоняют
 // обновления) не успевает уложиться в лимит источника — «поиск зарабатывает со
 // второго раза». Запускаем браузер один раз сразу, до первого «искать».
-// Прогреваем только пустой профиль — на каждом старте браузер не тревожим
+// Прогреваем только пустой профиль и БЕЗ ОКНА: всплывающее окно браузера при
+// старте приложения не нужно никому, а профиль создаётся и так
 function warmupBrowser(H){
   const log = H.log;
   return (async function(){
     try {
       fs.mkdirSync(H.profileDir, { recursive: true });
       if (fs.readdirSync(H.profileDir).length > 0) return;   // профиль уже живой
-      log("первый запуск: прогреваю " + H.browser.name + " — создаю профиль обхода…");
+      log("первый запуск " + H.browser.name + ": прогреваю профиль обхода (без окна)…");
       const b = await launchBrowser({ path: H.browser.path, name: H.browser.name, args: H.opts.browserArgs,
-                                      profile: H.profileDir, headless: H.headless, log: log });
+                                      profile: H.profileDir, headless: true, log: log });
       await b.close();
-      log("браузер прогрет — к «искать» он готов");
+      log("профиль " + H.browser.name + " прогрет — к «искать» браузер готов");
     } catch (e){
       log("прогрев не удался (" + e.message + ") — попробую прямо в поиске", "warn");
     }
@@ -779,7 +789,7 @@ function createHelper(opts){
     opts: opts, log: log, headless: headless,
     browser: found ? { name: found.name, path: found.path, version: browserVersion(found.path) } : null,
     browsers: browsers,
-    profileDir: path.join(opts.dataDir || dataDir(), "profile"),
+    profileDir: profileDirOf(opts, found),
     inject: null, update: null,
     jobs: new Map(), order: [], current: null, chain: Promise.resolve(),
     server: null, port: null, listening: false, startedAt: 0, lines: lines,
@@ -1046,6 +1056,8 @@ function createHelper(opts){
           const b = H.browsers.find((x) => x.path === want || x.name === want);
           if (!b) return reply(400, { error: "нет такого браузера (список — в /ping)" });
           H.browser = { name: b.name, path: b.path, version: browserVersion(b.path) };
+          H.profileDir = profileDirOf(opts, b);   // профиль у каждого браузера свой
+          H.warm = warmupBrowser(H);              // пустой профиль нового браузера — заранее и без окна
           H.log("браузер для поиска: " + b.name + " (" + b.path + ")");
           return reply(200, { browser: { ok: true, name: b.name, version: H.browser.version || null } });
         }

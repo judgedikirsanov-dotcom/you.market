@@ -211,10 +211,15 @@ async function run(){
     await evalJs("document.getElementById('q').value=" + JSON.stringify(Q) + ";document.getElementById('goAuto').click();");
     eq(await evalJs("document.getElementById('sugg').hidden"), true, "подсказки ушли с началом поиска");
     const dash = await until(async () => {
-      const v = await evalJs("(function(){var d=document.getElementById('workerDash');return d&&!d.hidden;})()");
+      const v = await evalJs("(function(){var d=document.getElementById('helperRun');return d&&!d.hidden;})()");
       return v ? v : null;
     }, 10000);
-    ok(!!dash, "анимация «идёт поиск» показана (окно-обход в приложении)");
+    ok(!!dash, "лента «идёт поиск» показана под строкой поиска (канал помощника)");
+    // лента живёт в потоке и не накрывает страницу: кнопка поиска по-прежнему
+    // кликабельна — никакой полноэкранной преграды между пользователем и формой
+    const clickOk = await evalJs("(function(){var g=document.getElementById('goAuto');var r=g.getBoundingClientRect();" +
+      "var el=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return el===g?1:(el&&el.id?el.id:String(el));})()");
+    eq(clickOk, 1, "во время поиска кнопка «искать» не перекрыта — клики работают");
     const search = await until(() => seen.search ? seen.search : null, 10000);
     ok(!!search, "план ушёл в POST /search на тот же адрес");
     ok(!!search && search.q === Q, "в плане — запрос", JSON.stringify(search && search.q));
@@ -241,12 +246,12 @@ async function run(){
       return n > 0 ? n : null;
     }, 15000);
     ok(!!cards, "карточки товаров собраны (" + cards + " шт.)");
-    // по завершении поиска анимация уходит, остаётся результат по карточкам
+    // по завершении поиска лента уходит, остаётся результат по карточкам
     const dashGone = await until(async () => {
-      const v = await evalJs("(function(){var d=document.getElementById('workerDash');return d?d.hidden:null;})()");
+      const v = await evalJs("(function(){var d=document.getElementById('helperRun');return d?d.hidden:null;})()");
       return v === true ? true : null;
     }, 10000);
-    ok(!!dashGone, "анимация ушла по завершении — остались карточки");
+    ok(!!dashGone, "лента ушла по завершении — остались карточки");
     // картинка товара: у товаров в отчёте есть img — карточка рисует <img class='ec-th'>,
     // а не плейсхолдер с буквой (запасной вариант — когда картинки нет)
     const thumb = await until(async () => {

@@ -1223,53 +1223,49 @@ function helperJson(method, p, body){
       .then(function(j){ clearTimeout(timer); resolve(j); }, function(e){ clearTimeout(timer); reject(e); });
   });
 }
-// ---- анимация «идёт поиск» (#workerDash) для канала помощника ---------------------
-// Пока помощник обходит источники, страница показывает то же окно-анимация,
-// что открывается окном в режиме каскада: запрос, чипы источников и текущий
-// источник; по завершении — «готово» и карточки (итог рисуется под ним).
+// ---- лента «идёт поиск» (#helperRun) для канала помощника -----------------------
+// Тонкая полоса прогресса ПОД строкой поиска: сколько источников готовы, каким
+// идём сейчас. Живёт в потоке страницы — ничего не перекрывает и не перехватывает
+// клики: карточки, кнопки и селекторы доступны всё время поиска
+function helperRunPercent(){
+  var total = state.queue.length || 1;
+  var done = state.queue.filter(function(id){ return settled(id); }).length;
+  return (done >= total) ? 100 : Math.max(6, Math.round(done / total * 100));
+}
 function helperDashShow(h){
-  var d = $("workerDash");
+  var d = $("helperRun");
   if (!d || !h) return;
-  var wq = $("wq");
-  if (wq) wq.textContent = "ищу: " + (state.query || "");
   helperDashUpdate(h, "");
   d.hidden = false;
 }
 function helperDashUpdate(h, current){
-  var chips = $("wchips");
+  var chips = $("hrChips");
   if (!chips) return;
   chips.innerHTML = state.queue.map(function(id){
     var done = settled(id), now = !done && id === current;
-    return "<span class='wchip" + (done ? " on" : "") + "'>" + esc(engineName(id)) +
+    return "<span class='hr-chip" + (done ? " on" : (now ? " now" : "")) + "'>" + esc(engineName(id)) +
            (done ? " ✓" : (now ? " ⋯" : "")) + "</span>";
   }).join("");
-  var st = $("wstate");
-  if (st) st.textContent = current ? ("помощник обходит " + esc(engineName(current)) + "…") :
+  var fill = $("hrFill");
+  if (fill) fill.style.width = helperRunPercent() + "%";
+  var st = $("hrState");
+  if (st) st.textContent = current ? ("обхожу " + engineName(current) + "…") :
     "помощник обходит источники по одному, с паузами…";
 }
 function helperDashDone(){
-  var d = $("workerDash");
+  var d = $("helperRun");
   if (!d || d.hidden) return;
-  var ring = document.querySelector(".wring");
-  if (ring){ ring.style.animation = "none"; ring.style.borderColor = "#4a515d"; }
-  var mag = $("wmag");
-  if (mag) mag.style.display = "none";
-  var done = $("wdone");
-  if (done) done.classList.add("show");
-  var st = $("wstate");
+  var fill = $("hrFill");
+  if (fill) fill.style.width = "100%";
+  var st = $("hrState");
   if (st) st.textContent = "готово — собираю карточки…";
-  setTimeout(hideHelperDash, 850);
+  setTimeout(hideHelperDash, 650);
 }
 function hideHelperDash(){
-  var d = $("workerDash");
+  var d = $("helperRun");
   if (d) d.hidden = true;
-  // вернуть анимацию к исходному виду — окно-помощник переиспользуется
-  var ring = document.querySelector(".wring");
-  if (ring){ ring.style.animation = ""; ring.style.borderColor = ""; }
-  var mag = $("wmag");
-  if (mag) mag.style.display = "";
-  var done = $("wdone");
-  if (done) done.classList.remove("show");
+  var fill = $("hrFill");
+  if (fill) fill.style.width = "0%";
 }
 // источник текущего поиска отчитался или честно отказался
 function settled(id){
@@ -1292,7 +1288,7 @@ function startHelper(ids){
   helperJson("POST", "/search", { sid: h.sid, q: state.query, sources: sources }).then(function(j){
     if (state.helper !== h) return;                  // поиск уже сброшен или заменён
     h.total = (j && j.total) || sources.length;
-    helperDashShow(h);                             // анимация «идёт поиск» до итога
+    helperDashShow(h);                             // лента «идёт поиск» до итога
     helperPoll(h);
   }, function(e){ helperLost(h, e, true); });
   return true;
@@ -1401,7 +1397,7 @@ function helperLost(h, e, final){
 function stopHelper(){
   var h = state.helper;
   state.helper = null;
-  hideHelperDash();     // анимация «идёт поиск» больше не нужна
+  hideHelperDash();     // лента «идёт поиск» больше не нужна
   if (!h) return;
   if (h.timer) clearTimeout(h.timer);
   try { helperJson("POST", "/cancel", { sid: h.sid }).catch(function(){}); } catch(e){}
@@ -2349,6 +2345,10 @@ function renderAppBar(){
         var cur = b && b.ok && (x.path === appBrowserPath || (!appBrowserPath && b.name === x.name));
         return "<option value='" + esc(x.path) + "'" + (cur ? " selected" : "") + ">" + esc(x.name) + "</option>";
       }).join("") + "</select>";
+  } else if (list.length === 1){
+    // браузер один — выбирать нечего, но видно каким: пустая плашка выглядит пропавшей
+    sel = "<span class='appcur' title='браузер, которым приложение обходит источники поиска — единственный найденный'>" +
+          "обход: " + esc(list[0].name) + "</span>";
   }
   bar.innerHTML = "<span>" + line + "</span>" + sel +
     "<button type='button' class='appx' id='appExit'>закрыть</button>";
