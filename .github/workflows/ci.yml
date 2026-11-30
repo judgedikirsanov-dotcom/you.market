@@ -76,7 +76,10 @@ jobs:
         include:
           - os: windows-latest
             name: windows-x64
-          - os: macos-latest
+          # macos-15, а не macos-latest (= macOS 26): тот же arm64, но пул
+          # спокойнее — у новейшего пула macos-latest были срывы «job was
+          # not acquired by Runner of type hosted» трижды за день (2026-11-30)
+          - os: macos-15
             name: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
