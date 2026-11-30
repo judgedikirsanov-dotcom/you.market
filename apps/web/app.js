@@ -1223,6 +1223,54 @@ function helperJson(method, p, body){
       .then(function(j){ clearTimeout(timer); resolve(j); }, function(e){ clearTimeout(timer); reject(e); });
   });
 }
+// ---- анимация «идёт поиск» (#workerDash) для канала помощника ---------------------
+// Пока помощник обходит источники, страница показывает то же окно-анимация,
+// что открывается окном в режиме каскада: запрос, чипы источников и текущий
+// источник; по завершении — «готово» и карточки (итог рисуется под ним).
+function helperDashShow(h){
+  var d = $("workerDash");
+  if (!d || !h) return;
+  var wq = $("wq");
+  if (wq) wq.textContent = "ищу: " + (state.query || "");
+  helperDashUpdate(h, "");
+  d.hidden = false;
+}
+function helperDashUpdate(h, current){
+  var chips = $("wchips");
+  if (!chips) return;
+  chips.innerHTML = state.queue.map(function(id){
+    var done = settled(id), now = !done && id === current;
+    return "<span class='wchip" + (done ? " on" : "") + "'>" + esc(engineName(id)) +
+           (done ? " ✓" : (now ? " ⋯" : "")) + "</span>";
+  }).join("");
+  var st = $("wstate");
+  if (st) st.textContent = current ? ("помощник обходит " + esc(engineName(current)) + "…") :
+    "помощник обходит источники по одному, с паузами…";
+}
+function helperDashDone(){
+  var d = $("workerDash");
+  if (!d || d.hidden) return;
+  var ring = document.querySelector(".wring");
+  if (ring){ ring.style.animation = "none"; ring.style.borderColor = "#4a515d"; }
+  var mag = $("wmag");
+  if (mag) mag.style.display = "none";
+  var done = $("wdone");
+  if (done) done.classList.add("show");
+  var st = $("wstate");
+  if (st) st.textContent = "готово — собираю карточки…";
+  setTimeout(hideHelperDash, 850);
+}
+function hideHelperDash(){
+  var d = $("workerDash");
+  if (d) d.hidden = true;
+  // вернуть анимацию к исходному виду — окно-помощник переиспользуется
+  var ring = document.querySelector(".wring");
+  if (ring){ ring.style.animation = ""; ring.style.borderColor = ""; }
+  var mag = $("wmag");
+  if (mag) mag.style.display = "";
+  var done = $("wdone");
+  if (done) done.classList.remove("show");
+}
 // источник текущего поиска отчитался или честно отказался
 function settled(id){
   return sourceArrived(id) || !!(state.autos[id] && state.autos[id].state === "err");
@@ -1244,6 +1292,7 @@ function startHelper(ids){
   helperJson("POST", "/search", { sid: h.sid, q: state.query, sources: sources }).then(function(j){
     if (state.helper !== h) return;                  // поиск уже сброшен или заменён
     h.total = (j && j.total) || sources.length;
+    helperDashShow(h);                             // анимация «идёт поиск» до итога
     helperPoll(h);
   }, function(e){ helperLost(h, e, true); });
   return true;
@@ -1259,6 +1308,7 @@ function helperPoll(h){
       helperResult(r);
     });
     if (j.finished || !j.running){ helperDone(h, j); return; }
+    helperDashUpdate(h, h.current);
     renderChips();
     renderStatus();
     h.timer = setTimeout(function(){ helperPoll(h); }, HELPER_POLL_MS);
@@ -1293,6 +1343,7 @@ function helperDone(h, j){
   });
   addLog("помощник: поиск завершён — отчётов " + ((j && j.done) || 0) + ", ошибок " + ((j && j.failed) || 0) +
          " из " + h.total + (left.length ? "; без отчёта: " + left.map(engineName).join(", ") : ""));
+  helperDashDone();     // анимация доигрывает «готово» и уходит — остаются карточки
   renderChips();
   renderStatus();
   if (state.searching && passSettled()) finishSearch();
@@ -1306,6 +1357,7 @@ function helperLost(h, e, final){
     return;
   }
   state.helper = null;
+  hideHelperDash();     // помощник больше не идёт — анимацию прячем, дальше честные кнопки
   var msg = (e && e.message) || "ошибка";
   var left = state.queue.filter(function(id){ return !settled(id); });
   if (state.appMode){
@@ -1349,6 +1401,7 @@ function helperLost(h, e, final){
 function stopHelper(){
   var h = state.helper;
   state.helper = null;
+  hideHelperDash();     // анимация «идёт поиск» больше не нужна
   if (!h) return;
   if (h.timer) clearTimeout(h.timer);
   try { helperJson("POST", "/cancel", { sid: h.sid }).catch(function(){}); } catch(e){}
@@ -1893,6 +1946,10 @@ function startSearch(){
     $("q").focus();
     return;
   }
+  // подсказки больше не нужны: поиск пошёл — плашка уходит, чтобы не мешать анимации
+  clearTimeout(suggestTimer);
+  var sg = $("sugg");
+  if (sg) sg.hidden = true;
   state.pages = []; state.pastedIds = []; state.openedIds = []; state.autos = {};
   state.dedupTs = {};   // дедуп отчётов — на новый поиск с чистого листа
   state.aiAnswers = [];
@@ -2281,14 +2338,40 @@ function renderAppBar(){
   var j = state.appInfo || {};
   var b = j.browser || {};
   var line = "приложение <b>you.market</b>" + (j.v ? " · v" + esc(j.v) : "") +
-             (b && b.ok && b.name ? " · поиск: " + esc(b.name) : "") +
              " · всё на этом устройстве";
-  bar.innerHTML = "<span>" + line + "</span>" +
+  // выбор браузера для поиска: каким установленным браузером обходит помощник
+  // (список — из /ping; переключение — POST /browser на тот же адрес)
+  var list = (j.browsers || []).filter(function(x){ return x && x.name && x.path; });
+  var sel = "";
+  if (list.length > 1){
+    sel = "<select class='appsel' id='appBrowser' title='браузер, которым приложение обходит источники поиска'>" +
+      list.map(function(x){
+        var cur = b && b.ok && (x.path === appBrowserPath || (!appBrowserPath && b.name === x.name));
+        return "<option value='" + esc(x.path) + "'" + (cur ? " selected" : "") + ">" + esc(x.name) + "</option>";
+      }).join("") + "</select>";
+  }
+  bar.innerHTML = "<span>" + line + "</span>" + sel +
     "<button type='button' class='appx' id='appExit'>закрыть</button>";
   bar.hidden = false;
   var ex = $("appExit");
   if (ex) ex.addEventListener("click", appShutdown);
+  var bs = $("appBrowser");
+  if (bs) bs.addEventListener("change", function(){
+    var p = bs.value;
+    if (!p) return;
+    appBrowserPath = p;
+    try {
+      fetch("/browser", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: p }) })
+        .then(function(r){ return r.ok ? r.json() : null; })
+        .then(function(j2){
+          if (j2 && j2.browser)
+            addLog("браузер для поиска: " + esc(j2.browser.name) + (j2.browser.version ? " " + esc(j2.browser.version) : ""));
+          else addLog("не удалось переключить браузер для поиска", "warn");
+        }, function(){ addLog("не удалось переключить браузер для поиска", "warn"); });
+    } catch(e){}
+  });
 }
+var appBrowserPath = "";   // выбранный в приложении браузер (путь; '' — как в помощнике)
 function appShutdown(){
   var ex = $("appExit");
   if (ex){ ex.disabled = true; ex.textContent = "останавливаю…"; }

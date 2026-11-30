@@ -1,13 +1,16 @@
 <!-- СИНТЕТИЧЕСКАЯ фикстура: типовой вид выдачи поиска Avito — карточки с
      data-marker="item-title", цена в itemprop="price" content="…" или текстом
-     «85 000 ₽». Проверяет парсер поиска площадки. -->
+     «85 000 ₽», фото объявления — <img> в блоке объявления (бывает ленивое,
+     с data-src). Проверяет парсер поиска площадки. -->
 <html><body>
 <div data-marker="item">
   <a data-marker="item-title" href="/moskva/velosipedy/sava_a7l_pro_2869000000">SAVA A7L Pro карбон, новый</a>
+  <img src="https://cdn.avito.example/2869000000/s640.jpg">
   <span><span itemprop="price" content="85000">85 000 ₽</span></span>
 </div>
 <div data-marker="item">
   <a data-marker="item-title" href="/moskva/velosipedy/sava_a7l_2026_2869000001">SAVA A7L 2026 шоссейный</a>
+  <img data-src="https://cdn.avito.example/2869000001/s640.jpg">
   <span><span content="  120 500 " itemprop="price">120 500 ₽</span></span>
 </div>
 <div data-marker="item">

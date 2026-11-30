@@ -51,15 +51,23 @@ async function until(fn, ms, step){
 // ---- поддельный помощник: страница + API на одном адресе --------------------------
 const UI = ["index.html", "app.js", "bridge-lib.js", "filter-core.js", "core.js",
             "planner.js", "shuttle.js", "channels.js", "version.json"];
-const seen = { search: null, shutdown: 0, uiPings: 0, pings: 0 };
+const seen = { search: null, shutdown: 0, uiPings: 0, pings: 0, browser: null };
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "version.json"), "utf8")).version;
+// настоящая картинка 120x120 (валидный JPEG, серый) — карточка должна показать
+// <img class='ec-th'>, а не плейсхолдер с буквой
+const IMG_JPEG = Buffer.from(
+  "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAB4AHgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDQooorcgKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooA//2Q==", "base64");
+let IMG_URL = "";   // адрес картинок — узнаём, когда сервер поднимется
 
-// отчёт «источника» — тот же формат, что присылает скрипт-мост (bridge-lib.js)
+// отчёт «источника» — тот же формат, что присылает скрипт-мост (bridge-lib.js):
+// у товаров есть картинка (страница отдаёт её по /img/N.jpg) и цена
 function yandexPayload(){
   const items = [1, 2, 3].map(function(i){
     return { title: Q + " — вариант " + i + ", велосипед горный Stels 27,5",
              url: "https://shop-" + i + ".example/products/sava-a7l-" + i,
-             snippet: "велосипед горный " + i * 10000 + " ₽" };
+             snippet: "велосипед горный " + i * 10000 + " ₽",
+             img: IMG_URL + i + ".jpg",
+             price: 50000 + i * 1000, currency: "RUB", priceVia: "market" };
   });
   return { fsBridge: 1, v: 2, src: "yandex", q: Q, ts: Date.now(), host: "yandex.ru",
            items: items, ai: null };
@@ -91,8 +99,14 @@ function startServer(){
           seen.pings++;
           if (u.searchParams.get("ui") === "1") seen.uiPings++;
           return json(200, { fsHelper: true, app: true, v: VERSION, port: server.address().port,
-                              browser: { ok: true, name: "поддельный", version: "1.0" },
+                              browser: { ok: true, name: "поддельный Edge", version: "1.0" },
+                              browsers: [{ name: "поддельный Edge", path: "/x/msedge" },
+                                         { name: "поддельный Chrome", path: "/x/chrome" }],
                               running: false, update: null });
+        }
+        if (u.pathname.indexOf("/img/") === 0){
+          res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": IMG_JPEG.length, "Cache-Control": "no-store" });
+          return res.end(IMG_JPEG);
         }
         if (/^\/job\/[A-Za-z0-9_-]{1,64}$/.test(u.pathname)){
           const sid = u.pathname.slice("/job/".length);
@@ -114,6 +128,10 @@ function startServer(){
             return json(202, { sid: "app1", accepted: true, total: 1 });
           }
           if (u.pathname === "/cancel") return json(200, { cancelled: true });
+          if (u.pathname === "/browser"){
+            seen.browser = j;
+            return json(200, { browser: { ok: true, name: "поддельный Chrome", version: "2.0" } });
+          }
           if (u.pathname === "/shutdown"){
             seen.shutdown++;
             return json(200, { stopping: true });
@@ -124,7 +142,10 @@ function startServer(){
       }
       json(405, { error: "метод не поддерживается" });
     });
-    server.listen(0, "127.0.0.1", function(){ resolve(server); });
+    server.listen(0, "127.0.0.1", function(){
+      IMG_URL = "http://127.0.0.1:" + server.address().port + "/img/";
+      resolve(server);
+    });
   });
 }
 
@@ -169,8 +190,31 @@ async function run(){
     eq(await evalJs("(function(){var s=document.getElementById('channel');return s?!!s.disabled:null;})()"), true,
        "селектор каналов не нужен — канал всегда один");
 
+    console.log("выбор браузера для поиска");
+    const sel = await evalJs("(function(){var s=document.getElementById('appBrowser');" +
+      "return s?JSON.stringify({n:s.options.length,first:s.options[0].textContent}):null;})()");
+    ok(!!sel, "в плашке — селектор браузера из /ping.browsers", String(sel).slice(0, 120));
+    const selJ = sel ? JSON.parse(sel) : null;
+    eq(selJ && selJ.n, 2, "в селекторе — оба установленных браузера");
+    await evalJs("(function(){var s=document.getElementById('appBrowser');" +
+      "s.value='/x/chrome';s.dispatchEvent(new Event('change'));return 1;})()");
+    const chosen = await until(() => seen.browser ? seen.browser : null, 10000);
+    ok(!!chosen && chosen.path === "/x/chrome", "смена браузера ушла в POST /browser (тот же адрес)",
+       JSON.stringify(chosen));
+
     console.log("«искать» — каналом помощника, карточки собираются");
+    // подсказки: показать плашку с подсказками (как после ввода) и убедиться,
+    // что «искать» её убирает
+    await evalJs("document.getElementById('q').value='sava';" +
+      "var b=document.getElementById('sugg');b.innerHTML=\"<div class='sugg-item'>sava a7l carbon</div>\";b.hidden=false;");
+    eq(await evalJs("document.getElementById('sugg').hidden"), false, "подсказки показаны (ввод)");
     await evalJs("document.getElementById('q').value=" + JSON.stringify(Q) + ";document.getElementById('goAuto').click();");
+    eq(await evalJs("document.getElementById('sugg').hidden"), true, "подсказки ушли с началом поиска");
+    const dash = await until(async () => {
+      const v = await evalJs("(function(){var d=document.getElementById('workerDash');return d&&!d.hidden;})()");
+      return v ? v : null;
+    }, 10000);
+    ok(!!dash, "анимация «идёт поиск» показана (окно-обход в приложении)");
     const search = await until(() => seen.search ? seen.search : null, 10000);
     ok(!!search, "план ушёл в POST /search на тот же адрес");
     ok(!!search && search.q === Q, "в плане — запрос", JSON.stringify(search && search.q));
@@ -197,6 +241,29 @@ async function run(){
       return n > 0 ? n : null;
     }, 15000);
     ok(!!cards, "карточки товаров собраны (" + cards + " шт.)");
+    // по завершении поиска анимация уходит, остаётся результат по карточкам
+    const dashGone = await until(async () => {
+      const v = await evalJs("(function(){var d=document.getElementById('workerDash');return d?d.hidden:null;})()");
+      return v === true ? true : null;
+    }, 10000);
+    ok(!!dashGone, "анимация ушла по завершении — остались карточки");
+    // картинка товара: у товаров в отчёте есть img — карточка рисует <img class='ec-th'>,
+    // а не плейсхолдер с буквой (запасной вариант — когда картинки нет)
+    const thumb = await until(async () => {
+      const v = await evalJs("(function(){var i=document.querySelector('#out .card.ec img.ec-th');" +
+        "return i&&i.naturalWidth>0?i.getAttribute('src'):null;})()");
+      return v ? String(v) : null;
+    }, 15000);
+    ok(!!thumb && /\/img\/\d\.jpg$/.test(String(thumb)), "в карточке — картинка товара <img class='ec-th'>", String(thumb));
+    // карточка тянется на ширину окна приложения (auto-fit: единственная — на всю ширину)
+    const geom = await evalJs("(function(){var c=document.querySelector('#out .card.ec');" +
+      "if(!c) return null;var r=c.getBoundingClientRect();var m=document.querySelector('main');" +
+      "var mr=m.getBoundingClientRect();return JSON.stringify({w:Math.round(r.width),mw:Math.round(mr.width)});})()");
+    if (geom){
+      const g = JSON.parse(geom);
+      ok(g.w >= Math.min(700, g.mw - 40), "карточка адаптивной ширины (" + g.w + " из " + g.mw + " колонки)",
+         "w=" + g.w + " mw=" + g.mw);
+    }
 
     console.log("кнопка «закрыть» и сердце окна");
     // сердце бьётся раз в 2,5 с — дожидаемся первого удара, а не надеемся на гонку

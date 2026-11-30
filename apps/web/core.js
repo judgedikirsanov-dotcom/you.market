@@ -76,33 +76,83 @@ function decodeDdgHref(h){
 // ----------------------------------------------------------------------------
 // парсеры выдач поисковых систем (логика 1:1 с engines.js)
 // ----------------------------------------------------------------------------
-function parseGoogle(html){
+
+// текст-сниппет результата: первые 220 знаков текста ПОСЛЕ якоря результата,
+// до следующего якоря. В выдачах там живёт описание — и цены («12 990 ₽ …»),
+// их подбирает priceFromText. Без сниппета цены из выдачи недоступны вовсе.
+function snippetAfter(html, from){
+  var seg = String(html || "").slice(from, from + 1600);
+  var cut = seg.indexOf("<a ", 1);   // следующий якорь — граница блока результата
+  if (cut > 0) seg = seg.slice(0, cut);
+  var t = seg.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ")
+            .replace(/<[^>]+>/g, " ");
+  t = t.replace(/[\s\u00a0\u202f]+/g, " ").trim();
+  return t.slice(0, 220);
+}
+
+// Google за последние годы менял вёрстку: классические редиректные ссылки
+// /url?q=; отрендеренные блоки с заголовком в <h3>; «блоки-якоря» — кликабелен
+// весь блок, заголовок в h3/h4 или в [role="heading"]. Заголовок ищем во всех
+// видах, сниппет — текст блока после якоря (в нём цены), URL внутри google.com
+// разворачиваем из /url?q=. Живой Google из песочницы не достать (капча на IP),
+// поэтому парсер принимает все известные виды вёрстки.
+function parseGoogle(html, doc){
   var out = [], seen = {};
-  var skip = /(^|\.)google\.[a-z.]+$|gstatic\.com|youtube\.com|blogger\.com|googleads/i;
-  function hostOf(u){ return (u.match(/^https?:\/\/([^\/"']+)/) || [])[1] || ""; }
+  var skip = /(^|\.)(google\.[a-z.]+|gstatic\.com|youtube\.com|blogger\.com|googleads|consent\.google|accounts\.google|support\.google|policies\.google)$/i;
+  function hostOf(u){ return (String(u).match(/^https?:\/\/([^\/"']+)/) || [])[1] || ""; }
+  function unwrapGoogle(u){
+    var m = /^https?:\/\/(www\.)?google\.[a-z.]+\/url\?[^\s"']*[?&]q=(https?[^&"']+)/i.exec(String(u));
+    if (!m) return u;
+    try { return decodeURIComponent(m[2]); } catch(e){ return m[2]; }
+  }
+  function push(url, title, snippet){
+    var u = unwrapGoogle(decodeEntities(String(url || "")));
+    var t = decodeEntities(stripTags(String(title || ""))).replace(/[\s\u00a0\u202f]+/g, " ").trim();
+    if (!u || !t || seen[u]) return;
+    if (skip.test(hostOf(u))) return;
+    seen[u] = 1;
+    out.push({ title: t, url: u, snippet: String(snippet || "").slice(0, 220) });
+  }
+  // заголовок внутри якоря-блока: <h3>…</h3> | <h4> | [role="heading"]
+  function headingIn(inner){
+    var m = /<h[34][^>]*>([\s\S]*?)<\/h[34]>/i.exec(inner) ||
+            /<[a-z]+[^>]*\srole=["']heading["'][^>]*>([\s\S]*?)<\/[a-z]+>/i.exec(inner);
+    return m ? m[1] : "";
+  }
+  // первый смысловый текст внутри якоря, когда нет заголовка-элемента:
+  // строки короче 10 и «домен-как-текст» пропускаем
+  function firstMeaning(inner){
+    var lines = inner.replace(/<[^>]+>/g, "\n").split("\n")
+      .map(function(s){ return s.replace(/[\s\u00a0\u202f]+/g, " ").trim(); })
+      .filter(function(s){ return s.length >= 10 && s.length <= 140 && !/^[\w.-]+\.[a-z]{2,}(\/|$)/i.test(s); });
+    return lines[0] || "";
+  }
+  // 1) классика без JS: /url?q=. Страница бывает СМЕСЬЮ видов (органика —
+  // блоки-якоря, реклама/товары — /url?q=), поэтому раннего выхода нет:
+  // собираем все виды сразу, дедуп — по адресу (seen)
   var re = /<a[^>]*href="\/url\?q=(https?:\/\/[^&"]+)[^"]*"[^>]*>([\s\S]*?)<\/a>/g, m;
-  while ((m = re.exec(html))){
-    var url = decodeEntities(m[1]), t = m[2].replace(/<[^>]+>/g, "").trim();
-    if (url && t && !seen[url]){ seen[url] = 1; out.push({ title: decodeEntities(t), url: url, snippet: "" }); }
-  }
-  if (out.length) return out;
-  // отрендеренный DOM (Ctrl+S сохраняет именно его): заголовок результата в <h3>
-  re = /<a[^>]*href="(https?:\/\/[^"]+)"[^>]*>\s*<h3[^>]*>([\s\S]*?)<\/h3>/g;
-  while ((m = re.exec(html))){
-    var uH = decodeEntities(m[1]), tH = m[2].replace(/<[^>]+>/g, "").trim();
-    if (skip.test(hostOf(uH)) || !tH || seen[uH]) continue;
-    seen[uH] = 1;
-    out.push({ title: decodeEntities(tH), url: uH, snippet: "" });
-  }
-  if (out.length) return out;
+  while ((m = re.exec(html))) push(m[1], headingIn(m[2]) || m[2], snippetAfter(html, m.index + m[0].length));
+  // 2) отрендеренная выдача: якорь-блок с заголовком (или без него — берём
+  // первый смысловый текст). Google кладёт описание и цену ВНУТРЬ якоря-блока,
+  // поэтому сниппет — весь текст якоря плюс текст после него
   re = /<a[^>]*href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
   while ((m = re.exec(html))){
-    var u2 = decodeEntities(m[1]);
-    var t2 = m[2].replace(/<[^>]+>/g, "").trim();
-    if (skip.test(hostOf(u2)) || !t2 || t2.length < 12 || seen[u2]) continue;
-    seen[u2] = 1;
-    out.push({ title: decodeEntities(t2), url: u2, snippet: "" });
+    var t = headingIn(m[2]) || firstMeaning(m[2]);
+    if (t) push(m[1], t, stripTags(m[2]) + " " + snippetAfter(html, m.index + m[0].length));
   }
+  if (out.length || !doc || !doc.querySelectorAll) return out;
+  // 3) живой DOM (дорисованная выдача): те же правила по элементам
+  Array.prototype.forEach.call(doc.querySelectorAll('a[href^="/url?q="], a[href^="http"]'), function(a){
+    var h = a.querySelector("h3, h4, [role='heading']");
+    var title = h ? h.textContent.trim() : (a.textContent || "").trim().slice(0, 140);
+    if (!title) return;
+    var snippet = "";
+    try {
+      var block = a.closest("[data-hveid]") || a.parentElement;
+      snippet = ((block ? block.textContent : a.textContent) || "").replace(/[\s\u00a0\u202f]+/g, " ").trim().slice(0, 220);
+    } catch(e){}
+    push(a.href, title, snippet);
+  });
   return out;
 }
 
@@ -123,19 +173,21 @@ function unwrapYandex(u){
 
 function parseYandex(html){
   var out = [], seen = {};
-  function push(url, title){
+  function push(url, title, at){
     if (!url || !title) return;
     var real = unwrapYandex(url);
     if (seen[real]) return;
     if (/^https?:\/\/(www\.)?(yandex\.[a-z.]+|ya\.ru)(\/|$)/i.test(real) &&
         real.indexOf("/clck/") < 0) return;
     seen[real] = 1;
-    out.push({ title: title, url: real, snippet: "" });
+    // сниппет — текст после органической ссылки до следующей: там описание
+    // и цена («71 999 ₽ …»), её подбирает priceFromText
+    out.push({ title: title, url: real, snippet: snippetAfter(html, at) });
   }
   var re = /<a[^>]*class="[^"]*organic[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g, m;
-  while ((m = re.exec(html))) push(m[1], m[2].replace(/<[^>]+>/g, "").trim());
+  while ((m = re.exec(html))) push(m[1], m[2].replace(/<[^>]+>/g, "").trim(), m.index + m[0].length);
   re = /<a[^>]*href="([^"]+)"[^>]*class="[^"]*organic[^"]*"[^>]*>([\s\S]*?)<\/a>/g;
-  while ((m = re.exec(html))) push(m[1], m[2].replace(/<[^>]+>/g, "").trim());
+  while ((m = re.exec(html))) push(m[1], m[2].replace(/<[^>]+>/g, "").trim(), m.index + m[0].length);
   return out;
 }
 
@@ -338,25 +390,34 @@ function parseRuAmount(s){
   return isFinite(v) ? Math.round(v) : null;
 }
 
-// цена из текста заголовка/сниппета выдачи («12 990 ₽», «от 9 500 руб», $149, €89,99)
-// → {price, currency}; null, если цены в тексте нет. Это честная «цена из выдачи»
-// (в карточках помечается ≈), а не цена карточки товара.
+// цена из текста заголовка/сниппета выдачи («12 990 ₽», «от 9 500 руб», $149,
+// €89,99, «₽ 71 999», «12 990 Р», 1 299 грн, 89 990 ₸) → {price, currency};
+// null, если цены в тексте нет. Это честная «цена из выдачи» (в карточках
+// помечается ≈), а не цена карточки товара.
 function priceFromText(title, snippet){
   var t = String(title || "") + " " + String(snippet || "");
   // число: «12 500», «1,499.00», «12990», «89,99» — но НЕ «24 12 500» из
-  // «…A7L 24 12 500 ₽» (группы тысяч строго по 3 цифры после разделителя)
-  var numRe = "\\d{1,3}(?:[\\s\\u00a0,]\\d{3})+(?:\\.\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?";
+  // «…A7L 24 12 500 ₽» (группы тысяч строго по 3 цифры после разделителя);
+  // разделители внутри числа — пробел, неразрывный и узкий неразрывный (₽ в
+  // выдачах Яндекса и Google идёт именно с узким U+202F)
+  var numRe = "\\d{1,3}(?:[\\s\\u00a0\\u202f,]\\d{3})+(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?";
   var m, num, cur;
-  if ((m = new RegExp("(от\\s+)?(" + numRe + ")\\s*(?:₽|руб\\.?|rub|р\\.)(?![\\wа-яё])", "i").exec(t))){
+  if ((m = new RegExp("(от\\s+)?(" + numRe + ")\\s*(?:₽|руб\\.?|rub|р\\.?)(?![\\wа-яё])", "i").exec(t))){
+    num = m[2]; cur = "RUB";
+  } else if ((m = new RegExp("₽\\s*(от\\s+)?(" + numRe + ")", "i").exec(t))){
     num = m[2]; cur = "RUB";
   } else if ((m = new RegExp("(от\\s+)?([$€])\\s*(" + numRe + ")").exec(t))){
     num = m[3]; cur = m[2] === "$" ? "USD" : "EUR";
   } else if ((m = new RegExp("(от\\s+)?(" + numRe + ")\\s*([$€])").exec(t))){
     num = m[2]; cur = m[3] === "$" ? "USD" : "EUR";
+  } else if ((m = new RegExp("(от\\s+)?(" + numRe + ")\\s*(?:₴|грн\\.?|uah)(?![\\wа-яё])", "i").exec(t))){
+    num = m[2]; cur = "UAH";
+  } else if ((m = new RegExp("(от\\s+)?(" + numRe + ")\\s*(?:₸|тнг\\.?|kzt)(?![\\wа-яё])", "i").exec(t))){
+    num = m[2]; cur = "KZT";
   } else return null;
   // разделители: «1,499.00» → 1499.00 (запятые-тысячи + дробная точка),
   // «89,99» → 89.99 (дробная запятая), «12.990» → 12990 (точка-тысячи)
-  num = num.replace(/[\s\u00a0]/g, "");
+  num = num.replace(/[\s\u00a0\u202f]/g, "");
   var parts = /^(.+?)([.,])(\d{1,2})$/.exec(num);
   if (parts) num = parts[1].replace(/[.,]/g, "") + "." + parts[3];
   else num = num.replace(/[.,]/g, "");
@@ -377,14 +438,18 @@ function parseAvitoSearch(html){
     var pm = seg.match(/itemprop="price"[^>]*content="([\d\s]+)"/) ||
              seg.match(/content="([\d\s]+)"[^>]*itemprop="price"/) ||
              seg.match(/>\s*([\d\s]{5,})\s*₽/);
+    // картинка объявления: <img … src=…> в блоке объявления (data-src у ленивых)
+    var im = seg.match(/<img[^>]*\b(?:data-)?src="(https?:\/\/[^"']+\.(?:jpg|jpeg|png|webp)[^"']*)"/i) ||
+             seg.match(/<img[^>]*\b(?:data-)?src="(https?:\/\/[^"']+)"/i);
     out.push({ title: a.title, url: a.url,
-               price: pm ? parseRuAmount(pm[1]) : null });
+               price: pm ? parseRuAmount(pm[1]) : null,
+               img: im ? im[1] : null });
   });
   return out.filter(function(x){ return x.url && x.title; });
 }
 
 function parseAliRuSearch(html){
-  var items = [], titles = [], amounts = [], m;
+  var items = [], titles = [], amounts = [], imgs = [], m;
   var re = /"itemId":\s*"(\d{8,})"/g;
   while ((m = re.exec(html))) items.push({ id: m[1], pos: m.index });
   if (!items.length) return [];
@@ -394,9 +459,17 @@ function parseAliRuSearch(html){
       function(_, h){ return String.fromCharCode(parseInt(h, 16)); }), pos: m.index });
   var ra = /"formatedAmount":\s*"([\d\s.,]+)\s*₽"/g;
   while ((m = ra.exec(html))) amounts.push({ v: parseRuAmount(m[1]), pos: m.index });
+  // картинка товара: picUrl/imageUrl/imgUrl/image — адрес бывает с экранированными
+  // слэшами (JSON внутри HTML: «https:\\/\\/…»)
+  var ri = /"(?:picUrl|imageUrl|imgUrl|image)":\s*"((?:[^"\\]|\\.)*)"/g;
+  while ((m = ri.exec(html))) imgs.push({
+    u: m[1].replace(/\\\//g, "/").replace(/\\u([\dA-Fa-f]{4})/g,
+      function(_, h){ return String.fromCharCode(parseInt(h, 16)); }),
+    pos: m.index });
   return items.map(function(it){
-    var t = nearestOf(titles, it.pos), a = nearestOf(amounts, it.pos);
+    var t = nearestOf(titles, it.pos), a = nearestOf(amounts, it.pos), im = nearestOf(imgs, it.pos);
     return { title: t ? t.t : "", price: a ? a.v : null,
+             img: im ? im.u : null,
              url: "https://aliexpress.ru/item/" + it.id };
   }).filter(function(x){ return x.title; });
 }
@@ -409,9 +482,14 @@ function parseOzonSearch(html){
     if (n.name && n.offers){
       var of = Array.isArray(n.offers) ? n.offers[0] : n.offers;
       var p = parseFloat(of.price || of.lowPrice);
+      // картинка товара: "image" в JSON-LD бывает строкой или массивом
+      var im = n.image;
+      if (Array.isArray(im)) im = im[0];
+      if (im && typeof im !== "string") im = null;
       out.push({ title: n.name,
                  url: typeof n.url === "string" ? n.url : "",
-                 price: isFinite(p) ? p : null });
+                 price: isFinite(p) ? p : null,
+                 img: im || null });
     }
   });
   return out;
@@ -470,7 +548,8 @@ function parseBingHtml(html){
     if (/bing\.com\/(ck|aclick)/i.test(url)) url = decodeBingCk(url);
     if (!/^https?:\/\//i.test(url) || /bing\.com\/search/i.test(url)) continue;
     var title = decodeEntities(stripTags(m[2])).replace(/\s+/g, " ").trim();
-    if (title) out.push({ title: title, url: url, snippet: "" });
+    // сниппет b_algo — текст после ссылки до следующей: описание с ценой
+    if (title) out.push({ title: title, url: url, snippet: snippetAfter(html, m.index + m[0].length) });
   }
   return out;
 }

@@ -1,10 +1,14 @@
 <!-- СИНТЕТИЧЕСКАЯ фикстура: типовой вид выдачи Яндекса — класс organic__url
      стоит ДО href, внешние ссылки обёрнуты в переходник /clck/… с адресом в
-     параметре u= (base64url). Проверяет парсер и разворот переходника. -->
+     параметре u= (base64url). В сниппетах — цены («85 000 ₽»), как в живых
+     выдачах по товарным запросам. Проверяет парсер, разворот переходника и
+     цену из сниппета. -->
 <html><body>
 <div class="serp-list">
   <a class="organic__url link" href="https://yandex.ru/clck/serp/click?u=aHR0cHM6Ly93d3cuYXZpdG8ucnUvbW9za3ZhL3ZlbG9zaXBlZHkvc2F2YV9hN2xfZXhhbXBsZQ==&amp;cst=Amd9" rel="noopener">SAVA A7L Pro — Avito</a>
+  <div class="organic__content">Велосипед горный, карбон. 85 000 ₽ · доставка</div>
   <a class="organic__url link" href="https://yandex.ru/clck/serp/click?u=https%3A%2F%2Fwww.ozon.ru%2Fproduct%2Fsava-a7l-pro-1234567890%2F&amp;cst=Bkl1" rel="noopener">SAVA A7L Pro — Ozon</a>
+  <div class="organic__content">SAVA A7L Pro 105 R7120 в наличии, 122 990 рублей, рассрочка</div>
   <a href="https://yandex.ru/support/search/ru/" class="link link_theme_grey">Справка Яндекса — шум</a>
 </div>
 </body></html>

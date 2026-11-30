@@ -68,6 +68,8 @@ console.log("== определение источника вставки ==");
 (function(){
   var g = FS.detectSource(fixture("google_serp_rendered.html"));
   ok(g.id === "google", "Google распознан (запрос: " + (g.query || "—") + ")");
+  var g2 = FS.detectSource(fixture("google_serp_v2.html"));
+  ok(g2.id === "google" && /iphone/i.test(g2.query || ""), "Google v2 (блоки-якоря) распознан, запрос: " + (g2.query || "—"));
   var y = FS.detectSource(fixture("yandex_serp.html"));
   ok(y.id === "yandex", "Яндекс распознан");
   var av = FS.detectSource(fixture("avito_search.html"));
@@ -76,6 +78,74 @@ console.log("== определение источника вставки ==");
   ok(al.id === "ali", "AliExpress распознан (синтетика без <title> — запроса нет, это норма)");
   var pp = FS.detectSource(fixture("product_page.html"));
   ok(pp.id === "unknown", "страница товара не спутана с выдачей");
+})();
+
+console.log("== Google: все виды вёрстки и цены из сниппетов ==");
+(function(){
+  // v2: смесь видов — блоки-якоря с [role="heading"], /url?q= с &amp;
+  var v2 = FS.parseGoogle(fixture("google_serp_v2.html"));
+  ok(v2.length === 3, "Google v2: " + v2.length + " результата (блоки-якоря + /url?q= вместе)");
+  ok(v2.every(function(x){ return /^https:\/\/shop-\d/.test(x.url); }), "Google v2: адреса внешние, /url?q= развёрнут");
+  var byPrice = {};
+  v2.forEach(function(x){ var p = FS.priceFromText(x.title, x.snippet); if (p) byPrice[p.price] = x; });
+  ok(!!byPrice[71999], "цена 71 999 ₽ из сниппета (символ ₽ ПЕРЕД числом, узкий пробел U+202F)");
+  ok(!!byPrice[89990], "цена 89 990 из сниппета («89 990 Р» без точки)");
+  ok(!!byPrice[122990], "цена 122 990 руб. из сниппета после /url?q=-результата");
+  // классика и старый рендер не сломались
+  ok(FS.parseGoogle(fixture("google_serp.html")).length === 2, "Google классика /url?q=: 2 результата");
+  ok(FS.parseGoogle(fixture("google_serp_rendered.html")).length === 2, "Google рендеренный <h3>: 2 результата");
+})();
+
+console.log("== цена из текста: форматы ==");
+(function(){
+  var cases = [
+    ["телефон", "₽\u202f71\u202f999 в наличии", 71999, "RUB"],       // символ до числа, узкие пробелы
+    ["iPhone 15", "от 89 990 Р", 89990, "RUB"],                     // «Р» без точки
+    ["рама", "12 990 руб. со скидкой", 12990, "RUB"],
+    ["kit", "price $1,499.00 today", 1499, "USD"],
+    ["рама", "€89,99 netto", 89.99, "EUR"],
+    ["gіт", "1 299 грн лише", 1299, "UAH"],
+    ["рама", "89 990 ₸ бағасы", 89990, "KZT"],
+    ["A7L 24", "12 500 ₽", 12500, "RUB"]                            // «24» не съедает тысячи
+  ];
+  cases.forEach(function(c){
+    var p = FS.priceFromText(c[0], c[1]);
+    ok(!!p && p.price === c[2] && p.currency === c[3],
+       "«" + c[1] + "» → " + (p ? p.price + " " + p.currency : "нет"));
+  });
+  ok(!FS.priceFromText("велосипед горный 27,5"), "без цены — null");
+})();
+
+console.log("== картинки товаров из маркетплейсов ==");
+(function(){
+  var av = FS.parseAvitoSearch(fixture("avito_search.html"));
+  ok(av.length === 3, "Avito: " + av.length + " карточек");
+  ok(!!av[0].img && /2869000000/.test(av[0].img), "Avito: фото объявления из <img src>");
+  ok(!!av[1].img && /2869000001/.test(av[1].img), "Avito: ленивое фото из data-src");
+  ok(!av[2].img, "Avito: без фото — null (не undefined)");
+  var al = FS.parseAliRuSearch(fixture("ali_search.html"));
+  ok(al.length === 2, "AliExpress: " + al.length + " карточек");
+  ok(!!al[0].img && /\/1\.jpg$/.test(al[0].img), "AliExpress: picUrl привязан к первому товару");
+  ok(!!al[1].img && /\/2\.jpg$/.test(al[1].img), "AliExpress: image (с \\/) развёрнут и привязан ко второму");
+  // Ozon: JSON-LD с "image"
+  var oz = FS.parseOzonSearch("<html><head><script type=\"application/ld+json\">" +
+    "{\"@type\":\"Product\",\"name\":\"SAVA A7L Carbon\",\"url\":\"https://www.ozon.ru/product/1/\"," +
+    "\"image\":\"https://cdn.ozon.example/m/1.jpg\"," +
+    "\"offers\":{\"price\":129000,\"priceCurrency\":\"RUB\"}}" +
+    "<\/script></head><body></body></html>");
+  ok(oz.length === 1 && oz[0].price === 129000, "Ozon: карточка с ценой из JSON-LD");
+  ok(!!oz[0].img && /1\.jpg$/.test(oz[0].img), "Ozon: картинка из JSON-LD image");
+})();
+
+console.log("== сниппеты выдач: цены доходят до предложений ==");
+(function(){
+  // сниппет — текст после якоря результата: parseBySource помечает цену «snippet»
+  var ya = FS.parseBySource("yandex", fixture("yandex_serp.html"));
+  ok(ya.length === 2, "Яндекс: " + ya.length + " ссылки");
+  ok(ya.every(function(x){ return typeof x.snippet === "string"; }), "Яндекс: сниппет есть у всех");
+  var withPrice = ya.filter(function(x){ return x.price != null; });
+  ok(withPrice.length >= 1, "Яндекс: цена из сниппета вынута хотя бы у одной (" + withPrice.length + ")");
+  ok(ya.every(function(x){ return x.price != null ? x.priceVia === "snippet" : true; }), "Яндекс: происхождение цены — snippet");
 })();
 
 console.log("== JSON-LD / OpenGraph ==");

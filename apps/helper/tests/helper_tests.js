@@ -357,6 +357,23 @@ async function apiTests(){
     const off = await req(P, "POST", "/shutdown", { origin: same, type: "application/json", body: {} });
     eq([off.status, off.json], [200, { stopping: true }], "POST /shutdown со страницы приложения — {stopping: true}");
     ok(h.ui.stopRequested === true, "кнопка «закрыть» запоминается как просьба остановиться");
+
+    console.log("выбор браузера для поиска");
+    const pingB = (await req(P, "GET", "/ping", { origin: SITE })).json;
+    ok(Array.isArray(pingB.browsers) && pingB.browsers.every((b) => b && b.name && b.path),
+       "/ping отдаёт список найденных браузеров (имя + путь)", json(pingB.browsers));
+    if (pingB.browsers.length){
+      const p0 = pingB.browsers[0].path;
+      const pick = await req(P, "POST", "/browser", { origin: SITE, type: "application/json", body: { path: p0 } });
+      eq([pick.status, pick.json && pick.json.browser && pick.json.browser.ok], [200, true],
+         "POST /browser с найденным путём — выбранный браузер для поиска");
+      const bad = await req(P, "POST", "/browser", { origin: SITE, type: "application/json", body: { path: "/evil/chrome" } });
+      eq(bad.status, 400, "POST /browser с чужим путём → 400 (чужой путь не откроем)");
+      const nb = await req(P, "POST", "/browser", { origin: SITE, type: "application/json", body: {} });
+      eq(nb.status, 400, "POST /browser без имени и пути → 400");
+    } else {
+      skipped++; console.log("  · браузеры не найдены — проверка выбора пропущена");
+    }
     await h.jobs.get("app1").done_promise;
   } finally {
     await h.stop();
@@ -388,6 +405,39 @@ async function browserTests(){
   try {
     ok(h.ping().browser.ok === true, "браузер найден: " + (h.browser && h.browser.name) + " " + (h.browser && h.browser.version), json(h.ping().browser));
     ok(h.headless === (H.resolveHeadless({ headless: null })), "режим окна: " + (h.headless ? "без окна" : "с окном"));
+
+    // прогрев первого запуска: пустой профиль создаётся ДО первого «искать»,
+    // чтобы поиск срабатывал и в первый раз (Edge/Chrome создают профиль долго)
+    const warmDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-warm-"));
+    const hw = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: warmDir, pause: 0, browserArgs: net.browserArgs.concat(extra) });
+    await hw.start();
+    try {
+      ok(!fs.existsSync(hw.profileDir) || fs.readdirSync(hw.profileDir).length === 0,
+         "прогрев: до старта профиль обхода пуст");
+      const warm = H.warmupBrowser(hw);
+      await warm;
+      ok(fs.readdirSync(hw.profileDir).length > 0, "прогрев: после первого запуска профиль создан (" +
+         fs.readdirSync(hw.profileDir).length + " файлов)");
+      const warm2 = await H.warmupBrowser(hw);
+      await warm2;
+      const count1 = fs.readdirSync(hw.profileDir).length;
+      ok(count1 > 0, "прогрев: второй запуск не тревожит живой профиль");
+    } finally {
+      await hw.stop();
+      fs.rmSync(warmDir, { recursive: true, force: true });
+    }
+
+    // выбор браузера в приложении: список найденных уезжает в /ping,
+    // переключение — POST /browser (имя или путь обязаны быть из найденных)
+    const hb = h.ping().browsers;
+    ok(Array.isArray(hb) && hb.length >= 1 && hb.every((x) => x.name && x.path),
+       "с браузером: /ping отдаёт найденные браузеры", json(hb));
+    const pick2 = await req(h.port, "POST", "/browser", { origin: H.SITE_ORIGIN, type: "application/json", body: { path: hb[0].path } });
+    eq([pick2.status, pick2.json && pick2.json.browser && pick2.json.browser.ok], [200, true],
+       "с браузером: POST /browser выбирает найденный браузер");
+    eq(h.browser.path, hb[0].path, "после выбора помощник ходит выбранным браузером");
+    const bad2 = await req(h.port, "POST", "/browser", { origin: H.SITE_ORIGIN, type: "application/json", body: { path: "/evil/chrome" } });
+    eq(bad2.status, 400, "с браузером: POST /browser с чужим путём → 400");
 
     // обычный поиск: по порядку плана, с капчей и пустой страницей среди источников
     let t0 = Date.now();

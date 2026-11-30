@@ -268,13 +268,15 @@ function whichSync(name){
 // браузер на Chromium: --browser / FS_BROWSER → браузер по умолчанию (если он
 // на Chromium) → стандартные пути → PATH. Обход идёт «лицом» пользователя —
 // из его браузера, поэтому браузер по умолчанию имеет преимущество
-function findBrowser(opts){
+// все кандидаты браузера на Chromium в системе (для выбора в приложении):
+// браузер по умолчанию (если на Chromium) первым, дальше стандартные пути
+function browserCandidates(opts){
   opts = opts || {};
   const cands = [];
   const want = opts.browser || process.env.FS_BROWSER;
   if (want) cands.push({ name: "браузер из " + (opts.browser ? "--browser" : "FS_BROWSER"), path: want });
   const def = defaultBrowser();
-  if (def) cands.push({ name: def.name + " (браузер по умолчанию)", path: def.path });
+  if (def) cands.push({ name: def.name + " (по умолчанию)", path: def.path });
   if (process.platform === "win32"){
     const pf = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean);
     pf.forEach((d) => {
@@ -297,15 +299,26 @@ function findBrowser(opts){
                { name: "Chromium", path: "/usr/bin/chromium" },
                { name: "Chromium", path: "/usr/bin/chromium-browser" });
   }
+  const found = [];
   for (const c of cands){
-    try { if (fs.statSync(c.path).isFile()) return c; } catch (e){}
+    try {
+      if (!fs.statSync(c.path).isFile()) continue;
+      if (!found.some((x) => x.path === c.path)) found.push(c);
+    } catch (e){}
   }
   for (const n of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
                    "microsoft-edge", "microsoft-edge-stable", "brave-browser"]){
     const p = whichSync(n);
-    if (p) return { name: n, path: p };
+    if (p && !found.some((x) => x.path === p)) found.push({ name: n, path: p });
   }
-  return null;
+  return found;
+}
+
+// браузер, которым помощник обходит источники: первый из кандидатов
+// (браузер по умолчанию имеет преимущество — обход идёт «лицом» пользователя)
+function findBrowser(opts){
+  const found = browserCandidates(opts);
+  return found.length ? found[0] : null;
 }
 
 // браузер по умолчанию в системе, если он на Chromium и его удалось найти.
@@ -613,6 +626,28 @@ async function launchBrowser(spec){
   }
 }
 
+// прогрев браузера при первом старте помощника: первый запуск с чистым
+// профилем (Edge/Chrome создают профиль, антивирус проверяет файл, догоняют
+// обновления) не успевает уложиться в лимит источника — «поиск зарабатывает со
+// второго раза». Запускаем браузер один раз сразу, до первого «искать».
+// Прогреваем только пустой профиль — на каждом старте браузер не тревожим
+function warmupBrowser(H){
+  const log = H.log;
+  return (async function(){
+    try {
+      fs.mkdirSync(H.profileDir, { recursive: true });
+      if (fs.readdirSync(H.profileDir).length > 0) return;   // профиль уже живой
+      log("первый запуск: прогреваю " + H.browser.name + " — создаю профиль обхода…");
+      const b = await launchBrowser({ path: H.browser.path, name: H.browser.name, args: H.opts.browserArgs,
+                                      profile: H.profileDir, headless: H.headless, log: log });
+      await b.close();
+      log("браузер прогрет — к «искать» он готов");
+    } catch (e){
+      log("прогрев не удался (" + e.message + ") — попробую прямо в поиске", "warn");
+    }
+  })();
+}
+
 // ---- сбор на странице ------------------------------------------------------------
 // та же функция, что в закладке: FSBridge.collect() → buildPayload(); в JSON,
 // потому что CDP возвращает значение как примитив
@@ -736,10 +771,14 @@ function createHelper(opts){
     if (lines.length > 40) lines.shift();
   };
   const headless = resolveHeadless(opts);
-  const found = opts.noBrowser ? null : findBrowser(opts);
+  // все найденные браузеры (первый — рабочий; список уезжает в /ping для выбора
+  // в приложении), без браузера (тесты) — пустой список
+  const browsers = opts.noBrowser ? [] : browserCandidates(opts);
+  const found = browsers.length ? browsers[0] : null;
   const H = {
     opts: opts, log: log, headless: headless,
     browser: found ? { name: found.name, path: found.path, version: browserVersion(found.path) } : null,
+    browsers: browsers,
     profileDir: path.join(opts.dataDir || dataDir(), "profile"),
     inject: null, update: null,
     jobs: new Map(), order: [], current: null, chain: Promise.resolve(),
@@ -786,6 +825,11 @@ function createHelper(opts){
     let b = null, targetId = null;
     try {
       if (!H.browser) throw new Error("не найден браузер на Chromium (Chrome, Edge, Brave, Chromium)");
+      if (H.warm){                       // идёт прогрев первого запуска — дождёмся
+        const w = H.warm;
+        H.warm = null;
+        await w;
+      }
       b = job.browser = await launchBrowser({ path: H.browser.path, name: H.browser.name, args: H.opts.browserArgs,
                                               profile: H.profileDir, headless: H.headless, log: log });
       H.browser.version = b.version.replace(/^[^0-9]*/, "") || H.browser.version;
@@ -865,6 +909,8 @@ function createHelper(opts){
     return { fsHelper: true, v: B.version, port: H.port, app: uiAvailable(),
              browser: H.browser ? { ok: true, name: H.browser.name, version: H.browser.version || null } :
                        { ok: false, error: "не найден браузер на Chromium (Chrome, Edge, Brave, Chromium)" },
+             // все найденные браузеры — приложение предлагает выбор, каким обходить
+             browsers: H.browsers.map((b) => ({ name: b.name, path: b.path })),
              running: !!(H.current && H.current.running), update: H.update };
   }
 
@@ -993,6 +1039,16 @@ function createHelper(opts){
           H.ui.stopRequested = true;
           return reply(200, { stopping: true });
         }
+        if (u.pathname === "/browser"){
+          // выбор браузера в приложении: каким установленным браузером обходить.
+          // Имя или путь обязаны быть из найденных — чужой путь не откроем
+          const want = String((j && (j.path || j.name)) || "");
+          const b = H.browsers.find((x) => x.path === want || x.name === want);
+          if (!b) return reply(400, { error: "нет такого браузера (список — в /ping)" });
+          H.browser = { name: b.name, path: b.path, version: browserVersion(b.path) };
+          H.log("браузер для поиска: " + b.name + " (" + b.path + ")");
+          return reply(200, { browser: { ok: true, name: b.name, version: H.browser.version || null } });
+        }
         return reply(404, { error: "нет такого адреса" });
       });
       return;
@@ -1044,6 +1100,9 @@ async function main(){
                         " — оставь это окно открытым (можно свернуть) и нажми «искать» на странице"));
   if (H.browser) H.log("браузер: " + H.browser.name + (H.browser.version ? " " + H.browser.version : "") +
                        (uiAvailable() ? " — поиск и окно приложения" : "") + " · отдельный профиль: " + H.profileDir);
+  // прогрев первого запуска: создаём профиль обхода до первого «искать»,
+  // чтобы поиск срабатывал и в первый раз (профиль — уже готовый)
+  if (!opts.noBrowser && H.browser) H.warm = warmupBrowser(H);
   // окно приложения: с этого момента жизненный цикл помощника — у окна
   let opened = false;
   if (!opts.noWindow && !opts.noBrowser && uiAvailable()){
@@ -1076,6 +1135,7 @@ async function main(){
 if (require.main === module) main();
 
 module.exports = { createHelper: createHelper, parseArgs: parseArgs, parseOrigin: parseOrigin, findBrowser: findBrowser,
+                   browserCandidates: browserCandidates, warmupBrowser: warmupBrowser,
                    browserArgs: browserArgs, browserVersion: browserVersion, dirVersion: dirVersion, dataDir: dataDir, whichSync: whichSync,
                    resolveHeadless: resolveHeadless, validateSearch: validateSearch, cmpVersion: cmpVersion,
                    launchBrowser: launchBrowser, visitSource: visitSource, evaluate: evaluate, score: score,

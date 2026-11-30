@@ -52,6 +52,14 @@ const payload = FB.buildPayload({ src: "google", q: "детский велоси
 check("payload: fsBridge=1, v=2, items=1", payload.fsBridge === 1 && payload.v === 2 && payload.items.length === 1);
 check("payload: ai пронесён", payload.ai && payload.ai.text.length > 60 && payload.ai.guess === true);
 check("payload: html не носится при items>0", payload.html === undefined);
+// v15: картинка товара едет в payload (без неё ec-карточка — плейсхолдер с буквой)
+const imgP = FB.buildPayload({ src: "ozon", q: "sava a7l",
+  items: [{ title: "SAVA A7L", url: "https://x.y/1", snippet: "s", price: 129000, currency: "RUB",
+            img: "https://cdn.x.y/img/1.jpg" },
+          { title: "SAVA A7L Pro", url: "https://x.y/2", snippet: "s", img: "data:image/png;base64,AAA" }],
+  ai: null, html: "" });
+check("payload: картинка товара пронесена", imgP.items[0].img === "https://cdn.x.y/img/1.jpg");
+check("payload: не-адрес картинки отсеян (плейсхолдер нарисует страница)", imgP.items[1].img === "");
 const emptyPayload = FB.buildPayload({ src: "ddg", q: "x", items: [], ai: null, html: "<html><a class=result__a href=//d/l/?uddg=https%3A%2F%2Fx.y%2F1>t</a></html>" });
 check("payload: html-фолбэк при 0 items", typeof emptyPayload.html === "string" && emptyPayload.html.length > 0);
 check("validatePayload: корректный → true", FB.validatePayload(payload));

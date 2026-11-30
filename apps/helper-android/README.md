@@ -98,7 +98,7 @@ node apps/helper-android/build.js --sdk "$HOME/android-sdk" --smoke
 не попадают. Своим ключом: `--keystore ФАЙЛ --ks-pass ПАРОЛЬ`.
 
 Тесты — `node apps/helper-android/tests/android_tests.js --sdk "$HOME/android-sdk"`:
-184+ проверки. Чистая Java-часть (JSON, HTTP, проверка `/search`, жизнь
+191+ проверки. Чистая Java-часть (JSON, HTTP, проверка `/search`, жизнь
 поисков) гоняется на самой JVM, таблица источников сверяется с живой
 `bridge-lib.js` страницы, настоящий HTTP-сервер (`ServerLoop` + подделка
 обхода) отвечает странице теми же кодами и текстами ошибок, что настольный

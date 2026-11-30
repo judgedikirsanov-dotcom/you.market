@@ -90,49 +90,95 @@ function decodeBingCk(href){
 // ----------------------------------------------------------------------------
 // парсеры выдач (DOM-aware: серверный HTML + отрендеренный DOM)
 // ----------------------------------------------------------------------------
+// Google: вёрстка меняется — /url?q=; блоки с <h3>; «блоки-якоря» с
+// [role="heading"]; сниппет (и цены) — внутри якоря и после него
 function parseGoogle(html, doc){
   var out = [], seen = {};
-  var skip = /(^|\.)google\.[a-z.]+$|gstatic\.com|youtube\.com|blogger\.com|googleads/i;
-  function push(url, title){
-    if (!url || !title || seen[url]) return;
-    if (skip.test(hostOf(url))) return;
-    seen[url] = 1;
-    out.push({ title: decodeEntities(title), url: url, snippet: "" });
+  var skip = /(^|\.)(google\.[a-z.]+|gstatic\.com|youtube\.com|blogger\.com|googleads|consent\.google|accounts\.google|support\.google|policies\.google)$/i;
+  function unwrapGoogle(u){
+    var m = /^https?:\/\/(www\.)?google\.[a-z.]+\/url\?[^\s"']*[?&]q=(https?[^&"']+)/i.exec(String(u));
+    if (!m) return u;
+    try { return decodeURIComponent(m[2]); } catch(e){ return m[2]; }
+  }
+  function push(url, title, snippet){
+    var u = unwrapGoogle(decodeEntities(String(url || "")));
+    var t = decodeEntities(stripTags(String(title || ""))).replace(/[\s\u00a0\u202f]+/g, " ").trim();
+    if (!u || !t || seen[u]) return;
+    if (skip.test(hostOf(u))) return;
+    seen[u] = 1;
+    out.push({ title: t, url: u, snippet: String(snippet || "").slice(0, 220) });
+  }
+  function headingIn(inner){
+    var m = /<h[34][^>]*>([\s\S]*?)<\/h[34]>/i.exec(inner) ||
+            /<[a-z]+[^>]*\srole=["']heading["'][^>]*>([\s\S]*?)<\/[a-z]+>/i.exec(inner);
+    return m ? m[1] : "";
+  }
+  function firstMeaning(inner){
+    var lines = inner.replace(/<[^>]+>/g, "\n").split("\n")
+      .map(function(s){ return s.replace(/[\s\u00a0\u202f]+/g, " ").trim(); })
+      .filter(function(s){ return s.length >= 10 && s.length <= 140 && !/^[\w.-]+\.[a-z]{2,}(\/|$)/i.test(s); });
+    return lines[0] || "";
   }
   var re = /<a[^>]*href="\/url\?q=(https?:\/\/[^&"]+)[^"]*"[^>]*>([\s\S]*?)<\/a>/g, m;
-  while ((m = re.exec(html))) push(decodeEntities(m[1]), m[2].replace(/<[^>]+>/g, "").trim());
-  if (out.length) return out;
-  re = /<a[^>]*href="(https?:\/\/[^"]+)"[^>]*>\s*<h3[^>]*>([\s\S]*?)<\/h3>/g;
-  while ((m = re.exec(html))) push(decodeEntities(m[1]), m[2].replace(/<[^>]+>/g, "").trim());
+  // страница бывает смесью видов — собираем все (дедуп: seen)
+  while ((m = re.exec(html))) push(m[1], headingIn(m[2]) || m[2], snippetAfter(html, m.index + m[0].length));
+  // описание и цена живут ВНУТРЬ якоря-блока и после него
+  re = /<a[^>]*href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+  while ((m = re.exec(html))){
+    var t = headingIn(m[2]) || firstMeaning(m[2]);
+    if (t) push(m[1], t, stripTags(m[2]) + " " + snippetAfter(html, m.index + m[0].length));
+  }
   if (out.length || !doc) return out;
-  // живой DOM (Google дорисовывает выдачу скриптами)
-  Array.prototype.forEach.call(doc.querySelectorAll("a h3"), function(h3){
-    var a = h3.closest("a");
-    if (a && a.href) push(a.href, h3.textContent.trim());
+  Array.prototype.forEach.call(doc.querySelectorAll('a[href^="/url?q="], a[href^="http"]'), function(a){
+    var h = a.querySelector("h3, h4, [role='heading']");
+    var title = h ? h.textContent.trim() : (a.textContent || "").trim().slice(0, 140);
+    if (!title) return;
+    var snippet = "";
+    try {
+      var block = a.closest("[data-hveid]") || a.parentElement;
+      snippet = ((block ? block.textContent : a.textContent) || "").replace(/[\s\u00a0\u202f]+/g, " ").trim().slice(0, 220);
+    } catch(e){}
+    push(a.href, title, snippet);
   });
   return out;
 }
 
+// сниппет результата: текст после якоря до следующего (там цены)
+function snippetAfter(html, from){
+  var seg = String(html || "").slice(from, from + 1600);
+  var cut = seg.indexOf("<a ", 1);
+  if (cut > 0) seg = seg.slice(0, cut);
+  var t = seg.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ")
+            .replace(/<[^>]+>/g, " ");
+  t = t.replace(/[\s\u00a0\u202f]+/g, " ").trim();
+  return t.slice(0, 220);
+}
+
 function parseYandex(html, doc){
   var out = [], seen = {};
-  function push(url, title){
+  function push(url, title, snippet){
     if (!url || !title) return;
     var real = unwrapYandex(url);
     if (seen[real]) return;
     if (/^https?:\/\/(www\.)?(yandex\.[a-z.]+|ya\.ru)(\/|$)/i.test(real) &&
         real.indexOf("/clck/") < 0) return;
     seen[real] = 1;
-    out.push({ title: title, url: real, snippet: "" });
+    out.push({ title: title, url: real, snippet: String(snippet || "").slice(0, 220) });
   }
   var re = /<a[^>]*class="[^"]*organic[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g, m;
-  while ((m = re.exec(html))) push(m[1], m[2].replace(/<[^>]+>/g, "").trim());
+  while ((m = re.exec(html))) push(m[1], m[2].replace(/<[^>]+>/g, "").trim(), snippetAfter(html, m.index + m[0].length));
   re = /<a[^>]*href="([^"]+)"[^>]*class="[^"]*organic[^"]*"[^>]*>([\s\S]*?)<\/a>/g;
-  while ((m = re.exec(html))) push(m[1], m[2].replace(/<[^>]+>/g, "").trim());
+  while ((m = re.exec(html))) push(m[1], m[2].replace(/<[^>]+>/g, "").trim(), snippetAfter(html, m.index + m[0].length));
   if (out.length || !doc) return out;
   Array.prototype.forEach.call(doc.querySelectorAll(
     "a.OrganicTitle-Link, a.organic__url, .organic a.Link, .serp-item a.Link"), function(a){
     var t = (a.querySelector(".OrganicTitleContentSpan, .organic__url-text") || a).textContent.trim();
-    push(a.href, t);
+    var sn = "";
+    try {
+      var block = a.closest(".serp-item, .organic") || a.parentElement;
+      sn = ((block ? block.textContent : "") || "").replace(/[\s\u00a0\u202f]+/g, " ").trim().slice(0, 220);
+    } catch(e){}
+    push(a.href, t, sn);
   });
   return out;
 }
@@ -322,9 +368,7 @@ function detectQueryFromSearch(search){
     return hit || "";
   } catch(e){ return ""; }
 }
-// словарь «URL результата → картинка» одним проходом по <a>: картинка живёт
-// в самой ссылке (маркетплейсы) или в соседнем контейнере (поисковики).
-// Псевдо-иконки (data:svg, favicon, logo, sprite) выбрасываем.
+// «URL → картинка»: <img> в ссылке, её контейнере или соседнем
 function extractImages(doc){
   var map = {};
   try {
@@ -334,6 +378,10 @@ function extractImages(doc){
       if (!img){
         var p = a.parentElement;
         if (p) img = p.querySelector("img");
+      }
+      if (!img){
+        var pp = a.parentElement && a.parentElement.parentElement;
+        if (pp) img = pp.querySelector("img");   // карточка результата шире якоря
       }
       if (!img) continue;
       var u = img.currentSrc || img.getAttribute("src") || img.getAttribute("data-src") || "";
@@ -406,9 +454,11 @@ function buildPayload(c){
             host: (typeof location !== "undefined" ? location.host : ""),
             items: (c.items || []).slice(0, 40).map(function(it){
               var pv = priceOfItem(it, c.src);
+              // img — картинка результата (иначе карточка — плейсхолдер)
               return { title: String(it.title || "").slice(0, 300),
                        url: String(it.url || ""), snippet: String(it.snippet || "").slice(0, 300),
                        price: pv.price, currency: pv.currency, priceVia: pv.via,
+                       img: /^https?:\/\//i.test(String(it.img || "")) ? String(it.img).slice(0, 500) : "",
                        sourceType: MARKET_IDS[c.src] ? "market" : "serp" };
             }),
             ai: c.ai ? { src: c.src, text: String(c.ai.text || "").slice(0, 4000), guess: !!c.ai.guess } : null };
