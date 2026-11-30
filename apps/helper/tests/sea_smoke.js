@@ -94,7 +94,8 @@ const ver = JSON.parse(fs.readFileSync(path.join(ROOT, "version.json"), "utf8"))
 async function startExe(args, log){
   const port = await freePort();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-sea-"));
-  const proc = spawn(exe, ["--port", String(port), "--no-update", "--data-dir", dataDir].concat(args), { stdio: ["ignore", "pipe", "pipe"] });
+  // --no-window: окно приложения в проверках не открываем
+  const proc = spawn(exe, ["--port", String(port), "--no-update", "--no-window", "--data-dir", dataDir].concat(args), { stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   const keep = (d) => { out = (out + d.toString("utf8")).slice(-200000); };
   proc.stdout.on("data", keep);
@@ -141,10 +142,41 @@ async function startExe(args, log){
     ok(!!job && job.running === false, "поиск без браузера завершается сам", json(job));
     eq(job && job.results.map((r) => r.id), ["yandex", "mojeek"], "отчёт по каждому источнику");
     ok(!!job && job.results.every((r) => r.state === "err" && /не найден браузер/.test(r.error)), "без браузера каждый источник отказывает честно", json(job && job.results.map((r) => r.error)));
-    ok((await req(h.port, "GET", "/", {})).text.indexOf("локальный помощник работает") > 0, "человеческая страница на /");
+    // страница приложения — вшитая копия сайта: раздаётся с «/» тем же origin
+    ok(h.ping && h.ping.app === true, "/ping объявляет режим приложения (app: true)", json(h.ping));
+    const appPage = await req(h.port, "GET", "/", {});
+    ok(appPage.status === 200 && /честный поиск товаров/.test(appPage.text) && /app\.js\?v=/.test(appPage.text),
+       "«/» отдаёт страницу приложения (вшитую копию сайта)", appPage.text.slice(0, 120));
+    const appJs = await req(h.port, "GET", "/app.js", {});
+    ok(appJs.status === 200 && /РЕЖИМ ПРИЛОЖЕНИЯ/.test(appJs.text), "«/app.js» отдаёт вшитый сценарий страницы", String(appJs.text).slice(0, 80));
+    const verJson = await req(h.port, "GET", "/version.json", {});
+    ok(verJson.status === 200 && verJson.json && verJson.json.version === ver, "«/version.json» отдаёт вшитый номер версии", verJson.text.slice(0, 80));
+    ok((await req(h.port, "GET", "/index2.html", {})).status === 404, "неизвестный файл страницы → 404");
+    // страница состояния переехала на /status
+    ok((await req(h.port, "GET", "/status", {})).text.indexOf("локальный помощник работает") > 0, "страница состояния на /status");
+    // страница приложения — тот же origin: POST /search без предзапроса CORS проходит
+    const sameOrigin = await req(h.port, "POST", "/search", { origin: "http://127.0.0.1:" + h.port, type: "application/json",
+                                                              body: { sid: "sea-app-origin", q: Q, sources: [src("yandex")] } });
+    ok(sameOrigin.status === 202, "POST /search со страницей приложения (тот же origin) принят", sameOrigin.text.slice(0, 200));
+    ok((await req(h.port, "POST", "/shutdown", { type: "application/json", body: {} })).status === 403,
+       "POST /shutdown без Origin → 403 (закрыть приложение может только своя страница)");
   } finally {
     const ex = await h.stop();
     if (process.platform !== "win32") ok(ex.code === 0, "по SIGTERM файл останавливается с кодом 0", json(ex));
+  }
+
+  console.log("«закрыть» в приложении останавливает файл");
+  {
+    const s = await startExe(["--no-browser", "--quiet"]);
+    try {
+      ok(s.ping && s.ping.fsHelper === true, "файл для проверки остановки слушает и отвечает", json(s.ping));
+      const off = await req(s.port, "POST", "/shutdown", { origin: "http://127.0.0.1:" + s.port, type: "application/json", body: {} });
+      ok(off.status === 200 && off.json.stopping === true, "POST /shutdown (тот же origin) отвечает {stopping: true}", off.text.slice(0, 200));
+      const exOff = await until(async () => { const r = await s.exited; return r && r.code !== null ? r : null; }, 15000, 150);
+      ok(!!exOff && exOff.code === 0, "после /shutdown файл останавливается сам с кодом 0", json(exOff));
+    } finally {
+      await s.stop();
+    }
   }
 
   console.log("настоящий обход источников");

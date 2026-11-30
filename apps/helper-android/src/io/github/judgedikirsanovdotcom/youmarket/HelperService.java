@@ -67,6 +67,14 @@ public final class HelperService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // приложение смахнули из «недавних» — помощник больше никому не нужен
+        stopHelper();
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
     public IBinder onBind(Intent intent) { return null; }
 
     // ---- запуск и остановка --------------------------------------------------------
@@ -104,7 +112,18 @@ public final class HelperService extends Service {
 
             public String error() { return ""; }
         };
-        core = new HelperCore(fVersion, PORT, SITE, crawler, browser, logger);
+        // страница приложения — те же файлы, что на сайте (assets); раздаёт её сам
+        // помощник с 127.0.0.1, и WebView в MainActivity показывает её как приложение
+        HelperCore.UiFiles uiFiles = new HelperCore.UiFiles() {
+            public String get(String name) {
+                try { return assetText(name); } catch (Exception e) { return null; }
+            }
+        };
+        // «закрыть» в приложении останавливает помощника — служба уходит сама
+        HelperCore.Stopper stopper = new HelperCore.Stopper() {
+            public void shutdown() { stopHelper(); stopSelf(); }
+        };
+        core = new HelperCore(fVersion, PORT, SITE, crawler, browser, logger, uiFiles, stopper);
         try {
             server = new ServerLoop(PORT, core);
             server.start();
@@ -117,7 +136,7 @@ public final class HelperService extends Service {
         }
         running = true;
         lastStatus = "слушает http://127.0.0.1:" + PORT;
-        log("помощник you.market " + fVersion + " работает — открой you.market в Chrome и нажми «искать»", false);
+        log("помощник you.market " + fVersion + " работает — поиск и карточки в приложении, с этого устройства", false);
         startInForeground();
     }
 
@@ -141,14 +160,14 @@ public final class HelperService extends Service {
     private void makeChannel() {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null && Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL, "Помощник you.market", NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("Состояние локального помощника поиска товаров");
+            NotificationChannel ch = new NotificationChannel(CHANNEL, "you.market — поиск", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("Пока приложение открыто, поиск работает в фоне — карточки собираются сами");
             nm.createNotificationChannel(ch);
         }
     }
 
     private void startInForeground() {
-        Notification n = buildNotification("Работает · версия " + coreVersion());
+        Notification n = buildNotification("Приложение работает · версия " + coreVersion());
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         else startForeground(NOTIF_ID, n);
     }

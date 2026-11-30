@@ -19,6 +19,25 @@ public final class ServerMain {
         ServerSocket probe = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         int port = probe.getLocalPort();
         probe.close();
+        // каталог страницы (apps/web) передаёт android_tests.js; version.json — в корне
+        final java.io.File web = new java.io.File(args.length > 0 ? args[0] : "apps/web");
+        HelperCore.UiFiles ui = new HelperCore.UiFiles() {
+            public String get(String name) {
+                try {
+                    java.io.File f = "version.json".equals(name)
+                            ? new java.io.File(web.getParentFile().getParentFile(), "version.json")
+                            : new java.io.File(web, name);
+                    if (!f.isFile()) return null;
+                    return new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8");
+                } catch (Exception e) { return null; }
+            }
+        };
+        final Object stopFlag = new Object();
+        HelperCore.Stopper stopper = new HelperCore.Stopper() {
+            public void shutdown() {
+                synchronized (stopFlag) { stopFlag.notifyAll(); }
+            }
+        };
         HelperCore.Browser browser = new HelperCore.Browser() {
             public boolean ok() { return true; }
 
@@ -28,13 +47,13 @@ public final class ServerMain {
 
             public String error() { return ""; }
         };
-        HelperCore core = new HelperCore("9.9.9", port, "https://judgedikirsanov-dotcom.github.io", crawler(), browser, null);
+        HelperCore core = new HelperCore("9.9.9", port, "https://judgedikirsanov-dotcom.github.io",
+                crawler(), browser, null, ui, stopper);
         ServerLoop server = new ServerLoop(port, core);
         server.start();
         System.out.println("ПОРТ " + port);
-        Object hold = new Object();
-        synchronized (hold) {
-            while (true) hold.wait(60_000);
+        synchronized (stopFlag) {
+            while (true) stopFlag.wait(60_000);
         }
     }
 

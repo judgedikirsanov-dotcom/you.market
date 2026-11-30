@@ -69,7 +69,7 @@ const HELPER_EXE = { "fs-helper-windows-x64.zip": "you-market-helper.exe",
                      "fs-helper-linux-x64.zip": "you-market-helper" };
 // состав архива помощника — тот же, что кладёт apps/helper/build.js (по алфавиту)
 function helperFiles(name){
-  return ["LICENSE-nodejs.txt", "README.txt", "build-info.json", HELPER_EXE[name]];
+  return ["LICENSE-nodejs.txt", "LICENSE.txt", "README.txt", "build-info.json", HELPER_EXE[name]];
 }
 // строка, по которой в исполняемом файле помощника узнаётся номер версии
 // (совпадает с versionNeedle в apps/helper/build.js)

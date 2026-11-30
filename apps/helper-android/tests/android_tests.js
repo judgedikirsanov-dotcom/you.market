@@ -117,7 +117,8 @@ const src = (id, extra) => {
 
 async function serverTests(classes){
   console.log("настоящий ServerLoop, подделка обхода (ServerMain)");
-  const proc = spawn("java", ["-cp", classes, "io.github.judgedikirsanovdotcom.youmarket.ServerMain"], { stdio: ["ignore", "pipe", "inherit"] });
+  const proc = spawn("java", ["-cp", classes, "io.github.judgedikirsanovdotcom.youmarket.ServerMain",
+                             path.join(ROOT, "apps", "web")], { stdio: ["ignore", "pipe", "inherit"] });
   let line = "";
   const portPromise = new Promise((resolve, reject) => {
     proc.stdout.on("data", (d) => {
@@ -247,10 +248,24 @@ async function serverTests(classes){
     }, 15000);
     ok(!!oldJob && oldJob.results.every((x) => x.error === "отменено"), "старый поиск остановлен новым");
 
-    // страница человека и прочее
+    // страница приложения (её раздаёт сам сервер из apps/web) и страница состояния
     r = await req(port, "GET", "/", {});
-    ok(r.status === 200 && /you\.market — локальный помощник работает/.test(r.text), "страница человека открывается");
-    ok(/127\.0\.0\.1:\d+/.test(r.text), "страница человека называет адрес");
+    ok(r.status === 200 && /честный поиск товаров/.test(r.text), "«/» — страница приложения (те же поиск и карточки, что на сайте)", r.text.slice(0, 120));
+    const appJs = await req(port, "GET", "/app.js", {});
+    ok(appJs.status === 200 && /РЕЖИМ ПРИЛОЖЕНИЯ/.test(appJs.text), "«/app.js» — файл страницы приложения", String(appJs.text).slice(0, 80));
+    eq((appJs.headers["content-type"] || "").indexOf("text/javascript"), 0, "файл .js отдаётся как javascript");
+    ok((await req(port, "GET", "/index2.html", {})).status === 404, "неизвестный файл страницы — 404");
+    r = await req(port, "GET", "/status", {});
+    ok(r.status === 200 && /you\.market — локальный помощник работает/.test(r.text), "страница состояния — на /status");
+    ok(/127\.0\.0\.1:\d+/.test(r.text), "страница состояния называет адрес");
+    ok(JSON.parse((await req(port, "GET", "/ping", { origin: SITE })).text).app === true,
+      "/ping объявляет режим приложения (app: true)");
+    // страница приложения — тот же origin: POST без предзапроса CORS
+    r = await req(port, "POST", "/search", { origin: "http://127.0.0.1:" + port, type: "application/json",
+                                             body: JSON.stringify({ sid: "app1", q: q, sources: [src("yandex", "&fsn=1")] }) });
+    ok(r.status === 202, "POST /search со страницы приложения (тот же origin) принят", r.text.slice(0, 200));
+    r = await req(port, "POST", "/shutdown", { origin: "http://127.0.0.1:" + port, type: "application/json", body: "{}" });
+    ok(r.status === 200 && JSON.parse(r.text).stopping === true, "POST /shutdown (тот же origin) — {stopping: true}", r.text.slice(0, 200));
     r = await req(port, "PUT", "/", {});
     ok(r.status === 405, "чужой метод — 405");
     r = await req(port, "GET", "/nope", {});
@@ -297,15 +312,15 @@ async function apkTests(sdk){
     const badging = spawnSync(path.join(bt, "aapt2"), ["dump", "badging", apk], { encoding: "utf8" });
     const b = badging.stdout || "";
     ok(/package: name='io\.github\.judgedikirsanovdotcom\.youmarket'/.test(b), "имя пакета");
-    ok(/versionName='3\.3\.0'/.test(b), "versionName = 3.3.0");
-    ok(/versionCode='30300'/.test(b), "versionCode = 30300");
+    ok(/versionName='3\.4\.0'/.test(b), "versionName = 3.4.0");
+    ok(/versionCode='30400'/.test(b), "versionCode = 30400");
     // bt35 пишет minSdkVersion:'24', более старые aapt2 — sdkVersion:'24'
     ok(/(sdkVersion|minSdkVersion):'24'/.test(b) && /targetSdkVersion:'34'/.test(b), "минимальный SDK 24, целевой 34");
     for (const p of ["android.permission.INTERNET", "android.permission.FOREGROUND_SERVICE",
       "android.permission.FOREGROUND_SERVICE_DATA_SYNC", "android.permission.POST_NOTIFICATIONS"])
       ok(b.indexOf("uses-permission: name='" + p + "'") >= 0, "разрешение " + p.split(".").pop());
     ok(/launchable-activity: name='io\.github\.judgedikirsanovdotcom\.youmarket\.MainActivity'/.test(b), "окно приложения — точка входа");
-    ok(/application-label:'you\.market помощник'/.test(b), "название приложения — «you.market помощник»");
+    ok(/application-label:'you\.market'/.test(b), "название приложения — «you.market»");
     const list = spawnSync("unzip", ["-l", apk], { encoding: "utf8" }).stdout || "";
     for (const f of ["classes.dex", "assets/filter-core.js", "assets/core.js", "assets/bridge-lib.js",
       "assets/version.json", "AndroidManifest.xml", "resources.arsc"])

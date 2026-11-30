@@ -57,6 +57,9 @@ jobs:
       - run: node apps/ext/tests/ext_e2e.js
         env:
           FS_EXT_REQUIRE_BROWSER: "1"
+      - run: node apps/web/tests/app_tests.js
+        env:
+          FS_APP_REQUIRE_BROWSER: "1"
       - name: Метка совпадает с version.json
         run: node tools/check_versions.js --tag "$TAG"
       - name: Метка стоит на вершине main

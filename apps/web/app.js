@@ -94,7 +94,9 @@ function freshState(keep){
     autos: {},            // id источника -> {state: wait|ok|err, n, msg, blocked}
     extMode: !!keep.extMode,            // расширение-мост подключено: вкладки открывает оно (tabs.create)
     userjs: keep.userjs || "",          // версия скрипта-моста, если он установлен (маячок fsUserjs)
-    staleVersion: keep.staleVersion || ""   // на сайте опубликована другая версия, чем эта вкладка
+    staleVersion: keep.staleVersion || "",   // на сайте опубликована другая версия, чем эта вкладка
+    appMode: !!keep.appMode,            // страницу раздал сам помощник (режим приложения): поиск — с этого устройства
+    appInfo: keep.appInfo || null       // ответ /ping помощника в режиме приложения: версия, браузер
   };
 }
 var state = freshState();
@@ -642,8 +644,9 @@ function renderStatus(){
   }
   // единственная видимая подсказка для новичка: как передать выдачу (один раз,
   // пока в этом браузере не пришла ни одна выдача и нет расширения-моста —
-  // с ним передавать нечего, вкладки отчитываются сами)
-  if (!state.extMode && !payloadSeen())
+  // с ним передавать нечего, вкладки отчитываются сами); в приложении
+  // настраивать нечего — помощник уже работает
+  if (!state.extMode && !state.appMode && !payloadSeen())
     parts.push("первый раз здесь: <button type='button' class='sbtn ghost' data-act='setup'>как передать выдачу — 1 минута</button>");
   c.innerHTML = parts.map(function(p){ return "<span>" + p + "</span>"; }).join(" ");
   c.hidden = !parts.length;
@@ -910,6 +913,7 @@ function makeDebugHook(){
       lastFilter: state.lastFilter ? { main: state.lastFilter.main.length, similar: state.lastFilter.similar.length,
                                        hidden: state.lastFilter.hidden.length } : null,
       channel: state.channel, channelWhy: state.channelWhy, userjs: state.userjs, extMode: state.extMode,
+      appMode: state.appMode, appVersion: state.appInfo ? (state.appInfo.v || "") : "",
       shuttle: state.shuttle ? { done: !!state.shuttle.done, lost: !!state.shuttle.lost, link: state.shuttle.link || "" } : null,
       helperReady: state.helperReady,
       helperBrowser: state.helperInfo && state.helperInfo.browser ? (state.helperInfo.browser.name || "") + (state.helperInfo.browser.version ? " " + state.helperInfo.browser.version : "") : "",
@@ -1084,6 +1088,9 @@ function shuttlePossible(){
 // браузер ждёт ответа на вопрос о локальной сети) | "error" (нет связи или
 // браузер запретил) | "off"
 function probeHelper(cb, ms){
+  // режим приложения: страницу раздал сам помощник (тот же origin) — он жив,
+  // пока отвечает эта страница; проба не нужна (и вопроса о локальной сети нет)
+  if (state.appMode){ cb(true, "ok", state.appInfo); return; }
   if (!Ch || !Ch.HELPER.enabled){ cb(false, "off", null); return; }
   var done = false;
   var end = function(ok, why, j){ if (done) return; done = true; cb(ok, why, j || null); };
@@ -1102,6 +1109,11 @@ function chooseChannel(){
   if (!Ch){   // модуль каналов не загрузился — расширение, если оно есть, иначе окна
     state.channel = state.extMode ? "extension" : "windows";
     state.channelWhy = "модуль каналов не загрузился";
+    return state.channel;
+  }
+  if (state.appMode){   // приложение: релей и расширение живут на сайте — здесь только помощник
+    state.channel = "helper";
+    state.channelWhy = "страница работает внутри приложения";
     return state.channel;
   }
   var r = Ch.pick({
@@ -1296,6 +1308,16 @@ function helperLost(h, e, final){
   state.helper = null;
   var msg = (e && e.message) || "ошибка";
   var left = state.queue.filter(function(id){ return !settled(id); });
+  if (state.appMode){
+    // в приложении запасных каналов нет: релей и расширение живут на сайте,
+    // не в этом origin — источники честно закрываются кнопками, итог — из того, что есть
+    left.forEach(function(id){ state.autos[id] = { state: "err", msg: "приложение недоступно — перезапустите его", blocked: true }; });
+    addLog("приложение: " + esc(msg) + " — перезапустите приложение и нажмите «искать» ещё раз", "warn");
+    renderChips();
+    renderStatus();
+    if (state.searching) finishSearch();
+    return;
+  }
   addLog("помощник: " + esc(msg) + (left.length ? " — оставшиеся источники ищу запасным каналом: " + left.map(engineName).join(", ") : ""), "warn");
   if (!state.searching || !left.length){
     renderChips();
@@ -2171,7 +2193,8 @@ function resetAll(){
   popupRefs = {};
   stopShuttle();
   stopHelper();
-  state = freshState({ extMode: state.extMode, userjs: state.userjs, staleVersion: state.staleVersion });
+  state = freshState({ extMode: state.extMode, userjs: state.userjs, staleVersion: state.staleVersion,
+                       appMode: state.appMode, appInfo: state.appInfo });
   $("q").value = "";
   $("prog").innerHTML = ""; $("prog").hidden = true;
   stageEls = {};
@@ -2209,6 +2232,88 @@ function runSuggest(){
     });
     box.hidden = false;
   });
+}
+
+// ============================================================================
+// РЕЖИМ ПРИЛОЖЕНИЯ (you.market как автономная программа)
+// Страницу раздал сам помощник — с адреса 127.0.0.1, тем же origin, что и его
+// HTTP API. Тогда: поиск всегда идёт через помощника (запасные каналы — релей,
+// расширение — живут на сайте, не в этом origin), никаких скачиваний и настройки
+// не нужно, а вверху — плашка «приложение» с кнопкой «закрыть» (помощник
+// останавливается). Сердцебиение /ping?ui=1 каждые пару секунд говорит
+// помощнику, что окно приложения открыто: закрыл окно — остановился и помощник.
+// ============================================================================
+var APP_HB_MS = 2500;      // сердце приложения: как часто дышим в помощника
+function appModePossible(){
+  // страницу раздал помощник только с петли; https-сайт сюда не попадает
+  if (location.protocol !== "http:") return false;
+  var h = location.hostname;
+  return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+}
+function initAppMode(){
+  if (!appModePossible()) return;
+  fetch("/ping", { cache: "no-store" })
+    .then(function(r){ return r.ok ? r.json() : null; }, function(){ return null; })
+    .then(function(j){
+      if (!j || !j.fsHelper || !j.app) return;   // обычный локальный сервер — не помощник
+      state.appMode = true;
+      state.appInfo = j;
+      if (Ch) Ch.HELPER.base = "";               // тот же origin: /search, /job, /cancel — относительные
+      try { window.history.replaceState(null, "", "/"); } catch(e){}   // без «index.html» в адресе
+      renderAppBar();
+      appHeartbeat();
+      // в приложении настраивать нечего: помощник встроен, скачиваний нет;
+      // селектор каналов тоже не нужен — канал всегда помощник
+      var li = $("helperItem");
+      if (li) li.innerHTML = "<b>локальный помощник</b> — встроен: это приложение и есть помощник, скачивать и настраивать ничего не нужно. " +
+        "Поиск идёт с этого устройства; сайт остаётся запасным путём — " +
+        "<a href='https://judgedikirsanov-dotcom.github.io/you.market/' target='_blank' rel='noopener noreferrer'>открыть сайт you.market</a>.";
+      var sel = $("channel");
+      if (sel){ sel.value = "auto"; sel.disabled = true; sel.title = "в приложении канал всегда один — локальный помощник"; }
+      addLog("автономный режим: страница работает от локального помощника" +
+             (j.v ? " v" + j.v : "") + " — поиск идёт с этого устройства, окна и вкладки не нужны");
+      renderStatus();
+    });
+}
+function renderAppBar(){
+  var bar = $("appbar");
+  if (!bar) return;
+  var j = state.appInfo || {};
+  var b = j.browser || {};
+  var line = "приложение <b>you.market</b>" + (j.v ? " · v" + esc(j.v) : "") +
+             (b && b.ok && b.name ? " · поиск: " + esc(b.name) : "") +
+             " · всё на этом устройстве";
+  bar.innerHTML = "<span>" + line + "</span>" +
+    "<button type='button' class='appx' id='appExit'>закрыть</button>";
+  bar.hidden = false;
+  var ex = $("appExit");
+  if (ex) ex.addEventListener("click", appShutdown);
+}
+function appShutdown(){
+  var ex = $("appExit");
+  if (ex){ ex.disabled = true; ex.textContent = "останавливаю…"; }
+  try {
+    fetch("/shutdown", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+      .catch(function(){});
+  } catch(e){}
+  var bar = $("appbar");
+  if (bar) bar.firstChild && (bar.firstChild.innerHTML = "приложение остановлено — это окно можно закрыть");
+  try { window.close(); } catch(e){}   // окно --app браузер может закрыть сам
+}
+// сердце: пока окно открыто, помощник жив; заодно подхватываем извещение об обновлении
+function appHeartbeat(){
+  setInterval(function(){
+    fetch("/ping?ui=1", { cache: "no-store" }).then(function(r){
+      return r.ok ? r.json() : null;
+    }, function(){ return null; }).then(function(j){
+      if (!j) return;
+      if (j.update && j.update.version && (!state.appInfo || !state.appInfo.update)){
+        state.appInfo = j;
+        addLog("вышла версия приложения " + esc(j.update.version) + " — скачать: " +
+               esc(j.update.url || "страница выпусков"), "warn");
+      }
+    });
+  }, APP_HB_MS);
 }
 
 // ---- события -----------------------------------------------------------------------
@@ -2325,6 +2430,7 @@ renderDialectMarks();
 renderDialectLinks();
 renderChannel();
 renderStatus();   // на первом визите — единственная подсказка: как передать выдачу
+initAppMode();     // если страницу раздал помощник — включаем режим приложения
 // номер версии из метки (проставляет сборщик из version.json) — в заголовке панели
 (function(){ var tv = $("techVer"), v = appVersion(); if (tv && v) tv.textContent = "v" + v + " "; })();
 window.__fsDebug = makeDebugHook();   // отладочный хук доступен и до первой выдачи

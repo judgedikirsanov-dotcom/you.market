@@ -58,7 +58,8 @@ const OS_NAME = { win32: "windows", darwin: "macos", linux: "linux" }[process.pl
 const ARCH_NAME = { x64: "x64", arm64: "arm64" }[process.arch] || null;
 const PLATFORM = OS_NAME && ARCH_NAME ? OS_NAME + "-" + ARCH_NAME : null;
 const ZIP_NAME = PLATFORM ? "fs-helper-" + PLATFORM + ".zip" : null;
-const ZIP_FILES = ["LICENSE-nodejs.txt", "README.txt", "build-info.json", EXE_NAME];   // по алфавиту
+// по алфавиту; LICENSE.txt — лицензия проекта, LICENSE-nodejs.txt — Node.js внутри
+const ZIP_FILES = ["LICENSE-nodejs.txt", "LICENSE.txt", "README.txt", "build-info.json", EXE_NAME];
 const SMOKE_TEST = path.join(__dirname, "tests", "sea_smoke.js");
 
 class BuildError extends Error{}
@@ -79,17 +80,20 @@ const help = [
 ].join("\n");
 
 // ---- 1. текст сборки ----------------------------------------------------------------
-// helper.js с вшитым объектом сборки: номер версии, origin сайта и три библиотеки
-// страницы — те же файлы, что подключает сайт. Маркер обязан быть ровно один раз.
+// helper.js с вшитым объектом сборки: номер версии, origin сайта, библиотеки
+// страницы (внедряются во вкладки обхода) и страница приложения (index.html,
+// app.js и остальные файлы сайта — помощник раздаёт их с 127.0.0.1). Маркер
+// обязан быть ровно один раз.
 function bundle(version, site){
   const src = fs.readFileSync(HELPER_JS, "utf8");
   const marks = src.match(MARKER);
   if (!marks || marks.length !== 1) fail("в helper.js маркер сборки /*__FS_BUILD__*/ должен быть ровно один раз, найдено " + (marks ? marks.length : 0));
   const embedded = {};
-  H.LIB_FILES.forEach(function(name){
-    const file = path.join(WEB_DIR, name);
-    if (!fs.existsSync(file)) fail("нет библиотеки страницы apps/web/" + name);
-    embedded[name] = fs.readFileSync(file, "utf8");
+  H.LIB_FILES.concat(H.UI_FILES).forEach(function(name){
+    // version.json — единственный из UI-файлов, что лежит в корне, а не в apps/web
+    const file = name === "version.json" ? path.join(ROOT, "version.json") : path.join(WEB_DIR, name);
+    if (!fs.existsSync(file)) fail("нет файла страницы apps/web/" + name);
+    if (!embedded[name]) embedded[name] = fs.readFileSync(file, "utf8");
   });
   const info = { name: "you-market-helper", version: version, site: site, embedded: embedded };
   return { text: src.replace(MARKER, "/*__FS_BUILD__*/" + JSON.stringify(info) + "/*__FS_END__*/"), info: info };
@@ -165,6 +169,21 @@ function removeSignature(exe){
   const out = String(r.stdout || "") + String(r.stderr || "");
   if (r.status === 0 || /not signed/i.test(out)) return;
   fail("codesign --remove-signature " + path.basename(exe) + " — " + (r.error ? r.error.message : "код " + r.status) + ":\n" + out.trim().slice(-800));
+}
+
+// Windows: переключить подсистему PE с консольной (3) на графическую (2) —
+// двойной щелчок открывает окно приложения, а не чёрную консоль. Запись
+// Subsystem стоит в необязательном заголовке PE32+ по смещению e_lfanew + 92
+// (сигнатура 4 байта + COFF-заголовок 20 + 68 внутри Optional Header).
+// Запуск из терминала и с перенаправленным выводом работает как раньше —
+// терминальные ручки остаются; без них libuv молча игнорирует запись в stdout.
+function setGuiSubsystem(exe){
+  const buf = fs.readFileSync(exe);
+  const pe = buf.readUInt32LE(0x3c);
+  if (buf.readUInt32LE(pe) !== 0x00004550) fail("не PE-файл: " + exe);
+  if (buf.readUInt16LE(pe + 92) !== 3) fail("подсистема PE не консольная (3) — неожиданный исполняемый файл Node");
+  buf.writeUInt16LE(2, pe + 92);
+  fs.writeFileSync(exe, buf);
 }
 
 // ---- 4. проверки готового файла -------------------------------------------------------
@@ -251,28 +270,32 @@ function zipDeflate(files){
 
 function readmeText(version, nodeVersion){
   return [
-    "you.market — локальный помощник, версия " + version,
-    "Сайт: " + versions.SITE,
+    "you.market — приложение поиска товаров (локальный помощник), версия " + version,
+    "Сайт (запасной путь): " + versions.SITE,
     "",
-    "Что это. Небольшая программа, которая по запросу страницы сама обходит",
-    "поисковики и маркетплейсы из плана поиска — по одному, с паузами — в браузере",
-    "на Chromium (Chrome, Edge, Brave, Chromium) с отдельным профилем. Страница",
-    "только отдаёт план и принимает отчёты: на выдачах ничего нажимать не нужно.",
+    "Что это. Программа запускается двойным щелчком и сама открывает окно",
+    "приложения — тот же поиск и карточки, что на сайте, только целиком на",
+    "этом устройстве: строка поиска, карточки товаров, источники с ценами.",
+    "Поисковики и магазины обходит она сама — по одному, с паузами, в браузере,",
+    "установленном в системе по умолчанию (если он на Chromium: Chrome, Edge,",
+    "Brave), с отдельным профилем. Ничего нажимать не нужно.",
     "",
     "Как запустить.",
-    "  Windows. Распакуйте архив и запустите you-market-helper.exe (двойной щелчок).",
-    "  macOS.   Распакуйте, затем в Терминале:",
+    "  Windows. Распакуйте архив и запустите you-market-helper.exe двойным",
+    "          щелчком — откроется окно приложения. Второй щелчок, если помощник",
+    "          уже запущен, просто откроет окно ещё раз.",
+    "  macOS.   Распакуйте, затем в Терминале один раз:",
     "             chmod +x you-market-helper && ./you-market-helper",
     "  Linux.   Распакуйте, затем:",
     "             chmod +x you-market-helper && ./you-market-helper",
-    "Оставьте окно открытым (можно свернуть) и нажмите «искать» на странице.",
-    "Остановка — закрыть окно программы или Ctrl+C.",
+    "Окно консоли не открывается: жизненный цикл — у окна приложения. Закрыли",
+    "окно или нажали «закрыть» в приложении — программа остановилась.",
+    "Запускать из Терминала (macOS, Linux) можно и без окна: ключи — в --help.",
     "",
-    "Адрес помощника: http://127.0.0.1:8765 — страница ищет его там сама;",
-    "в браузере по этому адресу открыта страница с состоянием помощника.",
-    "",
-    "Первый раз браузер спросит разрешение на обращение страницы к локальной сети —",
-    "разрешите (один раз на сайт). На телефоне помощника нет — там работает «Шаттл».",
+    "Если окно не открылось само — откройте в браузере адрес",
+    "  http://127.0.0.1:8765/",
+    "Сайт you.market работает и сам по себе (из браузера) — это запасной путь:",
+    "там те же поиск и карточки, а эта программа служит ему «локальным обходчиком».",
     "",
     "Программа не подписана сертификатом, поэтому Windows SmartScreen и macOS",
     "предупредят о неизвестной программе: «Подробнее → Всё равно запустить», а на",
@@ -282,7 +305,8 @@ function readmeText(version, nodeVersion){
     "Файл собран сценарием release в репозитории",
     "  https://github.com/" + versions.REPO,
     "по метке v" + version + ". Сумма файла — в SHA256SUMS.txt того же выпуска,",
-    "аттестат сборки — на странице релиза.",
+    "аттестат сборки — на странице релиза. Лицензия — в LICENSE.txt",
+    "(использование и изменение без согласия правообладателя запрещены).",
     "Внутри исполняемого файла — Node.js " + nodeVersion + " (лицензия — в",
     "LICENSE-nodejs.txt).",
     "",
@@ -332,6 +356,10 @@ function build(opts){
   const fuse = findFuse(exe);
   if (!fuse) fail("в " + process.execPath + " нет замка для SEA (" + FUSES.join(" / ") + ") — эта сборка Node не поддерживает один исполняемый файл; поставьте Node.js с nodejs.org");
   inject(exe, blob, fuse, log);
+  if (process.platform === "win32"){
+    setGuiSubsystem(exe);
+    log("подсистема PE переключена на графическую — двойной щелчок открывает окно приложения, без консоли");
+  }
   const size = verify(exe, ver.version, fuse);
   log("проверки прошли: замок на месте, версия " + ver.version + " вшита, --version отвечает, stderr пуст");
 
@@ -346,10 +374,13 @@ function build(opts){
   }
 
   const license = findLicense(opts.license);
+  const projectLicense = path.join(ROOT, "LICENSE");
+  if (!fs.existsSync(projectLicense)) fail("нет лицензии проекта " + projectLicense);
   const info = { name: "you-market-helper", version: ver.version, platform: PLATFORM, node: process.version, built: new Date().toISOString() };
   const files = [
     { name: EXE_NAME, data: fs.readFileSync(exe), mode: 0o100755 },
     { name: "LICENSE-nodejs.txt", data: fs.readFileSync(license), mode: 0o100644 },
+    { name: "LICENSE.txt", data: fs.readFileSync(projectLicense), mode: 0o100644 },
     { name: "README.txt", data: Buffer.from(readmeText(ver.version, process.version), "utf8"), mode: 0o100644 },
     { name: "build-info.json", data: Buffer.from(JSON.stringify(info, null, 2) + "\n", "utf8"), mode: 0o100644 }
   ];

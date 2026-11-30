@@ -203,6 +203,7 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
         const platform = name.slice("fs-helper-".length, -".zip".length);
         return B.zipDeflate([
           { name: "LICENSE-nodejs.txt", data: Buffer.from("Node.js license\n"), mode: 0o100644 },
+          { name: "LICENSE.txt", data: Buffer.from("лицензия проекта\n"), mode: 0o100644 },
           { name: "README.txt", data: Buffer.from("readme\n"), mode: 0o100644 },
           { name: "build-info.json", data: Buffer.from(JSON.stringify({ name: "you-market-helper", version: version, platform: platform, node: "v24.0.0" }) + "\n"), mode: 0o100644 },
           { name: dist.HELPER_EXE[name], data: Buffer.concat([Buffer.from("fake"), Buffer.from(dist.helperNeedle(exeVersion || version)), Buffer.alloc(5000)]), mode: 0o100755 }

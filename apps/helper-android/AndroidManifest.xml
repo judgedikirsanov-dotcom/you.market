@@ -1,17 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Помощник you.market для Android — манифест. Права объяснены здесь же:
-    INTERNET — помощник открывает страницы поисковиков и магазинов (нужен даже
-               для петли 127.0.0.1, на которой он говорит со страницей сайта);
+  Приложение you.market для Android — манифест. Права объяснены здесь же:
+    INTERNET — приложение открывает страницы поисковиков и магазинов в своём
+               WebView (поиск) и говорит со своим же сервером на 127.0.0.1,
+               который раздаёт страницу приложения;
     FOREGROUND_SERVICE и FOREGROUND_SERVICE_DATA_SYNC — поиск живёт в фоновом
-               режиме, пока пользователь на странице you.market в Chrome;
-    POST_NOTIFICATIONS — постоянное уведомление «помощник работает» (Android 13+).
+               режиме, пока пользователь на секунды переключается в другое
+               приложение: карточки собираются сами;
+    POST_NOTIFICATIONS — постоянное уведомление «приложение работает» (Android
+               13+), честный способ остаться в памяти, пока идёт поиск.
+  usesCleartextTraffic — страница приложения живёт на http://127.0.0.1 (петля,
+               наружу не видна); без флага WebView на новых Android не откроет
+               незашифрованный адрес. Внешние http-ссылки открываются браузером.
   Никаких других прав: ни контактов, ни файлов, ни геолокации.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.judgedikirsanovdotcom.youmarket"
-    android:versionCode="30300"
-    android:versionName="3.3.0">
+    android:versionCode="30400"
+    android:versionName="3.4.0">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
 
@@ -21,15 +27,17 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
 
     <application
-        android:label="you.market помощник"
+        android:label="you.market"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="true"
+        android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:launchMode="singleTask">
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

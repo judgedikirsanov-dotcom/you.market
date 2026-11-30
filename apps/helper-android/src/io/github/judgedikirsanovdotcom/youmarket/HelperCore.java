@@ -17,13 +17,17 @@ import java.util.regex.Pattern;
  * настольном apps/helper/helper.js, слово в слово по ответам и смыслу.
  *
  * Что делает:
+ *   • раздаёт страницу приложения — те же поиск и карточки, что на сайте
+ *     (файлы из assets, UiFiles): «/» — index.html, файлы страницы — по именам,
+ *     страница состояния — «/status»;
  *   • проверяет запрос /search (sid, запрос, адреса источников — адрес обязан
  *     принадлежать своему источнику по таблице хостов);
  *   • держит поиски: по одному за раз, новый поиск заменяет текущий, тот же sid
  *     повторно не перезапускается; отчёты отдаются по GET /job/<sid>?after=N;
- *   • отвечает на /ping, /cancel и страницу человека GET /;
+ *   • отвечает на /ping, /cancel, /shutdown (кнопка «закрыть» в приложении);
  *   • защиту — как в настольном: имя хоста только петля (127.0.0.1, localhost),
- *     CORS только для происхождения сайта, тело только JSON и не больше 64 КБ.
+ *     CORS для сайта и страницы приложения (тот же адрес), тело только JSON
+ *     и не больше 64 КБ.
  *
  * Обход источников — отдельно (Crawler): настольный помощник водит браузер по
  * CDP, Android — системный WebView. Обход запускается на одном рабочем потоке,
@@ -113,6 +117,16 @@ public final class HelperCore {
         void log(String message, boolean warn);
     }
 
+    /** файлы страницы приложения (assets): по имени — текст или null. */
+    public interface UiFiles {
+        String get(String name);
+    }
+
+    /** остановка помощника изнутри: кнопка «закрыть» в приложении (POST /shutdown). */
+    public interface Stopper {
+        void shutdown();
+    }
+
     // ---- настройки, как в настольном помощнике -----------------------------------------
 
     public static final int DEFAULT_PORT = 8765;
@@ -125,12 +139,18 @@ public final class HelperCore {
 
     static final Pattern SID_RE = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
 
+    // файлы страницы приложения — те же, что раздаёт настольный помощник (apps/web)
+    public static final String[] UI_FILES = { "index.html", "app.js", "bridge-lib.js", "filter-core.js",
+                                              "core.js", "planner.js", "shuttle.js", "channels.js", "version.json" };
+
     private final String version;
     private final int port;
     private final String site;
     private final Crawler crawler;
     private final Browser browser;
     private final Logger logger;
+    private final UiFiles ui;          // null — страницы приложения нет (только API)
+    private final Stopper stopper;     // null — кнопку «закрыть» некому обслужить
     private final Object lock = new Object();
     private final Map<String, Job> jobs = new LinkedHashMap<String, Job>();
     private final List<String> order = new ArrayList<String>();
@@ -140,12 +160,19 @@ public final class HelperCore {
     private volatile Job current = null;
 
     public HelperCore(String version, int port, String siteOrigin, Crawler crawler, Browser browser, Logger logger) {
+        this(version, port, siteOrigin, crawler, browser, logger, null, null);
+    }
+
+    public HelperCore(String version, int port, String siteOrigin, Crawler crawler, Browser browser, Logger logger,
+                      UiFiles ui, Stopper stopper) {
         this.version = version == null ? "" : version;
         this.port = port;
         this.site = siteOrigin;
         this.crawler = crawler;
         this.browser = browser;
         this.logger = logger;
+        this.ui = ui;
+        this.stopper = stopper;
     }
 
     // ---- журнал -----------------------------------------------------------------------
@@ -365,6 +392,7 @@ public final class HelperCore {
         m.put("fsHelper", true);
         m.put("v", version);
         m.put("port", port);
+        m.put("app", uiAvailable());   // страница приложения раздаётся с этого же адреса
         Map<String, Object> b = new LinkedHashMap<String, Object>();
         if (browser != null && browser.ok()) {
             b.put("ok", true);
@@ -383,10 +411,30 @@ public final class HelperCore {
 
     // ---- HTTP -------------------------------------------------------------------------
 
-    /** Разрешён ли origin: сайт или адрес, добавленный пользователем. */
+    /** Разрешён ли origin: сайт, страница приложения (тот же адрес) или адрес из настроек. */
     boolean originAllowed(String origin) {
         if (origin == null || origin.isEmpty()) return false;
-        return origin.equals(site);
+        if (origin.equals(site)) return true;
+        // страница приложения, которую этот же сервер и раздаёт (WebView)
+        return origin.equals("http://127.0.0.1:" + port) || origin.equals("http://localhost:" + port)
+                || origin.equals("http://[::1]:" + port);
+    }
+
+    /** есть ли страница приложения (assets): если есть, «/» отдаёт её, статус — «/status» */
+    public boolean uiAvailable() {
+        return ui != null && ui.get("index.html") != null;
+    }
+
+    private String uiFile(String name) {
+        if (ui == null) return null;
+        for (String u : UI_FILES) if (u.equals(name)) return ui.get(name);   // только известные файлы
+        return null;
+    }
+
+    private static String uiType(String name) {
+        if (name.endsWith(".html")) return "text/html; charset=utf-8";
+        if (name.endsWith(".js")) return "text/javascript; charset=utf-8";
+        return "application/json; charset=utf-8";
     }
 
     private boolean hostOk(String host) {
@@ -413,7 +461,28 @@ public final class HelperCore {
             if (origin != null && !origin.isEmpty() && !cors) return jsonReply(403, "{\"error\":\"origin не разрешён\"}", origin);
             if ("/ping".equals(r.path)) return jsonReply(200, Json.write(ping()), origin);
             if ("/".equals(r.path)) {
+                // «/» — страница приложения (те же поиск и карточки, что на сайте);
+                // страница состояния переехала на /status
+                String page = uiFile("index.html");
+                if (page == null) page = humanPage();
+                Http.Response resp = Http.html(200, page);
+                if (cors) {
+                    resp.headers.put("Access-Control-Allow-Origin", origin);
+                    resp.headers.put("Vary", "Origin");
+                }
+                return resp;
+            }
+            if ("/status".equals(r.path)) {
                 Http.Response page = Http.html(200, humanPage());
+                if (cors) {
+                    page.headers.put("Access-Control-Allow-Origin", origin);
+                    page.headers.put("Vary", "Origin");
+                }
+                return page;
+            }
+            String file = r.path.length() > 1 ? uiFile(r.path.substring(1)) : null;
+            if (file != null) {
+                Http.Response page = new Http.Response(200, uiType(r.path.substring(1)), file.getBytes(Http.UTF8));
                 if (cors) {
                     page.headers.put("Access-Control-Allow-Origin", origin);
                     page.headers.put("Vary", "Origin");
@@ -461,6 +530,17 @@ public final class HelperCore {
                 if (job != null) cancelJob(job, "отменён страницей");
                 return jsonReply(200, "{\"cancelled\":" + had + "}", origin);
             }
+            if ("/shutdown".equals(r.path)) {
+                // кнопка «закрыть» в приложении: останавливаемся после ответа
+                final Stopper s = stopper;
+                if (s != null) new Thread(new Runnable() {
+                    public void run() {
+                        try { Thread.sleep(150); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                        s.shutdown();
+                    }
+                }, "you-market-shutdown").start();
+                return jsonReply(200, "{\"stopping\":true}", origin);
+            }
             return jsonReply(404, "{\"error\":\"нет такого адреса\"}", origin);
         }
         return jsonReply(405, "{\"error\":\"метод не поддерживается\"}", origin);
@@ -506,7 +586,8 @@ public final class HelperCore {
                 "<div class='card'>Версия <b>" + esc(String.valueOf(p.get("v"))) + "</b> · адрес <code>http://127.0.0.1:" + port + "</code><br>" +
                 "Браузер: " + browserLine + "<br>" +
                 "Сейчас: " + runningText + "<br>" +
-                "<span class='muted'>Открой сайт you.market в Chrome на этом же телефоне и нажми «искать». Остановка — кнопка в приложении помощника.</span></div>" +
+                "<span class='muted'>Приложение — окно you.market на этом телефоне: поиск и карточки работают целиком на устройстве. " +
+                "Сайт you.market — запасной путь. Остановка — выйти из приложения.</span></div>" +
                 "<div class='card muted' style='font-size:13px;line-height:1.45'>" + (rows.length() > 0 ? rows : "журнал пуст") + "</div>" +
                 "</body></html>";
     }

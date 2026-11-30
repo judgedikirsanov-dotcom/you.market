@@ -1,14 +1,20 @@
 #!/usr/bin/env node
 // ============================================================================
-// helper.js — локальный помощник you.market (этап 3 дорожной карты, вариант В1).
+// helper.js — приложение you.market (локальный помощник, этап 4 дорожной карты).
 //
-// Небольшая программа на Node.js без зависимостей. Живёт на 127.0.0.1 и по
-// запросу страницы сама обходит источники из плана — по одному, с паузами, —
-// в браузере пользователя (Chrome / Edge / Brave / Chromium) с ОТДЕЛЬНЫМ
-// профилем. На каждой странице выполняется та же функция сбора, что и в закладке
-// (FSBridge.collect + buildPayload из apps/web/bridge-lib.js), и отчёт
-// возвращается странице по локальному адресу. Для пользователя поиск выглядит
-// так: нажал «искать» — карточки собрались.
+// При запуске помощник сам раздаёт страницу приложения — тот же интерфейс, что
+// на сайте (apps/web), — с 127.0.0.1, и открывает её окном приложения в браузере
+// по умолчанию (--app, без вкладок и адресной строки; в консоли — не открывает
+// с --no-window). Пользователь сразу ищет и работает с карточками внутри
+// приложения; сайт you.market остаётся запасным путём (там — релей, «Шаттл»,
+// расширение). Пока окно открыто, страница «дышит» в /ping?ui=1 — закрыл окно,
+// остановился и помощник; кнопка «закрыть» в приложении делает то же.
+//
+// Обход источников (по запросу страницы) идёт по одному, с паузами, в браузере
+// пользователя (по умолчанию — браузер системы, если он на Chromium; иначе
+// Chrome / Edge / Brave / Chromium) с ОТДЕЛЬНЫМ профилем. На каждой странице
+// выполняется та же функция сбора, что и в закладке (FSBridge.collect +
+// buildPayload из apps/web/bridge-lib.js), и отчёт возвращается странице.
 //
 // Как это устроено:
 //   • браузер запускается с --remote-debugging-port=<фиксированный порт> и
@@ -21,15 +27,17 @@
 //     bridge-lib.js — те же файлы, что подключает сайт) и ходит по адресам
 //     из плана; после каждого адреса опрашивает FSBridge.collect() и забирает
 //     лучший отчёт; между источниками — пауза; после поиска браузер закрывается;
-//   • HTTP API на 127.0.0.1 (см. README): GET /ping, POST /search,
-//     GET /job/<sid>?after=N, POST /cancel. Страница вызывает его со своего
-//     origin — только он (и адреса, добавленные ключом --origin) получает CORS;
-//     заголовок Host — только 127.0.0.1 или localhost;
+//   • HTTP API на 127.0.0.1 (см. README): GET / (страница приложения),
+//     GET /status, GET /ping, POST /search, GET /job/<sid>?after=N,
+//     POST /cancel, POST /shutdown. Страница сайта зовёт его со своего origin
+//     (иначе 403), страница приложения — с того же; заголовок Host — только
+//     127.0.0.1 или localhost;
 //   • в один исполняемый файл собирает apps/helper/build.js (Node SEA): туда
-//     вшиваются библиотеки страницы и номер версии.
+//     вшиваются страница приложения, библиотеки и номер версии.
 //
-//   node apps/helper/helper.js                          — слушать 127.0.0.1:8765
+//   node apps/helper/helper.js                          — слушать 127.0.0.1:8765, открыть окно
 //   node apps/helper/helper.js --port 8766 --origin http://127.0.0.1:8000
+//   node apps/helper/helper.js --no-window              — без окна (сервер и API)
 //   node apps/helper/helper.js --version
 //
 // Аргументы — в --help; протокол — в README.md.
@@ -46,15 +54,21 @@ const { spawn, spawnSync } = require("child_process");
 
 // СБОРКА: apps/helper/build.js заменяет маркер между комментариями
 // /*__FS_BUILD__*/ и /*__FS_END__*/ на объект
-//   { version, site, embedded: { "filter-core.js": "…", "core.js": "…", "bridge-lib.js": "…" } }
+//   { version, site, embedded: { "index.html": "…", "app.js": "…", … } }
 // — так в одном исполняемом файле оказываются и номер версии, и библиотеки
-// страницы. При запуске из репозитория маркер остаётся пустым — всё читается
-// с диска (version.json и apps/web).
+// страницы (внедряются во вкладки обхода), и сама страница приложения (index.html,
+// app.js и остальные файлы сайта): помощник раздаёт её с 127.0.0.1, и приложение
+// работает целиком на устройстве. При запуске из репозитория маркер остаётся
+// пустым — всё читается с диска (version.json и apps/web).
 const BUILD = /*__FS_BUILD__*/null/*__FS_END__*/;
 
 const HERE = __dirname;
 const WEB_DIR = path.join(HERE, "..", "web");
+// внедряются в каждую вкладку обхода (в том же порядке, что подключает сайт)
 const LIB_FILES = ["filter-core.js", "core.js", "bridge-lib.js"];
+// раздаются как страница приложения (по адресам с теми же именами)
+const UI_FILES = ["index.html", "app.js", "bridge-lib.js", "filter-core.js", "core.js",
+                  "planner.js", "shuttle.js", "channels.js", "version.json"];
 
 // сайт-агрегатор: только его origin (плюс --origin) может обращаться к помощнику
 const SITE_ORIGIN = "https://judgedikirsanov-dotcom.github.io";
@@ -82,6 +96,7 @@ const GOOD_ITEMS = 3;                // «достаточно» результ�
 const CLOSE_MS = 5000;
 const UPDATE_MS = 4000;
 const UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
+const UI_LOST_MS = 15000;             // столько молчит сердце закрытого окна приложения
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const time = () => new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -98,7 +113,19 @@ const BUILD_INFO = readBuild();
 
 function libSource(name){
   if (BUILD_INFO.embedded && BUILD_INFO.embedded[name]) return BUILD_INFO.embedded[name];
-  return fs.readFileSync(path.join(WEB_DIR, name), "utf8");
+  // version.json лежит в корне репозитория, остальные файлы страницы — в apps/web
+  const file = name === "version.json" ? path.join(HERE, "..", "..", "version.json") : path.join(WEB_DIR, name);
+  return fs.readFileSync(file, "utf8");
+}
+// есть ли страница приложения (в сборке — вшита, в репозитории — файлы apps/web):
+// если есть, «/» отдаёт её, а страницу человека со статусом — «/status»
+function uiAvailable(){
+  if (BUILD_INFO.embedded && BUILD_INFO.embedded["index.html"]) return true;
+  try { return fs.statSync(path.join(WEB_DIR, "index.html")).isFile(); } catch (e){ return false; }
+}
+function uiFile(name){
+  if (!UI_FILES.includes(name)) return null;   // отдаём только известные файлы
+  try { return libSource(name); } catch (e){ return null; }
 }
 // скрипт, который внедряется в каждую вкладку до/loading страницы источника:
 // библиотеки сайта в том же порядке, что и в <script> страницы, — в своей
@@ -141,7 +168,7 @@ function parseOrigin(s){
 function parseArgs(argv){
   const o = { port: DEFAULT_PORT, host: "127.0.0.1", origins: [], browser: null, browserArgs: [],
               headless: null, dataDir: null, pause: 1500, quiet: false, noBrowser: false,
-              noUpdate: false, version: false, help: false };
+              noUpdate: false, noWindow: false, version: false, help: false };
   for (let i = 0; i < argv.length; i++){
     const a = argv[i];
     const val = function(what){
@@ -172,6 +199,7 @@ function parseArgs(argv){
       case "--headed": o.headless = false; break;
       case "--no-browser": o.noBrowser = true; break;
       case "--no-update": o.noUpdate = true; break;
+      case "--no-window": o.noWindow = true; break;
       case "--quiet": o.quiet = true; break;
       case "--version": o.version = true; break;
       case "--help": case "-h": o.help = true; break;
@@ -189,16 +217,17 @@ function parseArgs(argv){
 }
 
 const HELP = [
-  "локальный помощник you.market — обходит источники поиска в браузере с отдельным профилем",
-  "  node helper.js                        слушать http://127.0.0.1:" + DEFAULT_PORT + " (страница найдёт его сама)",
+  "локальный помощник you.market — приложение: страница поиска работает от него, обход источников — в браузере с отдельным профилем",
+  "  node helper.js                        слушать http://127.0.0.1:" + DEFAULT_PORT + " и открыть окно приложения",
   "  --port N                              другой порт (по умолчанию " + DEFAULT_PORT + ")",
   "  --origin АДРЕС                        дополнительный origin страницы, которому разрешён доступ",
   "                                        (например http://127.0.0.1:8000 — для локальной страницы)",
-  "  --browser ПУТЬ                        браузер на Chromium (иначе ищется Chrome, Edge, Brave, Chromium)",
+  "  --browser ПУТЬ                        браузер на Chromium (иначе браузер по умолчанию, затем Chrome, Edge, Brave, Chromium)",
   "  --browser-arg ФЛАГ                    дополнительный флаг запуска браузера (для диагностики и тестов)",
-  "  --data-dir ПАПКА                      папка данных (профиль браузера живёт в ПАПКА/profile)",
+  "  --data-dir ПАПКА                       папка данных (профиль браузера живёт в ПАПКА/profile)",
   "  --pause МС                            пауза между источниками (по умолчанию 1500)",
   "  --headless | --headed                 без окна браузера / с окном (на Linux без экрана — без окна)",
+  "  --no-window                           не открывать окно приложения (только сервер)",
   "  --no-browser                          только HTTP, браузер не запускать (тесты)",
   "  --no-update                           не проверять обновление при старте",
   "  --quiet                               не писать журнал в консоль",
@@ -236,12 +265,16 @@ function whichSync(name){
   return null;
 }
 
-// браузер на Chromium: --browser / FS_BROWSER → стандартные пути → PATH
+// браузер на Chromium: --browser / FS_BROWSER → браузер по умолчанию (если он
+// на Chromium) → стандартные пути → PATH. Обход идёт «лицом» пользователя —
+// из его браузера, поэтому браузер по умолчанию имеет преимущество
 function findBrowser(opts){
   opts = opts || {};
   const cands = [];
   const want = opts.browser || process.env.FS_BROWSER;
   if (want) cands.push({ name: "браузер из " + (opts.browser ? "--browser" : "FS_BROWSER"), path: want });
+  const def = defaultBrowser();
+  if (def) cands.push({ name: def.name + " (браузер по умолчанию)", path: def.path });
   if (process.platform === "win32"){
     const pf = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean);
     pf.forEach((d) => {
@@ -273,6 +306,110 @@ function findBrowser(opts){
     if (p) return { name: n, path: p };
   }
   return null;
+}
+
+// браузер по умолчанию в системе, если он на Chromium и его удалось найти.
+// Windows — ProgId из реестра (UserChoice http/https), macOS — LSHandlers
+// LaunchServices, Linux — xdg-settings; имя маппится на известные пути.
+// Firefox и Safari по CDP водить нельзя — они возвращаются как «не найден»,
+// и обход пойдёт в первом найденном Chromium (об этом честно пишет журнал)
+function defaultBrowser(){
+  const map = function(name, path){
+    if (!path) return null;
+    try { if (fs.statSync(path).isFile()) return { name: name, path: path }; } catch (e){}
+    return null;
+  };
+  let id = "";   // что система сказала о браузере по умолчанию
+  try {
+    if (process.platform === "win32"){
+      const out = [];
+      for (const scheme of ["https", "http"]){
+        const r = spawnSync("reg", ["query",
+          "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\" + scheme + "\\UserChoice", "/v", "ProgId"],
+          { encoding: "utf8", timeout: 4000 });
+        const m = /ProgId\s+REG_SZ\s+(\S+)/.exec(String((r.stdout || "") + (r.stderr || "")));
+        if (m) out.push(m[1]);
+      }
+      id = out.join(" ");
+      const pf = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean);
+      const la = process.env.LOCALAPPDATA;
+      if (/ChromeHTML/i.test(id)){
+        const paths = pf.map((d) => path.join(d, "Google", "Chrome", "Application", "chrome.exe"));
+        if (la) paths.push(path.join(la, "Google", "Chrome", "Application", "chrome.exe"));
+        for (const p of paths){ const c = map("Google Chrome", p); if (c) return c; }
+      }
+      if (/MSEdgeHTM/i.test(id)){
+        for (const d of pf){ const c = map("Microsoft Edge", path.join(d, "Microsoft", "Edge", "Application", "msedge.exe")); if (c) return c; }
+      }
+      if (/BraveHTML/i.test(id) && la){
+        return map("Brave", path.join(la, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"));
+      }
+      return null;   // Firefox и прочие не-Chromium по CDP не водятся
+    }
+    if (process.platform === "darwin"){
+      const r = spawnSync("defaults", ["read", "com.apple.LaunchServices/com.apple.launchservices.secure", "LSHandlers"],
+                          { encoding: "utf8", timeout: 4000 });
+      const text = String((r.stdout || "") + (r.stderr || ""));
+      id = text;
+      if (/com\.google\.Chrome/i.test(id)) return map("Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+      if (/com\.microsoft\.edgemac/i.test(id)) return map("Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
+      if (/com\.brave\.Browser/i.test(id)) return map("Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser");
+      if (/org\.chromium\.Chromium/i.test(id)) return map("Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium");
+      return null;
+    }
+    // Linux: имя .desktop файла браузера по умолчанию
+    const r = spawnSync("xdg-settings", ["get", "default-web-browser"], { encoding: "utf8", timeout: 4000 });
+    id = String(r.stdout || "").trim();
+    if (/^google-chrome\.desktop$/.test(id)) return map("Google Chrome", "/opt/google/chrome/google-chrome") || map("Google Chrome", "/usr/bin/google-chrome");
+    if (/^chromium(-browser)?\.desktop$/.test(id)) return map("Chromium", "/usr/bin/chromium") || map("Chromium", "/usr/bin/chromium-browser");
+    if (/^microsoft-edge(-stable)?\.desktop$/.test(id))
+      return map("Microsoft Edge", whichSync("microsoft-edge") || "/usr/bin/microsoft-edge");
+    if (/^brave-browser\.desktop$/.test(id)) return map("Brave", whichSync("brave-browser"));
+    return null;
+  } catch (e){ return null; }
+}
+
+// открыть страницу приложения: в браузере по умолчанию (если он на Chromium —
+// окном приложения --app, без вкладок и адресной строки), иначе — как обычный
+// адрес: система сама откроет его в браузере по умолчанию. Окно — это и есть
+// «лицо» приложения; обход источников идёт в отдельном профиле того же браузера
+function openAppWindow(url, log){
+  const say = log || function(){};
+  const chromium = findBrowser();
+  const def = defaultBrowser();
+  try {
+    if (def){
+      say("открываю приложение: " + def.name + " (браузер по умолчанию)");
+      const p = spawn(def.path, ["--app=" + url, "--no-first-run", "--no-default-browser-check"],
+                     { detached: true, stdio: "ignore", windowsHide: false });
+      p.on("error", () => {});   // не запустился — ниже откроем адресом
+      p.unref();
+      return true;
+    }
+    if (chromium){
+      // по умолчанию стоит не-Chromium (Firefox, Safari): приложение откроем
+      // окном в найденном Chromium — там его можно водить по CDP
+      say("браузер по умолчанию не на Chromium — открываю приложение в " + chromium.name);
+      const p = spawn(chromium.path, ["--app=" + url, "--no-first-run", "--no-default-browser-check"],
+                     { detached: true, stdio: "ignore", windowsHide: false });
+      p.on("error", () => {});
+      p.unref();
+      return true;
+    }
+  } catch (e){}
+  // последняя надежда: отдать адрес системе — откроет в браузере по умолчанию
+  try {
+    if (process.platform === "win32"){
+      spawn("rundll32", ["url.dll,FileProtocolHandler", url], { detached: true, stdio: "ignore" }).unref();
+    } else if (process.platform === "darwin"){
+      spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
+    } else {
+      spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+    }
+    say("открыл адрес " + url + " — браузером по умолчанию");
+    return true;
+  } catch (e){}
+  return false;
 }
 
 // номер версии браузера до первого запуска; это только для /ping и журнала —
@@ -592,7 +729,9 @@ function createHelper(opts){
   const lines = [];
   const log = function(msg, cls){
     const s = "[" + time() + "] " + msg;
-    if (!opts.quiet) (cls === "warn" ? console.error : console.log)(s);
+    // try: на Windows исполняемый файл собран с GUI-подсистемой (без окна консоли)
+    // — при запуске двойным щелчком писать в консоль некуда, и это не ошибка
+    if (!opts.quiet){ try { (cls === "warn" ? console.error : console.log)(s); } catch (e){} }
     lines.push({ t: Date.now(), s: s, cls: cls || "" });
     if (lines.length > 40) lines.shift();
   };
@@ -605,6 +744,8 @@ function createHelper(opts){
     inject: null, update: null,
     jobs: new Map(), order: [], current: null, chain: Promise.resolve(),
     server: null, port: null, listening: false, startedAt: 0, lines: lines,
+    // окно приложения: открыли сами / страница приложения дышит / когда дышала последний раз
+    ui: { opened: false, seen: false, last: 0 },
     start: start, stop: stop, startJob: startJob, cancelJob: cancelJob, ping: ping, jobView: jobView
   };
 
@@ -721,7 +862,7 @@ function createHelper(opts){
              results: job.results.filter((r) => r.seq > (after || 0)) };
   }
   function ping(){
-    return { fsHelper: true, v: B.version, port: H.port,
+    return { fsHelper: true, v: B.version, port: H.port, app: uiAvailable(),
              browser: H.browser ? { ok: true, name: H.browser.name, version: H.browser.version || null } :
                        { ok: false, error: "не найден браузер на Chromium (Chrome, Edge, Brave, Chromium)" },
              running: !!(H.current && H.current.running), update: H.update };
@@ -742,7 +883,9 @@ function createHelper(opts){
       "Браузер: " + (p.browser.ok ? esc(p.browser.name) + (p.browser.version ? " " + esc(p.browser.version) : "") : "<span class='warn'>" + esc(p.browser.error) + "</span>") + "<br>" +
       "Сейчас: " + (p.running ? "идёт поиск (" + esc(H.current ? H.current.current : "") + ")" : "ожидаю запрос со страницы") + "<br>" +
       (p.update ? "<span class='warn'>Вышла версия помощника " + esc(p.update.version) + " — <a href='" + RELEASES_URL + "'>скачать</a></span><br>" : "") +
-      "<span class='muted'>Оставь это окно открытым (можно свернуть): страница сама найдёт помощника. Остановка — закрыть окно консоли помощника или Ctrl+C.</span></div>" +
+      "<span class='muted'>Приложение — это страница <a href='http://127.0.0.1:" + H.port + "/'>http://127.0.0.1:" + H.port + "/</a>: " +
+      "поиск и карточки работают целиком на устройстве. Сайт you.market — запасной путь. " +
+      "Остановка — кнопка «закрыть» в окне приложения или закрыть окно консоли (Ctrl+C).</span></div>" +
       "<div class='card muted' style='font-size:13px;line-height:1.45'>" + (rows || "журнал пуст") + "</div>" +
       "</body></html>";
   }
@@ -763,7 +906,10 @@ function createHelper(opts){
 
   const server = H.server = http.createServer((req, res) => {
     const origin = req.headers.origin || "";
-    const cors = origins.includes(origin);
+    // тот же origin — страница приложения, которую помощник раздаёт сам (порт
+    // известен после listen); её POST /search и /shutdown идут без предзапроса
+    const sameOrigin = ["http://127.0.0.1:" + H.port, "http://localhost:" + H.port, "http://[::1]:" + H.port];
+    const cors = origins.includes(origin) || sameOrigin.includes(origin);
     let u;
     try { u = new URL(req.url, "http://" + (req.headers.host || "127.0.0.1")); } catch (e){ u = new URL("http://127.0.0.1/"); }
     const reply = function(code, obj){
@@ -772,6 +918,16 @@ function createHelper(opts){
                   "Content-Length": Buffer.byteLength(text), "Cache-Control": "no-store" };
       if (cors){ h["Access-Control-Allow-Origin"] = origin; h["Vary"] = "Origin"; }
       res.writeHead(code, h);
+      res.end(text);
+    };
+    // файл страницы приложения (index.html, app.js, …) — только из списка UI_FILES
+    const sendUiFile = function(name){
+      const text = uiFile(name);
+      if (text === null) return reply(404, { error: "нет такого адреса" });
+      const type = /\.html$/.test(name) ? "text/html; charset=utf-8" :
+                   /\.js$/.test(name) ? "text/javascript; charset=utf-8" :
+                   "application/json; charset=utf-8";
+      res.writeHead(200, { "Content-Type": type, "Content-Length": Buffer.byteLength(text), "Cache-Control": "no-store" });
       res.end(text);
     };
     // имя хоста — только петля: защита от подмены DNS (страница в чужом домене
@@ -785,8 +941,16 @@ function createHelper(opts){
     }
     if (req.method === "GET"){
       if (origin && !cors) return reply(403, { error: "origin не разрешён" });
-      if (u.pathname === "/ping") return reply(200, ping());
-      if (u.pathname === "/") return reply(200, humanPage());
+      if (u.pathname === "/ping"){
+        // сердце страницы приложения: пока дышит — окно открыто
+        if (u.searchParams.get("ui") === "1"){ H.ui.seen = true; H.ui.last = Date.now(); }
+        return reply(200, ping());
+      }
+      // «/» — страница приложения (тот же интерфейс, что на сайте, — целиком
+      // на устройстве); страница состояния переехала на «/status»
+      if (u.pathname === "/") return uiAvailable() ? sendUiFile("index.html") : reply(200, humanPage());
+      if (u.pathname === "/status") return reply(200, humanPage());
+      if (UI_FILES.includes(u.pathname.slice(1))) return sendUiFile(u.pathname.slice(1));
       const m = /^\/job\/([A-Za-z0-9_-]{1,64})$/.exec(u.pathname);
       if (m){
         const job = H.jobs.get(m[1]);
@@ -823,6 +987,11 @@ function createHelper(opts){
           const job = H.jobs.get(String((j && j.sid) || ""));
           if (job) cancelJob(job, "отменён страницей");
           return reply(200, { cancelled: !!job });
+        }
+        if (u.pathname === "/shutdown"){
+          // кнопка «закрыть» в окне приложения: останавливаемся после ответа
+          H.ui.stopRequested = true;
+          return reply(200, { stopping: true });
         }
         return reply(404, { error: "нет такого адреса" });
       });
@@ -871,9 +1040,34 @@ async function main(){
     process.exit(1);
   }
   H.log("помощник you.market " + (BUILD_INFO.version || "dev") + " слушает http://" + opts.host + ":" + H.port +
-        " — оставь это окно открытым (можно свернуть) и нажми «искать» на странице; остановка — Ctrl+C");
-  if (H.browser) H.log("браузер: " + H.browser.name + (H.browser.version ? " " + H.browser.version : "") + " — отдельный профиль: " + H.profileDir);
-  const bye = () => { H.stop().then(() => process.exit(0)); };
+        (uiAvailable() ? " — страница приложения работает по этому адресу, поиск идёт с этого устройства" :
+                        " — оставь это окно открытым (можно свернуть) и нажми «искать» на странице"));
+  if (H.browser) H.log("браузер: " + H.browser.name + (H.browser.version ? " " + H.browser.version : "") +
+                       (uiAvailable() ? " — поиск и окно приложения" : "") + " · отдельный профиль: " + H.profileDir);
+  // окно приложения: с этого момента жизненный цикл помощника — у окна
+  let opened = false;
+  if (!opts.noWindow && !opts.noBrowser && uiAvailable()){
+    opened = openAppWindow("http://127.0.0.1:" + H.port + "/", H.log);
+    if (opened) H.ui.opened = true;
+    else H.log("не удалось открыть окно приложения сам — открой http://127.0.0.1:" + H.port + "/ в браузере", "warn");
+  }
+  let byeDone = false;
+  const bye = () => {
+    if (byeDone) return;
+    byeDone = true;
+    H.stop().then(() => process.exit(0));
+  };
+  // жизненный цикл — у окна приложения: «закрыть» в окне останавливает помощника;
+  // окно, которое мы открыли сами, останавливает его и своим закрытием (сердце
+  // остановилось). Консольный запуск (без окна) живёт до Ctrl+C
+  const watch = setInterval(() => {
+    if (H.ui.stopRequested ||
+        (H.ui.opened && H.ui.seen && Date.now() - H.ui.last > UI_LOST_MS && !(H.current && H.current.running))){
+      H.log("окно приложения закрылось — останавливаю помощника");
+      bye();
+    }
+  }, 1000);
+  watch.unref();
   process.on("SIGINT", bye);
   process.on("SIGTERM", bye);
   process.on("SIGHUP", bye);
@@ -887,4 +1081,5 @@ module.exports = { createHelper: createHelper, parseArgs: parseArgs, parseOrigin
                    launchBrowser: launchBrowser, visitSource: visitSource, evaluate: evaluate, score: score,
                    injectSource: injectSource, Cdp: Cdp, BUILD_INFO: BUILD_INFO, SOURCE_IDS: SOURCE_IDS,
                    SOURCE_NAMES: SOURCE_NAMES, SITE_ORIGIN: SITE_ORIGIN, LATEST_URL: LATEST_URL, RELEASES_URL: RELEASES_URL,
-                   LIB_FILES: LIB_FILES, HELP: HELP };
+                   LIB_FILES: LIB_FILES, UI_FILES: UI_FILES, uiAvailable: uiAvailable, uiFile: uiFile,
+                   defaultBrowser: defaultBrowser, openAppWindow: openAppWindow, HELP: HELP };

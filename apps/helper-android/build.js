@@ -40,6 +40,10 @@ const SRC = path.join(ANDROID, "src", "io", "github", "judgedikirsanovdotcom", "
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "version.json"), "utf8"));
 const VERSION_CODE = majorMinorPatch(VERSION.version);
 const LIBS = ["filter-core.js", "core.js", "bridge-lib.js"];
+// страница приложения (её раздаёт HelperCore и показывает WebView): те же файлы,
+// что и в настольном помощнике (apps/helper/helper.js, UI_FILES)
+const UI_FILES = ["index.html", "app.js", "bridge-lib.js", "filter-core.js", "core.js",
+                  "planner.js", "shuttle.js", "channels.js", "version.json"];
 
 function majorMinorPatch(v){
   const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(v || ""));
@@ -105,12 +109,20 @@ if (!new RegExp("android:versionName=\"" + VERSION.version + "\"").test(manifest
 if (!new RegExp("android:versionCode=\"" + VERSION_CODE + "\"").test(manifest))
   fail("AndroidManifest.xml: versionCode должен быть " + VERSION_CODE);
 
-// ---- 1. assets: библиотеки страницы и номер версии ------------------------------------
-for (const lib of LIBS){
-  fs.copyFileSync(path.join(ROOT, "apps", "web", lib), path.join(WORK, "assets", lib));
-  console.log("  assets/" + lib + " — " + fs.statSync(path.join(WORK, "assets", lib)).size + " байт");
+// ---- 1. assets: страница приложения, библиотеки и номер версии -------------------------
+// UI_FILES — страница приложения: те же файлы, что подключает сайт, их раздаёт
+// HelperCore с 127.0.0.1 и показывает WebView в MainActivity
+for (const f of UI_FILES){
+  // version.json — единственный из UI-файлов, что лежит в корне, а не в apps/web
+  const src = f === "version.json" ? path.join(ROOT, "version.json") : path.join(ROOT, "apps", "web", f);
+  fs.copyFileSync(src, path.join(WORK, "assets", f));
 }
 fs.copyFileSync(path.join(ROOT, "version.json"), path.join(WORK, "assets", "version.json"));
+for (const lib of LIBS){
+  if (UI_FILES.includes(lib)) continue;   // уже скопирован как файл страницы
+  fs.copyFileSync(path.join(ROOT, "apps", "web", lib), path.join(WORK, "assets", lib));
+}
+UI_FILES.forEach((f) => console.log("  assets/" + f + " — " + fs.statSync(path.join(WORK, "assets", f)).size + " байт"));
 
 // ---- 2. ресурсы и R.java -----------------------------------------------------------------
 // aapt2 собирает ресурсы и манифест в базовый APK и выдаёт R.java — класс с
@@ -204,7 +216,9 @@ const info = {
 };
 fs.writeFileSync(path.join(OUT, "build-info-android.json"), JSON.stringify(info, null, 2) + "\n");
 const listed = run("unzip", ["-l", apk]);
-for (const must of ["classes.dex", "assets/filter-core.js", "assets/core.js", "assets/bridge-lib.js", "assets/version.json", "AndroidManifest.xml", "resources.arsc"])
+for (const must of ["classes.dex", "assets/index.html", "assets/app.js", "assets/planner.js",
+  "assets/channels.js", "assets/shuttle.js", "assets/filter-core.js", "assets/core.js",
+  "assets/bridge-lib.js", "assets/version.json", "AndroidManifest.xml", "resources.arsc"])
   if (listed.indexOf(must) < 0) fail("в APK нет " + must);
 const dex = spawnSync("unzip", ["-p", apk, "classes.dex"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).stdout || "";
 if (dex.indexOf("TestMain") >= 0 || dex.indexOf("ServerMain") >= 0) fail("в APK попали тестовые классы");

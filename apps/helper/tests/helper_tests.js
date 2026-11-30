@@ -138,14 +138,15 @@ console.log("аргументы командной строки");
   const NOENV = { FS_BROWSER: null, FS_BROWSER_ARGS: null };
   withEnv(NOENV, () => {
     eq(H.parseArgs([]), { port: 8765, host: "127.0.0.1", origins: [], browser: null, browserArgs: [], headless: null,
-                          dataDir: null, pause: 1500, quiet: false, noBrowser: false, noUpdate: false, version: false, help: false },
+                          dataDir: null, pause: 1500, quiet: false, noBrowser: false, noUpdate: false, noWindow: false,
+                          version: false, help: false },
        "без аргументов — значения по умолчанию");
     eq(H.parseArgs(["--port", "8766", "--origin", "http://127.0.0.1:8000", "--origin", "https://site.example", "--pause", "0",
-                    "--headless", "--quiet", "--no-update", "--no-browser", "--browser", "/x/chrome", "--browser-arg", "--a=1",
+                    "--headless", "--quiet", "--no-update", "--no-browser", "--no-window", "--browser", "/x/chrome", "--browser-arg", "--a=1",
                     "--browser-arg", "--b", "--data-dir", "/tmp/dd"]),
        { port: 8766, host: "127.0.0.1", origins: ["http://127.0.0.1:8000", "https://site.example"], browser: "/x/chrome",
          browserArgs: ["--a=1", "--b"], headless: true, dataDir: "/tmp/dd", pause: 0, quiet: true, noBrowser: true,
-         noUpdate: true, version: false, help: false },
+         noUpdate: true, noWindow: true, version: false, help: false },
        "все ключи разбираются");
     eq(H.parseArgs(["--headed", "--host", "localhost"]).headless, false, "--headed выключает безоконный режим");
     eq(H.parseArgs(["--host", "localhost"]).host, "localhost", "--host localhost разрешён");
@@ -333,11 +334,30 @@ async function apiTests(){
     eq([h.jobs.size, Array.from(h.jobs.keys())], [4, ["api3", "api4", "api5", "api6"]], "помощник помнит только последние 4 поиска");
     eq((await req(P, "GET", "/job/api1", { origin: SITE })).status, 404, "старый поиск больше не найдётся");
 
-    console.log("человеческая страница");
+    console.log("страница приложения и страница состояния");
     const page = await req(P, "GET", "/", {});
-    ok(page.status === 200 && /локальный помощник работает/.test(page.text) && /http-equiv='refresh' content='5'/.test(page.text), "GET / — страница со статусом и автообновлением");
-    ok(/не найден браузер на Chromium/.test(page.text), "страница честно пишет про браузер", page.text.slice(0, 200));
-    eq((await req(P, "GET", "/", { origin: "https://evil.example" })).status, 403, "страница с чужим origin → 403");
+    ok(page.status === 200 && /честный поиск товаров/.test(page.text), "GET / — страница приложения (вшитая копия сайта)", page.text.slice(0, 120));
+    ok(/app\.js\?v=/.test(page.text), "страница приложения подключает свои файлы по именам с той же версии");
+    const appJs = await req(P, "GET", "/app.js", {});
+    ok(appJs.status === 200 && /РЕЖИМ ПРИЛОЖЕНИЯ/.test(appJs.text), "GET /app.js — файл страницы приложения", String(appJs.text).slice(0, 80));
+    eq((await req(P, "GET", "/index2.html", {})).status, 404, "неизвестный файл страницы → 404");
+    const st = await req(P, "GET", "/status", {});
+    ok(st.status === 200 && /локальный помощник работает/.test(st.text) && /http-equiv='refresh' content='5'/.test(st.text), "GET /status — страница со статусом и автообновлением");
+    ok(/не найден браузер на Chromium/.test(st.text), "страница честно пишет про браузер", st.text.slice(0, 200));
+    eq((await req(P, "GET", "/status", { origin: "https://evil.example" })).status, 403, "страница с чужим origin → 403");
+
+    console.log("страница приложения — тот же origin");
+    const same = "http://127.0.0.1:" + P;
+    const post = await req(P, "POST", "/search", { origin: same, type: "application/json", body: { sid: "app1", q: Q, sources: [src("bing")] } });
+    eq([post.status, post.json && post.json.accepted], [202, true], "POST /search со страницы приложения принят (тот же origin)");
+    ok(!!(await req(P, "GET", "/ping")).json.app, "/ping объявляет режим приложения (app: true)");
+    const uiPing = await req(P, "GET", "/ping?ui=1", {});
+    ok(uiPing.status === 200 && uiPing.json.app === true, "GET /ping?ui=1 — сердце страницы приложения");
+    eq((await req(P, "POST", "/shutdown", { type: "application/json", body: {} })).status, 403, "POST /shutdown без Origin → 403");
+    const off = await req(P, "POST", "/shutdown", { origin: same, type: "application/json", body: {} });
+    eq([off.status, off.json], [200, { stopping: true }], "POST /shutdown со страницы приложения — {stopping: true}");
+    ok(h.ui.stopRequested === true, "кнопка «закрыть» запоминается как просьба остановиться");
+    await h.jobs.get("app1").done_promise;
   } finally {
     await h.stop();
     fs.rmSync(dataDir, { recursive: true, force: true });

@@ -90,9 +90,13 @@ function freePort(){
     eq(b.text.split("/*__FS_BUILD__*/").length - 1, 2, "маркер встречается дважды: упоминание в шапке и сам оператор");
     ok(b.text.indexOf(B.versionNeedle(ver)) > 0, "в тексте — объект сборки с именем и номером версии (" + B.versionNeedle(ver) + ")");
     eq(b.info, { name: "you-market-helper", version: ver, site: SITE, embedded: b.info.embedded }, "объект сборки: имя, версия, origin сайта, библиотеки");
-    eq(Object.keys(b.info.embedded), H.LIB_FILES, "вшиваются те же библиотеки, что внедряет helper.js (" + H.LIB_FILES.join(", ") + ")");
-    H.LIB_FILES.forEach(function(n){
-      ok(b.info.embedded[n] === fs.readFileSync(path.join(ROOT, "apps", "web", n), "utf8"), "вшитая «" + n + "» байт в байт файл apps/web/" + n);
+    // LIB_FILES и UI_FILES пересекаются (библиотеки — и вкладкам, и странице):
+    // вшивается один раз каждая
+    const WANT_EMBED = H.LIB_FILES.concat(H.UI_FILES.filter(function(n){ return H.LIB_FILES.indexOf(n) < 0; }));
+    eq(Object.keys(b.info.embedded), WANT_EMBED, "вшиваются библиотеки для вкладок и страница приложения (" + WANT_EMBED.length + " файлов)");
+    WANT_EMBED.forEach(function(n){
+      const file = n === "version.json" ? path.join(ROOT, "version.json") : path.join(ROOT, "apps", "web", n);
+      ok(b.info.embedded[n] === fs.readFileSync(file, "utf8"), "вшитый «" + n + "» байт в байт файл " + path.relative(ROOT, file));
     });
     ok(b.text.length > fs.readFileSync(path.join(__dirname, "..", "helper.js"), "utf8").length, "текст сборки длиннее helper.js");
     ok(B.bundle("9.9.9", SITE).text.indexOf(B.versionNeedle("9.9.9")) > 0, "для другого номера объект сборки другой");
@@ -196,7 +200,7 @@ function freePort(){
     eq(B.ZIP_FILES.slice().sort(), B.ZIP_FILES, "состав архива перечислен по алфавиту: " + B.ZIP_FILES.join(", "));
     const rd = B.readmeText(ver, "v24.0.0");
     ok(rd.indexOf("версия " + ver) > 0 && rd.indexOf("v" + ver) > 0, "README архива называет версию " + ver);
-    [ "you-market-helper", "127.0.0.1:8765", "локальной сети", "SmartScreen", "com.apple.quarantine", "LICENSE-nodejs.txt", "v24.0.0", "--help" ].forEach(function(s){
+    [ "you-market-helper", "127.0.0.1:8765", "окно приложения", "браузере", "по умолчанию", "SmartScreen", "com.apple.quarantine", "LICENSE.txt", "LICENSE-nodejs.txt", "v24.0.0", "--help" ].forEach(function(s){
       ok(rd.indexOf(s) >= 0, "в README архива есть: " + s);
     });
     ok(!/undefined|NaN|TODO|XXX/.test(rd), "в README архива нет undefined / NaN / TODO");
