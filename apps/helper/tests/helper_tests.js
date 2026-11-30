@@ -439,6 +439,44 @@ async function browserTests(){
     const bad2 = await req(h.port, "POST", "/browser", { origin: H.SITE_ORIGIN, type: "application/json", body: { path: "/evil/chrome" } });
     eq(bad2.status, 400, "с браузером: POST /browser с чужим путём → 400");
 
+    // журнал для отладки: пишется в файл (живёт между запусками), GET /log
+    // отдаёт хвост, POST /log — ошибка страницы попадает в общий журнал
+    console.log("журнал для отладки");
+    const logFile = path.join(dataDir, "helper.log");
+    ok(fs.existsSync(logFile) && fs.readFileSync(logFile, "utf8").length > 0,
+       "журнал: файл в папке данных создан и не пуст");
+    ok(fs.readFileSync(logFile, "utf8").split("\n").some((s) => s.indexOf("браузер для поиска") >= 0),
+       "журнал: события помощника пишутся в файл");
+    ok(fs.readFileSync(logFile, "utf8").split("\n").filter(Boolean).every((s) => /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]/.test(s)),
+       "журнал: строки файла — с датой и временем (для отладки между запусками)");
+    const lg = await req(h.port, "GET", "/log?lines=50");
+    eq(lg.status, 200, "журнал: GET /log отвечает");
+    ok(lg.json && Array.isArray(lg.json.lines) && lg.json.lines.length > 0 &&
+       lg.json.lines.every((s) => typeof s === "string" && s.indexOf("[") === 0),
+       "журнал: GET /log отдаёт строки строками, начиная с метки времени", json(lg.json && lg.json.lines && lg.json.lines.slice(0, 2)));
+    ok(lg.json && lg.json.file === logFile, "журнал: GET /log называет файл журнала");
+    const before = lg.json ? lg.json.lines.length : 0;
+    const pe = await req(h.port, "POST", "/log", { origin: H.SITE_ORIGIN, type: "application/json", body: { msg: "ошибка: тест страницы" } });
+    eq([pe.status, pe.json && pe.json.ok], [200, true], "журнал: POST /log принимает ошибку страницы");
+    const lg2 = await req(h.port, "GET", "/log?lines=200");
+    ok(lg2.json && lg2.json.lines.length === before + 1 &&
+       lg2.json.lines[lg2.json.lines.length - 1].indexOf("страница: ошибка: тест страницы") >= 0,
+       "журнал: ошибка страницы попала в общий журнал", json(lg2.json && lg2.json.lines && lg2.json.lines.slice(-2)));
+    const peBad = await req(h.port, "POST", "/log", { origin: H.SITE_ORIGIN, type: "application/json", body: { msg: "" } });
+    eq(peBad.status, 400, "журнал: POST /log с пустым сообщением → 400");
+    const peNoOrigin = await req(h.port, "POST", "/log", { type: "application/json", body: { msg: "x" } });
+    eq(peNoOrigin.status, 403, "журнал: POST /log из чужого origin → 403");
+
+    // обрезка файла журнала: больше 256 КБ — остаётся хвост ~96 КБ целыми строками
+    fs.writeFileSync(logFile, "заполнители\n".repeat(40000));   // ~440 КБ
+    h.log("после обрезки");
+    const trimmedBytes = fs.readFileSync(logFile).length;   // обрезка — в байтах (кириллица ≠ 1 байт)
+    const trimmed = fs.readFileSync(logFile, "utf8");
+    ok(trimmedBytes < 110 * 1024 && trimmedBytes > 60 * 1024,
+       "журнал: большой файл обрезается до хвоста (" + Math.round(trimmedBytes / 1024) + " КБ)");
+    ok(trimmed.indexOf("после обрезки") >= 0 && trimmed.split("\n").every((s) => s.length === 0 || s.indexOf("заполнители") >= 0 || s.indexOf("после обрезки") >= 0),
+       "журнал: после обрезки строки целые, новая строка на месте");
+
     // обычный поиск: по порядку плана, с капчей и пустой страницей среди источников
     let t0 = Date.now();
     const body = { sid: "job1", q: Q, sources: [src("yandex", "&fsn=4"), src("ozon"), src("google", "&fsn=3"), src("bing", "&fsblock=1"), src("ddg", "&fsblank=1")] };

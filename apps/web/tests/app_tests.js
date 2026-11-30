@@ -51,7 +51,7 @@ async function until(fn, ms, step){
 // ---- поддельный помощник: страница + API на одном адресе --------------------------
 const UI = ["index.html", "app.js", "bridge-lib.js", "filter-core.js", "core.js",
             "planner.js", "shuttle.js", "channels.js", "version.json"];
-const seen = { search: null, shutdown: 0, uiPings: 0, pings: 0, browser: null };
+const seen = { search: null, shutdown: 0, uiPings: 0, pings: 0, browser: null, logGets: 0, logPosts: [] };
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "version.json"), "utf8")).version;
 // настоящая картинка 120x120 (валидный JPEG, серый) — карточка должна показать
 // <img class='ec-th'>, а не плейсхолдер с буквой
@@ -108,6 +108,13 @@ function startServer(){
           res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": IMG_JPEG.length, "Cache-Control": "no-store" });
           return res.end(IMG_JPEG);
         }
+        if (u.pathname === "/log"){
+          // журнал для отладки: две строки — панель в приложении их покажет
+          seen.logGets++;
+          return json(200, { v: VERSION, lines: ["[10:00:01] помощник запущен — версия " + VERSION,
+                                                "[10:00:02] браузер для поиска: поддельный Edge"],
+                            file: "/tmp/you-market-helper/helper.log" });
+        }
         if (/^\/job\/[A-Za-z0-9_-]{1,64}$/.test(u.pathname)){
           const sid = u.pathname.slice("/job/".length);
           return json(200, { sid: sid, running: false, total: 1, done: 1, failed: 0, finished: true,
@@ -128,6 +135,11 @@ function startServer(){
             return json(202, { sid: "app1", accepted: true, total: 1 });
           }
           if (u.pathname === "/cancel") return json(200, { cancelled: true });
+          if (u.pathname === "/log"){
+            // ошибка страницы — в общий журнал помощника
+            seen.logPosts.push(String((j && j.msg) || ""));
+            return json(200, { ok: true });
+          }
           if (u.pathname === "/browser"){
             seen.browser = j;
             return json(200, { browser: { ok: true, name: "поддельный Chrome", version: "2.0" } });
@@ -269,6 +281,45 @@ async function run(){
       ok(g.w >= Math.min(700, g.mw - 40), "карточка адаптивной ширины (" + g.w + " из " + g.mw + " колонки)",
          "w=" + g.w + " mw=" + g.mw);
     }
+
+    console.log("журнал для отладки: панель в потоке, кнопки, ошибки страницы");
+    // кнопка «журнал» в плашке открывает панель В ПОТОКЕ (не поверх страницы):
+    // строки из GET /log, кнопки копировать/скачать/обновить; и пока панель
+    // открыта — кнопка «искать» по-прежнему кликабельна (никаких преград)
+    const hasBtn = await evalJs("!!document.getElementById('appLog')");
+    ok(!!hasBtn, "в плашке — кнопка «журнал»");
+    await evalJs("document.getElementById('appLog').click();");
+    const panel = await until(async () => {
+      const v = await evalJs("(function(){var p=document.getElementById('logPanel');" +
+        "return p && !p.hidden && p.open ? (document.getElementById('logLines').textContent||'') : null;})()");
+      return (v && v.indexOf("помощник") >= 0) ? v : null;
+    }, 10000);
+    ok(!!panel, "панель журнала открылась и показала строки из GET /log",
+       String(panel).slice(0, 100));
+    const panelBtns = await evalJs("(function(){return JSON.stringify({" +
+      "copy:!!document.getElementById('logCopy'),save:!!document.getElementById('logSave')," +
+      "reload:!!document.getElementById('logReload')});})()");
+    eq(JSON.parse(panelBtns || "{}"), { copy: true, save: true, reload: true },
+       "в панели — кнопки «копировать», «скачать», «обновить»");
+    const clickWhilePanel = await evalJs("(function(){var g=document.getElementById('goAuto');var r=g.getBoundingClientRect();" +
+      "var el=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return el===g?1:(el&&el.id?el.id:String(el));})()");
+    eq(clickWhilePanel, 1, "при открытой панели кнопка «искать» не перекрыта");
+    const inFlow = await evalJs("(function(){var p=document.getElementById('logPanel');" +
+      "var f=document.querySelector('.hero');if(!p||!f)return null;" +
+      "return JSON.stringify({fixed:getComputedStyle(p).position==='fixed',afterHero:p.getBoundingClientRect().top>=f.getBoundingClientRect().bottom-2});})()");
+    const ifJ = JSON.parse(inFlow || "null");
+    ok(!!ifJ && ifJ.fixed === false && ifJ.afterHero === true,
+       "панель журнала — в потоке страницы, под строкой поиска, без position:fixed", inFlow);
+    // ошибка на странице уходит в общий журнал помощника (POST /log)
+    await evalJs("(function(){try{window.dispatchEvent(new ErrorEvent('error',{error:new Error('тест ошибки страницы')}));}catch(e){" +
+      "window.dispatchEvent(new Event('error'));}return 1;})()");
+    const posted = await until(() => seen.logPosts.length > 0 ? seen.logPosts : null, 10000);
+    ok(!!posted && /ошибка/.test(posted[0]) && /тест ошибки страницы/.test(posted[0]),
+       "ошибка страницы ушла в журнал помощника (POST /log)", JSON.stringify(posted));
+    ok(seen.logGets >= 1, "GET /log запрошен при открытии панели (" + seen.logGets + " раз)");
+    await evalJs("document.getElementById('appLog').click();");
+    eq(await evalJs("(function(){var p=document.getElementById('logPanel');return p?!!p.hidden:null;})()"), true,
+       "повторный клик по «журнал» прячет панель");
 
     console.log("кнопка «закрыть» и сердце окна");
     // сердце бьётся раз в 2,5 с — дожидаемся первого удара, а не надеемся на гонку

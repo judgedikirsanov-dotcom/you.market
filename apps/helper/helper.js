@@ -772,13 +772,47 @@ function createHelper(opts){
   const origins = [B.site].concat(opts.origins).filter(Boolean);
   const latestUrl = opts.latestUrl || LATEST_URL;
   const lines = [];
+  // постоянный журнал в файле: живёт между запусками — его можно скопировать
+  // и прислать для отладки. Файл обрезается до хвоста, чтобы папка данных
+  // не росла бесконечно; если файл недоступен — журнал в памяти остаётся
+  const LOG_FILE = path.join(opts.dataDir || dataDir(), "helper.log");
+  const LOG_KEEP_BYTES = 96 * 1024;        // хвост, который оставляем при обрезке
+  const LOG_TRIM_BYTES = 256 * 1024;      // больше этого — обрезаем
+  let logFileOk = true;
+  const fileLog = {
+    append: function(s){
+      if (!logFileOk) return;
+      try {
+        try { fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true }); } catch (e){}
+        let st = null;
+        try { st = fs.statSync(LOG_FILE); } catch (e){}
+        if (st && st.size > LOG_TRIM_BYTES){
+          // оставить хвост целиком, начав с целой строки (первую рваную выкидываем)
+          const buf = fs.readFileSync(LOG_FILE);
+          let cut = buf.length - LOG_KEEP_BYTES;
+          while (cut < buf.length && buf[cut] !== 0x0A) cut++;
+          fs.writeFileSync(LOG_FILE, buf.subarray(Math.min(cut + 1, buf.length)));
+        }
+        fs.appendFileSync(LOG_FILE, s + "\n");
+      } catch (e){ logFileOk = false; }
+    },
+    tail: function(n){
+      try { return fs.readFileSync(LOG_FILE, "utf8").split("\n").filter(Boolean).slice(-(n || 150)); }
+      catch (e){ return null; }
+    },
+    file: function(){ return logFileOk ? LOG_FILE : ""; }
+  };
   const log = function(msg, cls){
+    // файл — с датой (живёт между днями), кольцо и консоль — только время
+    const d = new Date(), p2 = (x) => String(x).padStart(2, "0");
+    const date = d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate());
+    fileLog.append("[" + date + " " + time() + "] " + msg);
     const s = "[" + time() + "] " + msg;
     // try: на Windows исполняемый файл собран с GUI-подсистемой (без окна консоли)
     // — при запуске двойным щелчком писать в консоль некуда, и это не ошибка
     if (!opts.quiet){ try { (cls === "warn" ? console.error : console.log)(s); } catch (e){} }
     lines.push({ t: Date.now(), s: s, cls: cls || "" });
-    if (lines.length > 40) lines.shift();
+    if (lines.length > 200) lines.shift();   // недавние события — для /status и /log
   };
   const headless = resolveHeadless(opts);
   // все найденные браузеры (первый — рабочий; список уезжает в /ping для выбора
@@ -942,7 +976,8 @@ function createHelper(opts){
       "<span class='muted'>Приложение — это страница <a href='http://127.0.0.1:" + H.port + "/'>http://127.0.0.1:" + H.port + "/</a>: " +
       "поиск и карточки работают целиком на устройстве. Сайт you.market — запасной путь. " +
       "Остановка — кнопка «закрыть» в окне приложения или закрыть окно консоли (Ctrl+C).</span></div>" +
-      "<div class='card muted' style='font-size:13px;line-height:1.45'>" + (rows || "журнал пуст") + "</div>" +
+      "<div class='card muted' style='font-size:13px;line-height:1.45'>Журнал для отладки — файл <code>" + esc(fileLog.file() || "недоступен") + "</code> (живёт между запусками); " +
+      "в окне приложения — кнопка «журнал»: скопировать или скачать." + (rows ? "<div style='margin-top:6px'>" + rows + "</div>" : "") + "</div>" +
       "</body></html>";
   }
 
@@ -1002,6 +1037,16 @@ function createHelper(opts){
         if (u.searchParams.get("ui") === "1"){ H.ui.seen = true; H.ui.last = Date.now(); }
         return reply(200, ping());
       }
+      // журнал для отладки: последние строки — из файла (живёт между запусками),
+      // файл недоступен — из кольца в памяти. В приложении — кнопка «журнал»
+      if (u.pathname === "/log"){
+        let want = parseInt(u.searchParams.get("lines") || "150", 10);
+        if (!(want > 0)) want = 150;
+        want = Math.min(want, 500);
+        const fromFile = fileLog.tail(want);
+        const out = (fromFile && fromFile.length ? fromFile : lines.map((l) => l.s)).slice(-want);
+        return reply(200, { v: B.version, lines: out, file: fileLog.file() });
+      }
       // «/» — страница приложения (тот же интерфейс, что на сайте, — целиком
       // на устройстве); страница состояния переехала на «/status»
       if (u.pathname === "/") return uiAvailable() ? sendUiFile("index.html") : reply(200, humanPage());
@@ -1048,6 +1093,14 @@ function createHelper(opts){
           // кнопка «закрыть» в окне приложения: останавливаемся после ответа
           H.ui.stopRequested = true;
           return reply(200, { stopping: true });
+        }
+        if (u.pathname === "/log"){
+          // ошибка на странице приложения: попадает в общий журнал — так в нём
+          // видны обе стороны (и помощник, и страница)
+          const msg = String((j && j.msg) || "").replace(/\s+/g, " ").trim().slice(0, 500);
+          if (!msg) return reply(400, { error: "пустое сообщение" });
+          log("страница: " + msg, "warn");
+          return reply(200, { ok: true });
         }
         if (u.pathname === "/browser"){
           // выбор браузера в приложении: каким установленным браузером обходить.

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="you.market — честный поиск товаров: строка поиска и карточки. Выдачу приносят ваши собственные вкладки, всё считается в браузере.">
-<meta name="you-market-version" content="3.5.1">
+<meta name="you-market-version" content="3.6.0">
 <title>you.market — честный поиск товаров</title>
 <style>
 /* ============================================================================
@@ -232,6 +232,23 @@ details#hidbox > summary{cursor:pointer;color:var(--ink2);font-size:14px}
   color:var(--ink2);background:rgba(255,255,255,.75);cursor:pointer}
 /* единственный найденный браузер — выбрать нечего, но видно каким */
 .appcur{flex:none;font-size:12.5px;color:var(--ink2);white-space:nowrap}
+/* кнопка «журнал» в плашке приложения (отладка — скопировать/скачать журнал) */
+.appj{flex:none;border:1px solid var(--line);cursor:pointer;border-radius:999px;padding:5px 12px;font-size:12.5px;
+  color:var(--ink2);background:rgba(255,255,255,.75)}
+.appj:hover{filter:brightness(.97)}
+/* журнал помощника для отладки: панель В ПОТОКЕ (после строки поиска) —
+   ничего не перекрывает и не перехватывает клики */
+.logpanel{width:100%;max-width:760px;margin:0 auto 12px;border:1px solid var(--line);border-radius:var(--r);
+  background:var(--card);box-shadow:var(--shadow);padding:10px 14px}
+.logpanel[hidden]{display:none}
+.logpanel summary{cursor:pointer;color:var(--ink);font-weight:600;font-size:14px}
+.logpanel-hint{color:var(--ink3);font-weight:400;font-size:12.5px}
+.logpanel-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 8px}
+.lpa{border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:12.5px;color:var(--ink2);
+  background:rgba(255,255,255,.75);cursor:pointer}
+.lpa:hover{filter:brightness(.97)}
+.logpanel-pre{margin:0;max-height:40vh;overflow:auto;font:11.5px/1.5 ui-monospace,Consolas,Menlo,monospace;
+  color:var(--ink2);white-space:pre-wrap;word-break:break-word;background:rgba(27,30,35,.03);border-radius:8px;padding:10px}
 /* лента «идёт поиск» (канал помощника): под строкой поиска, В ПОТОКЕ — тонкая
    полоса и строка источников; ничего не перекрывает и не перехватывает клики */
 #helperRun{width:100%;max-width:760px;margin-top:-10px;display:flex;flex-direction:column;gap:5px}
@@ -316,6 +333,19 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
       <div class="hr-line"><span id="hrChips"></span><span class="hr-state" id="hrState"></span></div>
     </div>
   </header>
+
+  <!-- журнал помощника для отладки: панель В ПОТОКЕ (после строки поиска),
+       ничего не перекрывает; открывает кнопка «журнал» в плашке приложения -->
+  <details class="logpanel" id="logPanel" hidden>
+    <summary>журнал помощника <span class="logpanel-hint">— последние события;
+      при ошибке скопируй их и приложи к сообщению</span></summary>
+    <div class="logpanel-actions">
+      <button type="button" class="lpa" id="logCopy">копировать</button>
+      <button type="button" class="lpa" id="logSave">скачать .txt</button>
+      <button type="button" class="lpa" id="logReload">обновить</button>
+    </div>
+    <pre class="logpanel-pre" id="logLines">…</pre>
+  </details>
 
   <div class="courier" id="courier" hidden></div>
   <div id="out" aria-live="polite"></div>
@@ -516,13 +546,13 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
 
 <div id="relayDash" role="status" aria-live="polite" hidden></div>
 
-<script src="bridge-lib.js?v=3.5.1"></script>
-<script src="filter-core.js?v=3.5.1"></script>
-<script src="core.js?v=3.5.1"></script>
-<script src="planner.js?v=3.5.1"></script>
-<script src="shuttle.js?v=3.5.1"></script>
-<script src="channels.js?v=3.5.1"></script>
-<script src="app.js?v=3.5.1"></script>
+<script src="bridge-lib.js?v=3.6.0"></script>
+<script src="filter-core.js?v=3.6.0"></script>
+<script src="core.js?v=3.6.0"></script>
+<script src="planner.js?v=3.6.0"></script>
+<script src="shuttle.js?v=3.6.0"></script>
+<script src="channels.js?v=3.6.0"></script>
+<script src="app.js?v=3.6.0"></script>
 <script>
   // ссылки на скрипт-мост: абсолютные — чтобы работали и с file://
   (function(){

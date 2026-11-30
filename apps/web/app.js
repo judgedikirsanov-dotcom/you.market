@@ -2315,6 +2315,8 @@ function initAppMode(){
       try { window.history.replaceState(null, "", "/"); } catch(e){}   // без «index.html» в адресе
       renderAppBar();
       appHeartbeat();
+      logPanelInit();        // журнал для отладки: панель и кнопки
+      logPageErrors();       // ошибки страницы — в журнал помощника
       // в приложении настраивать нечего: помощник встроен, скачиваний нет;
       // селектор каналов тоже не нужен — канал всегда помощник
       var li = $("helperItem");
@@ -2327,6 +2329,102 @@ function initAppMode(){
              (j.v ? " v" + j.v : "") + " — поиск идёт с этого устройства, окна и вкладки не нужны");
       renderStatus();
     });
+}
+// ---- журнал помощника для отладки -------------------------------------------------
+// Панель В ПОТОКЕ страницы (после строки поиска, ничего не перекрывает): последние
+// строки из GET /log — файл помощника живёт между запусками. Кнопки — скопировать
+// и скачать, чтобы журнал можно было приложить к сообщению об ошибке
+var logState = { lines: [], file: "", posted: 0 };
+function logPanelLoad(cb){
+  helperJson("GET", "/log?lines=150").then(function(j){
+    if (j && j.lines){
+      logState.lines = j.lines;
+      logState.file = j.file || "";
+      logPanelRender();
+      if (cb) cb(true);
+    } else if (cb) cb(false);
+  }, function(){ if (cb) cb(false); });
+}
+function logPanelRender(){
+  var pre = $("logLines");
+  if (pre) pre.textContent = logState.lines.length ? logState.lines.join("\n") : "журнал пуст";
+}
+function logPanelOpen(){
+  var d = $("logPanel");
+  if (!d) return;
+  d.hidden = false;
+  d.open = true;
+  logPanelLoad();
+  try { d.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch(e){}   // окно приложения бывает низким
+}
+function logPanelToggle(){
+  var d = $("logPanel");
+  if (!d) return;
+  if (d.hidden) logPanelOpen();
+  else d.hidden = true;   // панель в потоке — спрятать и вернуть страницу как была
+}
+function logPanelInit(){
+  var t = $("logReload");
+  if (t) t.addEventListener("click", function(){ logPanelLoad(); });
+  var c = $("logCopy");
+  if (c) c.addEventListener("click", function(){
+    var text = (logState.lines || []).join("\n");
+    if (!text){ addLog("журнал пуст — нечего копировать", "warn"); return; }
+    logCopyText(text, c);
+  });
+  var s = $("logSave");
+  if (s) s.addEventListener("click", function(){
+    var text = (logState.lines || []).join("\n");
+    if (!text){ addLog("журнал пуст — нечего скачивать", "warn"); return; }
+    try {
+      var a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+      a.download = "you-market-helper" + (state.appInfo && state.appInfo.v ? "-" + state.appInfo.v : "") + ".txt";
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(function(){ try { URL.revokeObjectURL(a.href); } catch(e){} }, 2000);
+      addLog("журнал скачан файлом — приложи его к сообщению");
+    } catch (e){ addLog("не удалось скачать журнал", "warn"); }
+  });
+}
+function logCopyText(text, btn){
+  var back = function(ok){
+    if (btn){ btn.textContent = ok ? "скопировано" : "не вышло";
+              setTimeout(function(){ btn.textContent = "копировать"; }, 1600); }
+    addLog(ok ? "журнал скопирован — вставь в сообщение" : "журнал не скопировался — скачай файлом", ok ? "" : "warn");
+  };
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText)
+      navigator.clipboard.writeText(text).then(function(){ back(true); }, function(){ back(logLegacyCopy(text)); });
+    else back(logLegacyCopy(text));
+  } catch (e){ back(logLegacyCopy(text)); }
+}
+function logLegacyCopy(text){
+  try {
+    var ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    var ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e){ return false; }
+}
+// ошибки страницы — в общий журнал помощника: так в одном журнале видны обе
+// стороны, и «поиск не работает» видно со стороны страницы тоже
+function logPageErrors(){
+  var post = function(msg){
+    if (logState.posted >= 12) return;   // поток ошибок журнал не заливает
+    logState.posted++;
+    try { helperJson("POST", "/log", { msg: String(msg).slice(0, 500) }); } catch(e){}
+  };
+  window.addEventListener("error", function(ev){
+    var e = ev && ev.error;
+    post("ошибка: " + (e && e.message ? e.message : (ev && ev.message) || "неизвестная") +
+         (e && e.stack ? " · " + (String(e.stack).split("\n")[1] || "").trim() : ""));
+  });
+  window.addEventListener("unhandledrejection", function(ev){
+    var e = ev && ev.reason;
+    post("промис: " + (e && (e.message || String(e)) || "отклонён без причины"));
+  });
 }
 function renderAppBar(){
   var bar = $("appbar");
@@ -2351,10 +2449,13 @@ function renderAppBar(){
           "обход: " + esc(list[0].name) + "</span>";
   }
   bar.innerHTML = "<span>" + line + "</span>" + sel +
+    "<button type='button' class='appj' id='appLog' title='журнал помощника — для отладки: скопировать или скачать'>журнал</button>" +
     "<button type='button' class='appx' id='appExit'>закрыть</button>";
   bar.hidden = false;
   var ex = $("appExit");
   if (ex) ex.addEventListener("click", appShutdown);
+  var jb = $("appLog");
+  if (jb) jb.addEventListener("click", logPanelToggle);
   var bs = $("appBrowser");
   if (bs) bs.addEventListener("change", function(){
     var p = bs.value;
