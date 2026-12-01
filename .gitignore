@@ -22,3 +22,5 @@ apps/helper/build/
 
 # сборка помощника Android (apps/helper-android/build.js)
 apps/helper-android/build/
+helper-dist/
+helper-build.log

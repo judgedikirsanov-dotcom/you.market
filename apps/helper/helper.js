@@ -565,6 +565,60 @@ function stderrTail(s){
 }
 function killProc(proc){ try { proc.kill("SIGTERM"); } catch (e){} }
 
+// закрывает процессы, застрявшие владельцами профиля обхода. Обычный случай:
+// Edge с фоновым режимом переживает закрытие окна — процессы остаются, держат
+// профиль, и новый запуск молча уходит в handoff (мгновенный выход с кодом 0 и
+// пустым stderr). Ищем по двум меткам в командной строке — путь профиля И путь
+// файла браузера: чужой браузер пользователя не тронем никогда
+function killProfileOwners(profile, exePath){
+  const needles = [String(profile || "").toLowerCase(), String(exePath || "").toLowerCase()].filter(Boolean);
+  if (!needles.length) return 0;
+  const pids = [];
+  try {
+    if (process.platform === "win32"){
+      // PowerShell, а не wmic: wmic удалён в новых сборках Windows 11
+      const esc = (s) => s.replace(/'/g, "''");
+      const cmd = "Get-CimInstance Win32_Process | ForEach-Object { $c = $_.CommandLine; " +
+                  "if ($c) { $c = $c.ToLower(); if ($c.Contains('" + esc(needles[0]) + "')" +
+                  (needles[1] ? " -and $c.Contains('" + esc(needles[1]) + "')" : "") +
+                  ") { $_.ProcessId } } }";
+      const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", cmd],
+                          { encoding: "utf8", timeout: 20000 });
+      for (const tok of String(r.stdout || "").split(/\s+/))
+        if (/^\d+$/.test(tok)) pids.push(Number(tok));
+    } else if (process.platform === "darwin"){
+      const r = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8", timeout: 15000 });
+      for (const line of String(r.stdout || "").split("\n")){
+        const m = line.match(/^\s*(\d+)\s+(.*)$/);
+        if (!m) continue;
+        const cl = m[2].toLowerCase();
+        if (needles.every((n) => cl.includes(n))) pids.push(Number(m[1]));
+      }
+    } else {
+      let ents = [];
+      try { ents = fs.readdirSync("/proc"); } catch (e){}
+      for (const d of ents){
+        if (!/^\d+$/.test(d)) continue;
+        try {
+          const cl = fs.readFileSync("/proc/" + d + "/cmdline").toString("utf8").toLowerCase();
+          if (needles.every((n) => cl.includes(n))) pids.push(Number(d));
+        } catch (e){}
+      }
+    }
+  } catch (e){ return 0; }
+  let killed = 0;
+  for (const pid of pids){
+    if (pid === process.pid || pid === process.ppid) continue;
+    try {
+      if (process.platform === "win32")
+        spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], { timeout: 10000 });
+      else process.kill(pid, "SIGKILL");
+      killed++;
+    } catch (e){}
+  }
+  return killed;
+}
+
 // spec: { path, name, args, profile, headless, log } →
 // { proc, cdp, port, name, version, exited, close() }
 async function launchBrowser(spec){
@@ -602,8 +656,20 @@ async function launchBrowser(spec){
         spec.log("песочница браузера недоступна в этом окружении — запускаю без неё (--no-sandbox)");
         continue;
       }
+      // мгновенный тихий выход без единой строки в stderr — почти всегда
+      // handoff: профиль обхода занят окном от прошлого запуска. Закрываем
+      // владельца профиля и пробуем снова — сам, без «закрой и нажми искать»
+      if (info && !tail && attempt < 3){
+        const killed = killProfileOwners(spec.profile, spec.path);
+        spec.log(killed > 0
+                 ? "профиль обхода был занят открытым браузером помощника — закрыл (" +
+                   killed + (killed === 1 ? " процесс" : " процесса") + "), запускаю снова"
+                 : "браузер закрылся сразу и молча — запускаю ещё раз");
+        continue;
+      }
       if (info)
-        throw new Error("браузер закрылся при запуске" + (tail ? " — " + tail : "") +
+        throw new Error("браузер закрылся при запуске" + (tail ? " — " + tail :
+                        " (" + (info.code === null ? "сигнал " + info.sig : "код " + info.code) + ")") +
                         ". Если открыт браузер с профилем помощника, закрой его и нажми «искать» снова");
       throw new Error("браузер не открыл порт отладки за " + Math.round(START_MS / 1000) + " с" +
                       (tail ? " — " + tail : ""));
