@@ -198,7 +198,7 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
         const f = dist.helperFiles(n);
         return f.join("|") === f.slice().sort().join("|") && f[f.length - 1] === dist.HELPER_EXE[n];
       }), "состав архива помощника — по алфавиту, исполняемый файл последним");
-      eq(Object.keys(dist.HELPER_EXE), dist.HELPER_ZIPS, "исполняемый файл задан для каждого из трёх архивов");
+      eq(Object.keys(dist.HELPER_EXE), dist.HELPER_ZIPS, "исполняемый файл задан для каждого архива");
       const mk = function(name, version, exeVersion){
         const platform = name.slice("fs-helper-".length, -".zip".length);
         return B.zipDeflate([
@@ -220,33 +220,33 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       };
       mkApk(ver.version);
       const hv = dist.readHelpers(dirH, ver.version, true);
-      eq(hv.map(function(h){ return h.name; }), dist.HELPER_ALL, "readHelpers: три архива и APK прочитаны и проверены");
+      eq(hv.map(function(h){ return h.name; }), dist.HELPER_ALL, "readHelpers: два архива и APK прочитаны и проверены");
       eq(hv.map(function(h){ return h.sha256; }), dist.HELPER_ALL.map(function(n){ return sha(fs.readFileSync(path.join(dirH, n))); }), "суммы файлов помощника = crypto");
-      eq(hv.slice(0, 3).map(function(h){ return h.node; }), ["v24.0.0", "v24.0.0", "v24.0.0"], "из build-info.json читается версия Node внутри файла");
+      eq(hv.slice(0, 2).map(function(h){ return h.node; }), ["v24.0.0", "v24.0.0"], "из build-info.json читается версия Node внутри файла");
       const hb = dist.build({ helperDir: dirH, requireHelper: true });
-      eq(Object.keys(hb.files), [dist.EXT_ZIP, dist.USERJS].concat(dist.HELPER_ZIPS).concat([dist.HELPER_APK]).concat([dist.SUMS, dist.LATEST]), "с помощником в выпуске восемь файлов в фиксированном порядке");
+      eq(Object.keys(hb.files), [dist.EXT_ZIP, dist.USERJS].concat(dist.HELPER_ZIPS).concat([dist.HELPER_APK]).concat([dist.SUMS, dist.LATEST]), "с помощником в выпуске семь файлов в фиксированном порядке");
       const hl = JSON.parse(hb.files[dist.LATEST].toString("utf8"));
       eq([hl.helper.version, hl.helper.minPageVersion], [ver.version, dist.HELPER_MIN_PAGE], "манифест: блок helper — версия выпуска и минимальная версия страницы");
-      eq(Object.keys(hl.helper.files), dist.HELPER_ALL, "манифест: helper.files перечисляет три архива и APK");
+      eq(Object.keys(hl.helper.files), dist.HELPER_ALL, "манифест: helper.files перечисляет архивы и APK");
       dist.HELPER_ALL.forEach(function(n){
         eq(hl.helper.files[n], { path: n, sha256: sha(hb.files[n]), size: hb.files[n].length }, "манифест: «" + n + "» — путь, сумма, размер");
       });
       const hsums = hb.files[dist.SUMS].toString("utf8").trim().split("\n");
-      eq(hsums.map(function(l){ return l.slice(66); }), [dist.EXT_ZIP, dist.USERJS].concat(dist.HELPER_ALL).sort(), "файл сумм: шесть строк по алфавиту");
+      eq(hsums.map(function(l){ return l.slice(66); }), [dist.EXT_ZIP, dist.USERJS].concat(dist.HELPER_ALL).sort(), "файл сумм: пять строк по алфавиту");
       hsums.forEach(function(l){ ok(/^[0-9a-f]{64}  \S+$/.test(l), "строка сумм в формате coreutils", l); });
-      fs.unlinkSync(path.join(dirH, dist.HELPER_ZIPS[2]));
+      fs.unlinkSync(path.join(dirH, dist.HELPER_ZIPS[1]));
       ok(/не все файлы помощника/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "не хватает одного архива → выпуск не собран");
-      write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], ver.version));
+      write(dist.HELPER_ZIPS[1], mk(dist.HELPER_ZIPS[1], ver.version));
       fs.unlinkSync(path.join(dirH, dist.HELPER_APK));
       ok(/не все файлы помощника/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "нет APK Android → выпуск не собран (помощник выходит всеми системами сразу)");
       mkApk(ver.version);
       ok(/нет файлов помощника/.test(failsWith(function(){ dist.build({ helperDir: dirC, requireHelper: true }); })), "--require-helper без файлов помощника → выпуск не собран");
       eq(dist.build({ helperDir: dirC }).helpers, [], "без --require-helper пустая папка помощника — выпуск без помощника");
-      write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], ver.version, "0.0.1"));
+      write(dist.HELPER_ZIPS[1], mk(dist.HELPER_ZIPS[1], ver.version, "0.0.1"));
       ok(/нет номера версии/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "архив с исполняемым файлом другой версии → выпуск не собран");
-      write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], "0.0.1"));
+      write(dist.HELPER_ZIPS[1], mk(dist.HELPER_ZIPS[1], "0.0.1"));
       ok(/build-info\.json говорит/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "build-info.json другой версии → выпуск не собран");
-      write(dist.HELPER_ZIPS[2], mk(dist.HELPER_ZIPS[2], ver.version));
+      write(dist.HELPER_ZIPS[1], mk(dist.HELPER_ZIPS[1], ver.version));
       mkApk("0.0.1");
       ok(/build-info-android\.json говорит/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "APK другой версии → выпуск не собран");
       mkApk(ver.version);
@@ -255,13 +255,13 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
         sha256: sha(apkData), size: apkData.length - 1 }) + "\n"));
       ok(/сумма или размер/.test(failsWith(function(){ dist.build({ helperDir: dirH, requireHelper: true }); })), "паспорт APK не совпадает с файлом → выпуск не собран");
       mkApk(ver.version);
-      eq(dist.build({ helperDir: dirH, requireHelper: true }).helpers.length, 4, "возвращённый APK снимает отказ");
+      eq(dist.build({ helperDir: dirH, requireHelper: true }).helpers.length, 3, "возвращённый APK снимает отказ");
 
       let hr = raw(["--out", dirA, "--helper-dir", dirH, "--require-helper"]);
-      ok(hr.code === 0 && /помощник для Windows, macOS, Linux и Android/.test(hr.out), "командная строка: выпуск с помощником собран", hr.err.slice(0, 200));
-      eq(fs.readdirSync(dirA).sort(), Object.keys(hb.files).sort(), "в папке восемь файлов");
+      ok(hr.code === 0 && /помощник для Windows, Linux и Android/.test(hr.out), "командная строка: выпуск с помощником собран", hr.err.slice(0, 200));
+      eq(fs.readdirSync(dirA).sort(), Object.keys(hb.files).sort(), "в папке семь файлов");
       hr = raw(["--check", "--out", dirA, "--helper-dir", dirH, "--require-helper"]);
-      ok(hr.code === 0 && /8 файлов/.test(hr.out) && /помощник: 4/.test(hr.out), "командная строка: --check с помощником совпадает", hr.out + hr.err);
+      ok(hr.code === 0 && /7 файлов/.test(hr.out) && /помощник: 3/.test(hr.out), "командная строка: --check с помощником совпадает", hr.out + hr.err);
       hr = raw(["--check", "--out", dirA, "--helper-dir", dirC]);
       ok(hr.code === 1, "командная строка: --check без файлов помощника видит расхождение (в папке они есть)", "код " + hr.code);
       hr = raw(["--helper-dir"]);
@@ -269,11 +269,11 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       hr = raw(["--out", dirA, "--helper-dir", dirH, "--require-helper"]);
       const hnotes = runNotes(["--tag", "v" + ver.version, "--dist", dirA]);
       ok(hnotes.code === 0, "заметки о выпуске с помощником собираются", hnotes.err.slice(0, 200));
-      ok(hnotes.out.indexOf("### Локальный помощник — Windows, macOS, Linux") > 0 && hnotes.out.indexOf(dist.HELPER_ZIPS[0]) > 0, "в заметках есть установка помощника и его архивы");
+      ok(hnotes.out.indexOf("### Локальный помощник — Windows, Linux") > 0 && hnotes.out.indexOf(dist.HELPER_ZIPS[0]) > 0, "в заметках есть установка помощника и его архивы");
       ok(hnotes.out.indexOf("### Локальный помощник — Android") > 0 && hnotes.out.indexOf(dist.HELPER_APK) > 0, "в заметках есть установка помощника на Android и APK");
       ok(hnotes.out.indexOf("gh attestation verify " + dist.HELPER_ZIPS[0]) > 0, "в заметках есть проверка аттестата архива помощника");
       ok(hnotes.out.indexOf("gh attestation verify " + dist.HELPER_APK) > 0, "в заметках есть проверка аттестата APK");
-      eq(hnotes.out.split("\n").filter(function(l){ return /^\| \[/.test(l); }).length, 8, "таблица файлов с помощником: 8 строк");
+      eq(hnotes.out.split("\n").filter(function(l){ return /^\| \[/.test(l); }).length, 7, "таблица файлов с помощником: 7 строк");
       hb.files[dist.SUMS].toString("utf8").trim().split("\n").forEach(function(line){
         ok(hnotes.out.indexOf(line) >= 0, "в заметках строка сумм помощника: " + line.slice(0, 16) + "…");
       });

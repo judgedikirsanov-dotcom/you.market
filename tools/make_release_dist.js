@@ -20,7 +20,7 @@
 // принимает как есть («Загрузить распакованное»).
 //
 // Архивы помощника (шаг 6) собирает apps/helper/build.js на трёх машинах
-// сборки — Windows, macOS, Linux — и приносит сценарий release. Здесь они
+// сборки — Windows и Linux (macOS — пауза с 3.7.0) — и приносит сценарий
 // проверяются: состав архива, номер версии в build-info.json и в самом
 // исполняемом файле, право запуска, — чтобы в выпуск не попал устаревший или
 // чужой файл. Эти архивы пересборкой не воспроизводятся (исполняемый файл
@@ -56,16 +56,18 @@ const LATEST = "latest.json";
 const FORMAT_MIN_PAGE = { 1: "3.0.0" };
 
 // архивы помощника: по одному на систему сборки; порядок фиксированный.
+// macOS временно без сборки (с 3.7.0): у GitHub неделями нет машин под
+// arm64-джобы; вернуть fs-helper-macos-arm64.zip сюда, в матрицу release.yml
+// и в release_notes.js, когда пул оживёт.
 // Android — не архив, а готовый установочный файл fs-helper-android.apk (ставится
 // одним касанием); рядом с ним лежит build-info-android.json — чем собран и с
 // какой суммой: так папка выпуска проверяется и без Android SDK
 const HELPER_DIR = path.join(ROOT, "apps", "helper", "build");
-const HELPER_ZIPS = ["fs-helper-windows-x64.zip", "fs-helper-macos-arm64.zip", "fs-helper-linux-x64.zip"];
+const HELPER_ZIPS = ["fs-helper-windows-x64.zip", "fs-helper-linux-x64.zip"];
 const HELPER_APK = "fs-helper-android.apk";
 const HELPER_APK_INFO = "build-info-android.json";
 const HELPER_ALL = HELPER_ZIPS.concat([HELPER_APK]);
 const HELPER_EXE = { "fs-helper-windows-x64.zip": "you-market-helper.exe",
-                     "fs-helper-macos-arm64.zip": "you-market-helper",
                      "fs-helper-linux-x64.zip": "you-market-helper" };
 // состав архива помощника — тот же, что кладёт apps/helper/build.js (по алфавиту)
 function helperFiles(name){
@@ -199,7 +201,7 @@ function readHelpers(dir, version, required){
   if (!found.length && !foundApk){
     if (required)
       throw new Error("в " + where + " нет файлов помощника (нужны " + HELPER_ALL.join(", ") + ") — " +
-                      "их собирают node apps/helper/build.js --out ПАПКА на Windows, macOS и Linux " +
+                      "их собирают node apps/helper/build.js --out ПАПКА на Windows и Linux " +
                       "и node apps/helper-android/build.js --sdk ПАПКА --out ПАПКА на Android");
     return [];
   }
@@ -336,7 +338,7 @@ if (require.main === module){
                 built.minPageVersion + ") → " + (path.relative(process.cwd(), out) || ".") + "/ — " +
                 (changed.length ? "записано " + changed.join(", ") : "все файлы уже актуальны") +
                 " (" + plural(names.length, "файл", "файла", "файлов") + ", " + total + " байт" +
-                (built.helpers.length ? "; помощник для Windows, macOS, Linux и Android" : "; без файлов помощника") + ")");
+                (built.helpers.length ? "; помощник для Windows, Linux и Android" : "; без файлов помощника") + ")");
     names.forEach(function(n){ console.log("  " + sha256(built.files[n]).slice(0, 16) + "…  " + n + "  " + built.files[n].length + " байт"); });
   }
 }

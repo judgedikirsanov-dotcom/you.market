@@ -276,7 +276,9 @@ function browserCandidates(opts){
   const want = opts.browser || process.env.FS_BROWSER;
   if (want) cands.push({ name: "браузер из " + (opts.browser ? "--browser" : "FS_BROWSER"), path: want });
   const def = defaultBrowser();
-  if (def) cands.push({ name: def.name + " (по умолчанию)", path: def.path });
+  // Firefox не водится по CDP — кандидатом на обход не годится (только окно
+  // приложения, см. openAppWindow); обход идёт в первом найденном Chromium
+  if (def && !def.ff) cands.push({ name: def.name + " (по умолчанию)", path: def.path });
   if (process.platform === "win32"){
     const pf = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean);
     pf.forEach((d) => {
@@ -324,12 +326,13 @@ function findBrowser(opts){
 // браузер по умолчанию в системе, если он на Chromium и его удалось найти.
 // Windows — ProgId из реестра (UserChoice http/https), macOS — LSHandlers
 // LaunchServices, Linux — xdg-settings; имя маппится на известные пути.
-// Firefox и Safari по CDP водить нельзя — они возвращаются как «не найден»,
-// и обход пойдёт в первом найденном Chromium (об этом честно пишет журнал)
+// Firefox по CDP водить нельзя — обход источников всегда идёт в первом
+// найденном Chromium, но окно приложения открывается и в Firefox, если он
+// стоит браузером по умолчанию (запись с ff: true; журнал честно разделяет)
 function defaultBrowser(){
-  const map = function(name, path){
+  const map = function(name, path, ff){
     if (!path) return null;
-    try { if (fs.statSync(path).isFile()) return { name: name, path: path }; } catch (e){}
+    try { if (fs.statSync(path).isFile()) return { name: name, path: path, ff: !!ff }; } catch (e){}
     return null;
   };
   let id = "";   // что система сказала о браузере по умолчанию
@@ -357,7 +360,13 @@ function defaultBrowser(){
       if (/BraveHTML/i.test(id) && la){
         return map("Brave", path.join(la, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"));
       }
-      return null;   // Firefox и прочие не-Chromium по CDP не водятся
+      // Firefox: ProgId вида FirefoxURL-…/Firefox-…; окно приложения — нативно в нём
+      if (/Firefox/i.test(id)){
+        const paths = pf.map((d) => path.join(d, "Mozilla Firefox", "firefox.exe"));
+        if (la) paths.push(path.join(la, "Mozilla Firefox", "firefox.exe"));
+        for (const p of paths){ const c = map("Firefox", p, true); if (c) return c; }
+      }
+      return null;   // прочие не-Chromium по CDP не водятся, окно — адресом ниже
     }
     if (process.platform === "darwin"){
       const r = spawnSync("defaults", ["read", "com.apple.LaunchServices/com.apple.launchservices.secure", "LSHandlers"],
@@ -368,6 +377,7 @@ function defaultBrowser(){
       if (/com\.microsoft\.edgemac/i.test(id)) return map("Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
       if (/com\.brave\.Browser/i.test(id)) return map("Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser");
       if (/org\.chromium\.Chromium/i.test(id)) return map("Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium");
+      if (/org\.mozilla\.firefox/i.test(id)) return map("Firefox", "/Applications/Firefox.app/Contents/MacOS/firefox", true);
       return null;
     }
     // Linux: имя .desktop файла браузера по умолчанию
@@ -378,19 +388,33 @@ function defaultBrowser(){
     if (/^microsoft-edge(-stable)?\.desktop$/.test(id))
       return map("Microsoft Edge", whichSync("microsoft-edge") || "/usr/bin/microsoft-edge");
     if (/^brave-browser\.desktop$/.test(id)) return map("Brave", whichSync("brave-browser"));
+    if (/^firefox(-esr|-bin)?\.desktop$/.test(id))
+      return map("Firefox", whichSync("firefox") || whichSync("firefox-esr") || "/usr/bin/firefox", true);
     return null;
   } catch (e){ return null; }
 }
 
 // открыть страницу приложения: в браузере по умолчанию (если он на Chromium —
-// окном приложения --app, без вкладок и адресной строки), иначе — как обычный
-// адрес: система сама откроет его в браузере по умолчанию. Окно — это и есть
-// «лицо» приложения; обход источников идёт в отдельном профиле того же браузера
+// окном приложения --app, без вкладок и адресной строки). Firefox — обычным
+// окном в нём же: приложение — это просто страница, ей CDP не нужен. Обход
+// источников при этом всё равно идёт в отдельном профиле первого найденного
+// Chromium — журнал честно разделяет, где окно, а где обход
 function openAppWindow(url, log){
   const say = log || function(){};
   const chromium = findBrowser();
   const def = defaultBrowser();
   try {
+    if (def && def.ff){
+      // браузер по умолчанию — Firefox: приложение открываем нативно в нём,
+      // а источники обойдём в Chromium (если он есть)
+      say("браузер по умолчанию — Firefox: открываю приложение в нём" +
+          (chromium ? "; источники обойду в " + chromium.name + " с отдельным профилем" : ""));
+      const p = spawn(def.path, ["--new-window", url],
+                     { detached: true, stdio: "ignore", windowsHide: false });
+      p.on("error", () => {});   // не запустился — ниже откроем адресом
+      p.unref();
+      return true;
+    }
     if (def){
       say("открываю приложение: " + def.name + " (браузер по умолчанию)");
       const p = spawn(def.path, ["--app=" + url, "--no-first-run", "--no-default-browser-check"],
@@ -400,8 +424,8 @@ function openAppWindow(url, log){
       return true;
     }
     if (chromium){
-      // по умолчанию стоит не-Chromium (Firefox, Safari): приложение откроем
-      // окном в найденном Chromium — там его можно водить по CDP
+      // по умолчанию стоит не-Chromium и не Firefox (Safari и прочие):
+      // приложение откроем окном в найденном Chromium — там его можно водить по CDP
       say("браузер по умолчанию не на Chromium — открываю приложение в " + chromium.name);
       const p = spawn(chromium.path, ["--app=" + url, "--no-first-run", "--no-default-browser-check"],
                      { detached: true, stdio: "ignore", windowsHide: false });

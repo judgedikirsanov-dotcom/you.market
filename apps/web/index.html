@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="you.market — честный поиск товаров: строка поиска и карточки. Выдачу приносят ваши собственные вкладки, всё считается в браузере.">
-<meta name="you-market-version" content="3.6.1">
+<meta name="you-market-version" content="3.7.0">
 <title>you.market — честный поиск товаров</title>
 <style>
 /* ============================================================================
@@ -250,16 +250,28 @@ details#hidbox > summary{cursor:pointer;color:var(--ink2);font-size:14px}
 .logpanel-pre{margin:0;max-height:40vh;overflow:auto;font:11.5px/1.5 ui-monospace,Consolas,Menlo,monospace;
   color:var(--ink2);white-space:pre-wrap;word-break:break-word;background:rgba(27,30,35,.03);border-radius:8px;padding:10px}
 /* лента «идёт поиск» (канал помощника): под строкой поиска, В ПОТОКЕ — тонкая
-   полоса и строка источников; ничего не перекрывает и не перехватывает клики */
-#helperRun{width:100%;max-width:760px;margin-top:-10px;display:flex;flex-direction:column;gap:5px}
-#helperRun[hidden]{display:none}
+   полоса и ШАГИ СЛЕВА, что помощник делает прямо сейчас. Панель появляется и
+   уходит плавно (grid-template-rows 0fr→1fr), шаги строятся один раз за поиск
+   и дальше меняют только классы и текст — без пересборки, без дёрганий;
+   ничего не перекрывает и не перехватывает клики */
+#helperRun{width:100%;max-width:760px;display:grid;grid-template-rows:0fr;transition:grid-template-rows .35s ease}
+#helperRun.open{grid-template-rows:1fr}
+.hr-clip{overflow:hidden;min-height:0}
+.hr-inner{margin-top:-10px;display:flex;flex-direction:column;gap:6px;padding-bottom:2px}
 .hr-bar{height:3px;border-radius:2px;background:rgba(27,30,35,.08);overflow:hidden}
-.hr-bar i{display:block;height:100%;border-radius:2px;background:var(--btn);width:0%;transition:width .5s ease}
-.hr-line{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;font-size:12.5px;color:var(--ink2)}
-.hr-chip{padding:1px 8px;border-radius:999px;background:rgba(27,30,35,.06);color:var(--ink3);white-space:nowrap}
-.hr-chip.on{background:var(--btn);color:#fff}
-.hr-chip.now{box-shadow:0 0 0 2px rgba(27,30,35,.10)}
-.hr-state{flex:1;min-width:140px;text-align:right;color:var(--ink3)}
+.hr-bar i{display:block;height:100%;border-radius:2px;background:var(--btn);width:0%;transition:width .6s cubic-bezier(.25,.6,.3,1)}
+.hr-steps{display:flex;flex-direction:column;gap:3px;list-style:none;margin:0;padding:0;text-align:left;font-size:12.5px}
+.hr-step{display:flex;align-items:baseline;gap:8px;min-height:17px}
+.hr-dot{flex:0 0 16px;color:var(--ink3);transition:color .3s ease}
+.hr-name{flex:0 0 auto;font-weight:600;color:var(--ink2);transition:color .3s ease}
+.hr-note{flex:1;min-width:0;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:color .3s ease}
+.hr-step.now .hr-dot{color:#4a515d;animation:hrpulse 1.3s ease-in-out infinite}
+.hr-step.now .hr-name{color:var(--ink)}
+.hr-step.now .hr-note{color:var(--ink2)}
+.hr-step.done .hr-dot{color:#3d8b4f}
+.hr-step.err .hr-dot{color:#b3423a}
+.hr-state{color:var(--ink3);text-align:left}
+@keyframes hrpulse{50%{opacity:.3}}
 @media (max-width:640px){.appbar{top:auto;bottom:10px;right:10px;padding:5px 6px 5px 12px;gap:8px}}
 
 /* ---- окно-анимация (#fsWorker) ------------------------------------------- */
@@ -277,7 +289,7 @@ body.worker-mode{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d6dae
 .wchip.on{background:var(--btn);color:#fff}
 .wstate{color:var(--ink2);font-size:15px;text-align:center;max-width:640px}
 @keyframes spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.wring{animation:none}.hr-bar i{transition:none}.card.ec,#goAuto,.hero,.brand{transition:none}}
+@media (prefers-reduced-motion:reduce){.wring{animation:none}.hr-bar i{transition:none}#helperRun{transition:none}.hr-step.now .hr-dot{animation:none}.card.ec,#goAuto,.hero,.brand{transition:none}}
 
 /* ---- экран релея «Шаттла» -------------------------------------------------- */
 /* Вкладка шаттла на мгновение становится страницей-релеем: главная скрыта,
@@ -320,17 +332,23 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
     <div class="brand">you.market</div>
     <form class="searchbar" id="f" onsubmit="return false" role="search">
       <div class="sb-in">
-        <input id="q" placeholder="что ищем? например: sava a7l carbon" autocomplete="off" autofocus>
+        <input id="q" placeholder="что ищем?" autocomplete="off" autofocus>
         <button id="reset" type="button" title="сброс" aria-label="сброс">×</button>
       </div>
       <button id="goAuto" type="button" title="искать" aria-label="искать">→</button>
       <div class="sugg" id="sugg" hidden></div>
     </form>
-    <!-- лента «идёт поиск» для канала помощника: тонкая полоса + источники,
-         строго под строкой поиска; в потоке — ничего не перекрывает -->
-    <div id="helperRun" hidden role="status" aria-live="polite">
-      <div class="hr-bar"><i id="hrFill"></i></div>
-      <div class="hr-line"><span id="hrChips"></span><span class="hr-state" id="hrState"></span></div>
+    <!-- лента «идёт поиск» для канала помощника: тонкая полоса и ШАГИ СЛЕВА —
+         что помощник делает сейчас; раскрывается и складывается плавно,
+         в потоке — ничего не перекрывает -->
+    <div id="helperRun" role="status" aria-live="polite">
+      <div class="hr-clip">
+        <div class="hr-inner">
+          <div class="hr-bar"><i id="hrFill"></i></div>
+          <ol class="hr-steps" id="hrSteps"></ol>
+          <div class="hr-state" id="hrState"></div>
+        </div>
+      </div>
     </div>
   </header>
 
@@ -356,14 +374,14 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
     <section class="tsec" id="bridgeOff">
       <h3>разовая настройка (1 минута) — закладка «📨 в фильтр товаров» и файлы моста</h3>
       <ol>
-        <li id="helperItem"><b>приложение you.market</b> (Windows, macOS, Linux, Android) — ноль кликов, без расширений: скачай файл для своей системы —
+        <li id="helperItem"><b>приложение you.market</b> (Windows, Linux, Android; macOS — пауза в сборках) — ноль кликов, без расширений: скачай файл для своей системы —
           <a id="dlHelperWin" href="https://github.com/judgedikirsanov-dotcom/you.market/releases/latest/download/fs-helper-windows-x64.zip" target="_blank" rel="noopener noreferrer">Windows</a> ·
-          <a id="dlHelperMac" href="https://github.com/judgedikirsanov-dotcom/you.market/releases/latest/download/fs-helper-macos-arm64.zip" target="_blank" rel="noopener noreferrer">macOS (Apple Silicon)</a> ·
           <a id="dlHelperLinux" href="https://github.com/judgedikirsanov-dotcom/you.market/releases/latest/download/fs-helper-linux-x64.zip" target="_blank" rel="noopener noreferrer">Linux</a> ·
           <a id="dlHelperAndroid" href="https://github.com/judgedikirsanov-dotcom/you.market/releases/latest/download/fs-helper-android.apk" target="_blank" rel="noopener noreferrer">Android (APK)</a> —
           распакуй и запусти: откроется окно приложения с этой же страницей — можно сразу искать. Или оставь программу работать в фоне и ищи здесь, на сайте.
           <div class="small">приложение — это тот же интерфейс, что на сайте, только целиком на твоём устройстве: оно само обходит источники по одному, с паузами,
-          на компьютере — в <b>браузере по умолчанию</b> (если он на Chromium: Chrome, Edge, Brave) с отдельным профилем, на телефоне — в WebView приложения;
+          на компьютере — в <b>браузере на Chromium</b> (Chrome, Edge, Brave — первым найденным) с отдельным профилем; окно приложения при этом открывается в браузере
+          по умолчанию — включая Firefox. На телефоне — в WebView приложения;
           ничего нажимать не нужно. Файл без подписи — система один раз спросит, запускать ли.</div></li>
         <li><b>кнопка-закладка</b> — универсально, любой браузер, без расширений: <b>перетащи эту кнопку на панель закладок</b>
           (в Firefox: <kbd>Ctrl+Shift+B</kbd> — показать панель):<br>
@@ -546,13 +564,13 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
 
 <div id="relayDash" role="status" aria-live="polite" hidden></div>
 
-<script src="bridge-lib.js?v=3.6.1"></script>
-<script src="filter-core.js?v=3.6.1"></script>
-<script src="core.js?v=3.6.1"></script>
-<script src="planner.js?v=3.6.1"></script>
-<script src="shuttle.js?v=3.6.1"></script>
-<script src="channels.js?v=3.6.1"></script>
-<script src="app.js?v=3.6.1"></script>
+<script src="bridge-lib.js?v=3.7.0"></script>
+<script src="filter-core.js?v=3.7.0"></script>
+<script src="core.js?v=3.7.0"></script>
+<script src="planner.js?v=3.7.0"></script>
+<script src="shuttle.js?v=3.7.0"></script>
+<script src="channels.js?v=3.7.0"></script>
+<script src="app.js?v=3.7.0"></script>
 <script>
   // ссылки на скрипт-мост: абсолютные — чтобы работали и с file://
   (function(){

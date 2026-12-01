@@ -223,7 +223,7 @@ async function run(){
     await evalJs("document.getElementById('q').value=" + JSON.stringify(Q) + ";document.getElementById('goAuto').click();");
     eq(await evalJs("document.getElementById('sugg').hidden"), true, "подсказки ушли с началом поиска");
     const dash = await until(async () => {
-      const v = await evalJs("(function(){var d=document.getElementById('helperRun');return d&&!d.hidden;})()");
+      const v = await evalJs("(function(){var d=document.getElementById('helperRun');return d&&d.classList.contains('open');})()");
       return v ? v : null;
     }, 10000);
     ok(!!dash, "лента «идёт поиск» показана под строкой поиска (канал помощника)");
@@ -260,7 +260,7 @@ async function run(){
     ok(!!cards, "карточки товаров собраны (" + cards + " шт.)");
     // по завершении поиска лента уходит, остаётся результат по карточкам
     const dashGone = await until(async () => {
-      const v = await evalJs("(function(){var d=document.getElementById('helperRun');return d?d.hidden:null;})()");
+      const v = await evalJs("(function(){var d=document.getElementById('helperRun');return d?!d.classList.contains('open'):null;})()");
       return v === true ? true : null;
     }, 10000);
     ok(!!dashGone, "лента ушла по завершении — остались карточки");

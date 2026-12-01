@@ -2,10 +2,10 @@
 # release — выпуск по метке (шаги 5 и 6 дорожной карты). Метка vX.Y.Z,
 # поставленная на вершину main, запускает:
 #   checks  — те же проверки, что и сценарий checks, + тесты помощника;
-#   helper  — три сборщика (Windows, macOS, Linux) собирают исполняемый файл
+#   helper  — сборщики (Windows, Linux; macOS — пауза с 3.7.0) собирают файл
 #             помощника из одного коммита, каждый на своей машине, проверяют
 #             его и передают архивы дальше;
-#   release — папка выпуска dist/ (архив расширения, скрипт, три архива
+#   release — папка выпуска dist/ (архив расширения, скрипт, архивы
 #             помощника, суммы, latest.json) → аттестат сборки → релиз GitHub
 #             с файлами и заметками. Порядок выпуска — в apps/web/README.md,
 #             раздел «Как выпустить версию».
@@ -88,14 +88,11 @@ jobs:
           - os: windows-latest
             name: fs-helper-windows-x64
             require-browser: "0"
-          # пулы macOS arm64 «флипуются»: утром 2026-11-30 срывы давал
-          # macos-26 (= старое macos-latest), днём весь день отказывался
-          # macos-15 (релизы #13–#17, «job was not acquired by Runner of type
-          # hosted») — переехали на 26; если и он откажется, вернуть macos-15
-          # и ретраить снятием/установкой метки
-          - os: macos-26
-            name: fs-helper-macos-arm64
-            require-browser: "0"
+          # macOS временно без сборки (с 3.7.0): у GitHub вторые сутки нет
+          # машин под arm64-джобы — «job was not acquired by Runner of type
+          # hosted» — и каждый выпуск стоит дня ожидания. Вернуть mac-вход
+          # матрицы, когда пул оживёт: macos-26 / fs-helper-macos-arm64 /
+          # require-browser "0" + артефакт в tools/make_release_dist.js
           - os: ubuntu-latest
             name: fs-helper-linux-x64
             require-browser: "1"

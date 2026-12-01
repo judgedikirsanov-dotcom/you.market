@@ -57,7 +57,7 @@ jobs:
           FS_HELPER_REQUIRE_BROWSER: "1"
       # выпуск (шаги 5 и 6): папка dist/ собирается, воспроизводится и описывается
       # заметками. Архив помощника этой системы (helper-build) в неё не
-      # подставляется: помощник входит в выпуск всеми тремя системами сразу
+      # подставляется: помощник входит в выпуск всеми системами сразу
       # (сценарий release), а с одним архивом сборщик выпуска отказывает —
       # правила приёма архивов проверяют tools/test_release_dist.js
       - run: node tools/test_release_dist.js
@@ -65,7 +65,7 @@ jobs:
       - run: node tools/make_release_dist.js --check
       - run: node tools/release_notes.js > /dev/null
 
-  # сборка помощника для Windows и macOS — та же, что в сценарии release, но на
+  # сборка помощника для Windows — та же, что в сценарии release, но на
   # каждом пуше: эти системы вживую доступны только здесь, и пусть каждая ошибка
   # сборки видна сразу, а не в день релиза. Журнал сборки (--log) выложен
   # артефактом — причину сбоя видно без входа в GitHub. Linux собирает job checks
@@ -76,12 +76,9 @@ jobs:
         include:
           - os: windows-latest
             name: windows-x64
-          # пулы macOS arm64 «флипуются»: утром 2026-11-30 срывы давал
-          # macos-26 (= старое macos-latest), днём весь день отказывался
-          # macos-15 («job was not acquired by Runner of type hosted») —
-          # переехали на 26; если и он откажется, вернуть macos-15
-          - os: macos-26
-            name: macos-arm64
+          # macOS временно без сборки (с 3.7.0): у GitHub вторые сутки нет
+          # машин под arm64-джобы — каждый чек с macOS стоит дня ожидания.
+          # Вернуть mac-вход (macos-26 / macos-arm64), когда пул оживёт
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

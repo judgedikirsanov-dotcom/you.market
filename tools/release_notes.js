@@ -132,7 +132,6 @@ function buildNotes(opts){
   WHAT[dist.LATEST] = "манифест: номер версии, формат данных, минимальная версия страницы, суммы и размеры файлов";
   const HELPER_ZIP = {
     "fs-helper-windows-x64.zip": "локальный помощник для Windows (x64) — один файл you-market-helper.exe",
-    "fs-helper-macos-arm64.zip": "локальный помощник для macOS на Apple Silicon (arm64) — один файл you-market-helper",
     "fs-helper-linux-x64.zip": "локальный помощник для Linux (x64) — один файл you-market-helper"
   };
   Object.keys(HELPER_ZIP).forEach(function(n){ WHAT[n] = HELPER_ZIP[n]; });
@@ -152,11 +151,13 @@ function buildNotes(opts){
     "",
   ] : [];
   const helperInstall = Object.keys(helperFiles).length ? [
-    "### Локальный помощник — Windows, macOS, Linux",
+    "### Локальный помощник — Windows, Linux",
     "",
-    "Скачайте архив для своей системы (`fs-helper-windows-x64.zip`, `fs-helper-macos-arm64.zip` или `fs-helper-linux-x64.zip`), распакуйте и запустите `you-market-helper` (на Windows — `you-market-helper.exe`). Оставьте окно открытым и нажмите «искать» на странице: помощник сам обходит источники в отдельном профиле браузера на Chromium — кликов нет. На macOS после распаковки: `chmod +x you-market-helper && ./you-market-helper`; если система не даёт запустить неподписанный файл — `xattr -d com.apple.quarantine ./you-market-helper`.",
+    "Скачайте архив для своей системы (`fs-helper-windows-x64.zip` или `fs-helper-linux-x64.zip`), распакуйте и запустите `you-market-helper` (на Windows — `you-market-helper.exe`; на Linux — `chmod +x you-market-helper && ./you-market-helper`). Оставьте окно открытым и нажмите «искать» на странице: помощник сам обходит источники в отдельном профиле браузера на Chromium — кликов нет. Окно приложения при этом открывается в браузере по умолчанию, включая Firefox.",
     "",
-    "Программа не подписана сертификатом: Windows SmartScreen и macOS предупредят о неизвестной программе. Файл собран этим сценарием в этом репозитории — сумму проверьте по `SHA256SUMS.txt`, аттестат: `gh attestation verify " + dist.HELPER_ZIPS[0] + " --repo " + versions.REPO + "`.",
+    "macOS временно без сборки: у GitHub нет свободных машин под arm64-джобы, и сборка macOS задерживала каждый выпуск; вернём, когда пул оживёт.",
+    "",
+    "Программа не подписана сертификатом: Windows SmartScreen предупредит о неизвестной программе. Файл собран этим сценарием в этом репозитории — сумму проверьте по `SHA256SUMS.txt`, аттестат: `gh attestation verify " + dist.HELPER_ZIPS[0] + " --repo " + versions.REPO + "`.",
     "",
   ].concat(androidInstall) : [];
 

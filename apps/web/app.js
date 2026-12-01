@@ -1224,48 +1224,112 @@ function helperJson(method, p, body){
   });
 }
 // ---- лента «идёт поиск» (#helperRun) для канала помощника -----------------------
-// Тонкая полоса прогресса ПОД строкой поиска: сколько источников готовы, каким
-// идём сейчас. Живёт в потоке страницы — ничего не перекрывает и не перехватывает
-// клики: карточки, кнопки и селекторы доступны всё время поиска
+// Под строкой поиска: тонкая полоса и ШАГИ СЛЕВА — что помощник делает сейчас.
+// Шаги строятся один раз за поиск, дальше меняются только классы и текст — без
+// пересборки innerHTML, поэтому ничего не мигает и не дёргается; панель
+// раскрывается и складывается плавно (grid-template-rows), живёт в потоке —
+// карточки, кнопки и селекторы доступны всё время поиска
+var HR_SUBSTEPS = ["открываю страницу поиска…", "жду загрузку выдачи…", "собираю товары и цены…"];
+var hrActive = null;   // лента текущего поиска (для тика подшагов и финала)
 function helperRunPercent(){
   var total = state.queue.length || 1;
   var done = state.queue.filter(function(id){ return settled(id); }).length;
   return (done >= total) ? 100 : Math.max(6, Math.round(done / total * 100));
 }
+// состояние шага: wait | now | done | err
+function helperStepState(id, current){
+  if (settled(id)) return sourceArrived(id) ? "done" : "err";
+  return (id === current) ? "now" : "wait";
+}
 function helperDashShow(h){
-  var d = $("helperRun");
-  if (!d || !h) return;
+  var d = $("helperRun"), ol = $("hrSteps");
+  if (!d || !ol || !h) return;
+  if (hrActive && hrActive.stepTick){ clearInterval(hrActive.stepTick); hrActive.stepTick = null; }
+  hrActive = h;
+  ol.textContent = "";
+  h.steps = {}; h.stepSinceId = ""; h.stepSince = 0;
+  state.queue.forEach(function(id){
+    var li = document.createElement("li");
+    li.className = "hr-step";
+    var dot = document.createElement("span"); dot.className = "hr-dot";
+    var name = document.createElement("span"); name.className = "hr-name"; name.textContent = engineName(id);
+    var note = document.createElement("span"); note.className = "hr-note";
+    li.appendChild(dot); li.appendChild(name); li.appendChild(note);
+    ol.appendChild(li);
+    h.steps[id] = { li: li, dot: dot, note: note, state: "", noteText: "" };
+  });
+  h.stepTick = setInterval(function(){ helperDashUpdate(h, h.current || ""); }, 1200);
   helperDashUpdate(h, "");
-  d.hidden = false;
+  d.classList.add("open");
+}
+// один шаг: классы и текст меняются только при изменении — плавно, без пересборки
+function helperDashSetStep(s, st, noteText){
+  if (s.state !== st){
+    s.state = st;
+    s.li.className = "hr-step " + st;
+    s.dot.textContent = (st === "done") ? "✓" : (st === "err") ? "✕" : (st === "now") ? "⋯" : "○";
+  }
+  if (noteText && s.noteText !== noteText){ s.noteText = noteText; s.note.textContent = noteText; }
 }
 function helperDashUpdate(h, current){
-  var chips = $("hrChips");
-  if (!chips) return;
-  chips.innerHTML = state.queue.map(function(id){
-    var done = settled(id), now = !done && id === current;
-    return "<span class='hr-chip" + (done ? " on" : (now ? " now" : "")) + "'>" + esc(engineName(id)) +
-           (done ? " ✓" : (now ? " ⋯" : "")) + "</span>";
-  }).join("");
+  if (!h || !h.steps) return;
+  state.queue.forEach(function(id){
+    var s = h.steps[id];
+    if (!s) return;
+    var st = helperStepState(id, current);
+    var text;
+    if (st === "now"){
+      // описание шага растёт со временем: открыл страницу → ждёт загрузку → собирает
+      if (h.stepSinceId !== id){ h.stepSinceId = id; h.stepSince = Date.now(); }
+      var t = Date.now() - h.stepSince;
+      text = HR_SUBSTEPS[(t < 3000) ? 0 : (t < 9000) ? 1 : 2];
+    } else if (st === "err"){
+      text = String((state.autos[id] || {}).msg || "источник не ответил").slice(0, 90);
+    } else if (st === "done"){
+      text = "готово";
+    } else {
+      text = "в очереди";
+    }
+    helperDashSetStep(s, st, text);
+  });
   var fill = $("hrFill");
   if (fill) fill.style.width = helperRunPercent() + "%";
-  var st = $("hrState");
-  if (st) st.textContent = current ? ("обхожу " + engineName(current) + "…") :
-    "помощник обходит источники по одному, с паузами…";
+  var stEl = $("hrState");
+  if (stEl) stEl.textContent = current ? "" : "помощник обходит источники по одному, с паузами…";
 }
 function helperDashDone(){
   var d = $("helperRun");
-  if (!d || d.hidden) return;
+  if (!d || !d.classList.contains("open")) return;
+  if (hrActive && hrActive.stepTick){ clearInterval(hrActive.stepTick); hrActive.stepTick = null; }
+  if (hrActive && hrActive.steps){
+    state.queue.forEach(function(id){
+      var s = hrActive.steps[id];
+      if (!s) return;
+      var st = settled(id) ? (sourceArrived(id) ? "done" : "err") : "err";
+      helperDashSetStep(s, st, (st === "done") ? "готово" :
+        String((state.autos[id] || {}).msg || "помощник не дошёл").slice(0, 90));
+    });
+  }
   var fill = $("hrFill");
   if (fill) fill.style.width = "100%";
   var st = $("hrState");
   if (st) st.textContent = "готово — собираю карточки…";
-  setTimeout(hideHelperDash, 650);
+  setTimeout(hideHelperDash, 1100);
 }
 function hideHelperDash(){
   var d = $("helperRun");
-  if (d) d.hidden = true;
-  var fill = $("hrFill");
-  if (fill) fill.style.width = "0%";
+  if (!d) return;
+  if (hrActive && hrActive.stepTick){ clearInterval(hrActive.stepTick); hrActive.stepTick = null; }
+  hrActive = null;
+  d.classList.remove("open");     // панель плавно складывается
+  // полосу в ноль без анимации — когда панель уже сложилась, чтобы не «ездила»
+  setTimeout(function(){
+    var fill = $("hrFill");
+    if (!fill) return;
+    fill.style.transition = "none";
+    fill.style.width = "0%";
+    requestAnimationFrame(function(){ if (fill) fill.style.transition = ""; });
+  }, 400);
 }
 // источник текущего поиска отчитался или честно отказался
 function settled(id){
