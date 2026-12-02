@@ -134,6 +134,18 @@ async function startExe(args, setup, env){
     ok(h.ping && h.ping.fsHelper === true, "файл слушает порт и отвечает на /ping", json(h.ping));
     eq(h.ping && [h.ping.v, h.ping.browser && h.ping.browser.ok], [ver, false], "/ping: версия " + ver + ", браузер не запускался");
     ok(h.ping && /не найден браузер/.test(h.ping.browser.error || ""), "/ping объясняет, почему нет браузера");
+    // второй запуск того же файла: порт занят работающим помощником — не молчит
+    // и не воюет за порт, а просит первый показать окно и тихо уходит (код 0)
+    {
+      const second = spawnSync(exe, ["--port", String(h.port), "--no-browser", "--quiet", "--no-window",
+                                     "--data-dir", fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-sea2-"))],
+                               { encoding: "utf8", timeout: 30000 });
+      ok(second.status === 0, "второй запуск уходит тихо с кодом 0 (порт занят работающим)",
+         json({ status: second.status, err: second.error && second.error.message, out: String(second.stdout || second.stderr || "").slice(0, 200) }));
+      ok(/уже запущен/.test(String(second.stdout || "") + String(second.stderr || "")),
+         "второй запуск говорит, что помощник уже работает — окно поднимает первый");
+      ok(h.proc.exitCode === null, "первый экземпляр остался работать");
+    }
     ok((await req(h.port, "GET", "/ping", { host: "evil.example:" + h.port })).status === 403, "чужой Host → 403");
     ok((await req(h.port, "POST", "/search", { type: "application/json", body: { sid: "x", sources: [src("yandex")] } })).status === 403, "POST /search без Origin → 403");
     const s = await req(h.port, "POST", "/search", { origin: SITE, type: "application/json",
@@ -196,9 +208,9 @@ async function startExe(args, setup, env){
     const net = await FN.startFakeNet();
     const extra = [];
     if (typeof process.getuid === "function" && process.getuid() === 0) extra.push("--browser-arg", "--no-sandbox");
-    // --no-browser-update: в собранном файле автообновление включено (сборка
-    // вшита), а качать настоящий Chrome for Testing из сети смоук не должен
-    h = await startExe(["--headless", "--pause", "0", "--no-browser-update", "--browser", browser.path]
+    // свой Chrome не ставим (авто-режима нет — качать из сети смоук не должен),
+    // обход идёт выбранным вручную системным браузером
+    h = await startExe(["--headless", "--pause", "0", "--browser", browser.path]
                        .concat(net.browserArgs.flatMap((a) => ["--browser-arg", a])).concat(extra));
     try {
       ok(h.ping && h.ping.browser && h.ping.browser.ok === true, "/ping: браузер найден", json(h.ping));
@@ -231,15 +243,15 @@ async function startExe(args, setup, env){
     }
   }
 
-  console.log("настоящий обход встроенным браузером");
-  // для фейковой установки нужен браузер, в папке которого лежит exe с именем
-  // Chrome for Testing (chrome.exe на windows, chrome на остальных): по
-  // умолчанию на windows может оказаться Edge — его папка содержит msedge.exe,
-  // и установленным встроенный тогда никто не признает
-  const exeName = process.platform === "win32" ? "chrome.exe" : "chrome";
+  console.log("настоящий обход своим Chrome");
+  // для фейковой установки на windows нужна папка с chrome.exe (у Edge там
+  // msedge.exe — junction вёл бы мимо); на linux достаточно самого бинарника
+  const exeName = process.platform === "win32" ? "chrome.exe" : "google-chrome";
   const embSrc = browser
-    ? [browser.path].concat(H.browserCandidates({}).map((c) => c.path))
-        .find((p) => { try { return !!p && fs.existsSync(path.join(path.dirname(p), exeName)); } catch (e){ return false; } })
+    ? (process.platform === "win32"
+        ? [browser.path].concat(H.browserCandidates({}).map((c) => c.path))
+            .find((p) => { try { return !!p && fs.existsSync(path.join(path.dirname(p), "chrome.exe")); } catch (e){ return false; } })
+        : browser.path)
     : null;
   if (!browser || !openssl){
     const why = !browser ? "нет браузера на Chromium" : "нет openssl";
@@ -248,50 +260,47 @@ async function startExe(args, setup, env){
       console.log("  ✗ нужен браузер и openssl (FS_HELPER_REQUIRE_BROWSER=1) — " + why);
     } else { skipped++; console.log("  · пропущено: " + why); }
   } else if (!embSrc){
-    const why = "нет браузера, в папке которого лежит " + exeName + " (по умолчанию может оказаться Edge с msedge.exe)";
+    const why = "на windows нет папки с chrome.exe (браузер по умолчанию — Edge?)";
     if (process.env.FS_HELPER_REQUIRE_BROWSER === "1"){
       failed++;
-      console.log("  ✗ фейковая установка встроенного — " + why);
+      console.log("  ✗ фейковая установка своего Chrome — " + why);
     } else { skipped++; console.log("  · пропущено: " + why); }
   } else {
     const net = await FN.startFakeNet();
     const extra = [];
     if (typeof process.getuid === "function" && process.getuid() === 0) extra.push("--browser-arg", "--no-sandbox");
-    // фейковая установка встроенного браузера: настоящий бинарник лежит там,
-    // куда распаковывает Chrome for Testing, решение installed.json — как после
-    // приёмки. Без --browser: установленный встроенный — основной по умолчанию
+    // фейковая установка своего Chrome: настоящий бинарник лежит там, куда
+    // распаковывается официальный дистрибутив, решение installed.json — как
+    // после приёмочного запуска. Без --browser: установленный свой Chrome —
+    // основной по умолчанию, без FS_BROWSER в окружении — сам, без ручного
+    // выбора (ручной выбор сильнее своего Chrome)
     const embVer = "158.0.8127.88";
-    const plat = H.cftPlatform();
-    // без FS_BROWSER в окружении: встроенный должен стать основным сам, без
-    // ручного выбора — ручной выбор (--browser, FS_BROWSER) сильнее встроенного
     const envNoFs = Object.assign({}, process.env);
     delete envNoFs.FS_BROWSER;
-    h = await startExe(["--headless", "--pause", "0", "--no-browser-update"]
+    h = await startExe(["--headless", "--pause", "0"]
                        .concat(net.browserArgs.flatMap((a) => ["--browser-arg", a])).concat(extra),
                        (dir) => {
-                         const embDir = path.join(dir, "browser", embVer, "chrome-" + plat);
-                         // папку соединения не создаём: junction встаёт в новое
-                         // имя сам, а существующая пустая папка дала бы EEXIST
-                         fs.mkdirSync(path.dirname(embDir), { recursive: true });
-                         // windows: симлинк на файл без прав администратора не
-                         // создать (EPERM валит весь смоук) — ставим соединение
-                         // (junction) на настоящую папку браузера: chrome.exe
-                         // внутри настоящий, со своими библиотеками
-                         if (process.platform === "win32")
-                           fs.symlinkSync(path.dirname(embSrc), embDir, "junction");
-                         else {
-                           fs.mkdirSync(embDir, { recursive: true });
-                           fs.symlinkSync(embSrc, path.join(embDir, exeName));
+                         if (process.platform === "win32"){
+                           // junction на папку настоящего браузера: в ней лежит
+                           // chrome.exe — как в распакованном MSI (Google/Chrome/
+                           // Application); папку соединения не создаём — junction
+                           // встаёт только в новое имя, иначе EEXIST
+                           const appDir = path.join(dir, "browser", embVer, "Google", "Chrome", "Application");
+                           fs.mkdirSync(path.dirname(appDir), { recursive: true });
+                           fs.symlinkSync(path.dirname(embSrc), appDir, "junction");
+                         } else {
+                           const dst = path.join(dir, "browser", embVer, "opt", "google", "chrome", "google-chrome");
+                           fs.mkdirSync(path.dirname(dst), { recursive: true });
+                           fs.symlinkSync(embSrc, dst);
                          }
                          fs.writeFileSync(path.join(dir, "browser", "installed.json"),
-                           JSON.stringify({ current: embVer, previous: "", fails: 0, failedVersion: "",
-                                            checkedAt: Date.now(), currentAt: Date.now(), autoUpdate: true }));
+                           JSON.stringify({ current: embVer, previous: "", currentAt: Date.now() }));
                        }, envNoFs);
     try {
-      ok(h.ping && h.ping.browser && h.ping.browser.ok === true && h.ping.browser.name === "Chrome (встроенный)",
-         "/ping: установленный встроенный браузер — основной по умолчанию", json(h.ping && h.ping.browser));
-      eq(h.ping && h.ping.browsers[0] && h.ping.browsers[0].name, "Chrome (встроенный)",
-         "встроенный — первый пункт списка браузеров (системные — фолбэк)");
+      ok(h.ping && h.ping.browser && h.ping.browser.ok === true && h.ping.browser.name === "Chrome (свой)",
+         "/ping: установленный свой Chrome — основной по умолчанию", json(h.ping && h.ping.browser));
+      eq(h.ping && h.ping.browsers[0] && h.ping.browsers[0].name, "Chrome (свой)",
+         "свой Chrome — первый пункт списка браузеров (системные — фолбэк)");
       const s = await req(h.port, "POST", "/search", { origin: SITE, type: "application/json",
                                                        body: { sid: "sea-embedded", q: Q, sources: [src("yandex", "&fsn=3"), src("google", "&fsn=2")] } });
       ok(s.status === 202, "поиск принят", s.text.slice(0, 200));
@@ -300,12 +309,12 @@ async function startExe(args, setup, env){
         return r.json && r.json.finished ? r.json : null;
       }, 90000, 250);
       eq(job && job.results.map((r) => r.id + ":" + r.state), ["yandex:ok", "google:ok"],
-         "оба источника обойдены фоновыми вкладками сессии встроенного браузера", json(job && job.results.map((r) => r.id + ":" + (r.error || r.state))));
+         "оба источника обойдены фоновыми вкладками сессии своего Chrome", json(job && job.results.map((r) => r.id + ":" + (r.error || r.state))));
       ok(!!job && job.results.every((r) => r.webdriver === false),
-         "встроенный для источников выглядит как обычный браузер (webdriver = false)", json(job && job.results.map((r) => r.webdriver)));
-      ok(h.out().indexOf("встроенный") > 0, "журнал собранного файла называет сессию встроенного браузера");
+         "свой Chrome для источников выглядит как обычный браузер (webdriver = false)", json(job && job.results.map((r) => r.webdriver)));
+      ok(h.out().indexOf("Chrome (свой)") > 0, "журнал собранного файла называет сессию своего Chrome");
       const ex = await h.stop();
-      if (process.platform !== "win32") ok(ex.code === 0, "со встроенным файл останавливается по SIGTERM с кодом 0", json(ex));
+      if (process.platform !== "win32") ok(ex.code === 0, "со своим Chrome файл останавливается по SIGTERM с кодом 0", json(ex));
     } finally {
       await h.stop();
       await net.close();

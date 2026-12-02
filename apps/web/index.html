@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="you.market — честный поиск товаров: строка поиска и карточки. Выдачу приносят ваши собственные вкладки, всё считается в браузере.">
-<meta name="you-market-version" content="3.8.0">
+<meta name="you-market-version" content="3.9.0">
 <title>you.market — честный поиск товаров</title>
 <style>
 /* ============================================================================
@@ -242,6 +242,25 @@ details#hidbox > summary{cursor:pointer;color:var(--ink2);font-size:14px}
 .appj{flex:none;border:1px solid var(--line);cursor:pointer;border-radius:999px;padding:5px 12px;font-size:12.5px;
   color:var(--ink2);background:rgba(255,255,255,.75)}
 .appj:hover{filter:brightness(.97)}
+/* ---- окно установки своего Chrome (режим приложения, первого запуска) ------ */
+.installcard{width:100%;max-width:760px;margin:0 auto 12px;border:1px solid var(--line);border-radius:var(--r);
+  background:var(--card);box-shadow:var(--shadow);padding:16px 18px}
+.installcard[hidden]{display:none}
+.ic-title{font-weight:600;font-size:16px;color:var(--ink);margin-bottom:8px}
+.installcard p{margin:0 0 8px;font-size:13.5px;color:var(--ink2)}
+.ic-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:4px}
+.ic-btn{border:0;cursor:pointer;border-radius:999px;padding:8px 18px;font-size:14px;color:#fff;background:var(--btn)}
+.ic-btn:hover{filter:brightness(1.12)}
+.ic-btn:disabled{opacity:.6;cursor:default}
+.ic-note{font-size:12.5px;color:var(--ink2)}
+/* карточка браузера в настройках: обновить / удалить свой Chrome */
+.brow{display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:13.5px}
+.brow .k{color:var(--ink2)}
+.brow-btn{border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:12.5px;color:var(--ink2);
+  background:rgba(255,255,255,.75);cursor:pointer}
+.brow-btn:hover{filter:brightness(.97)}
+.brow-btn.danger{color:#8a3b3b}
+.brow-btn:disabled{opacity:.6;cursor:default}
 /* журнал помощника для отладки: панель В ПОТОКЕ (после строки поиска) —
    ничего не перекрывает и не перехватывает клики */
 .logpanel{width:100%;max-width:760px;margin:0 auto 12px;border:1px solid var(--line);border-radius:var(--r);
@@ -359,6 +378,22 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
     </div>
   </header>
 
+  <!-- окно установки своего Chrome (режим приложения, первого запуска):
+       приложение показывает его, пока браузер для поиска не установлен, —
+       кнопка скачивает официальный Chrome в папку помощника, система не трогается -->
+  <div class="installcard" id="appInstall" hidden>
+    <div class="ic-title">нужно установить браузер для поиска</div>
+    <p>Приложение обходит источники поиска в <b>собственном Chrome</b> — он живёт в папке
+       помощника, не устанавливается в систему и не трогает браузеры компьютера (включая этот).
+       После установки поиск пойдёт в нём.</p>
+    <p class="small">Официальный дистрибутив Google Chrome (~130 МБ), скачивается с dl.google.com и распаковывается
+       в папку помощника. Обновление и удаление — кнопками в настройках, ничего автоматического.</p>
+    <div class="ic-actions">
+      <button type="button" class="ic-btn" id="appInstallBtn">установить Chrome</button>
+      <span class="ic-note" id="appInstallNote" hidden></span>
+    </div>
+  </div>
+
   <!-- журнал помощника для отладки: панель В ПОТОКЕ (после строки поиска),
        ничего не перекрывает; открывает кнопка «журнал» в плашке приложения -->
   <details class="logpanel" id="logPanel" hidden>
@@ -387,7 +422,7 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
           <a id="dlHelperAndroid" href="https://github.com/judgedikirsanov-dotcom/you.market/releases/latest/download/fs-helper-android.apk" target="_blank" rel="noopener noreferrer">Android (APK)</a> —
           распакуй и запусти: откроется окно приложения с этой же страницей — можно сразу искать. Или оставь программу работать в фоне и ищи здесь, на сайте.
           <div class="small">приложение — это тот же интерфейс, что на сайте, только целиком на твоём устройстве: оно само обходит источники по одному, с паузами,
-          на компьютере — в <b>браузере на Chromium</b> (Chrome, Edge, Brave — первым найденным) с отдельным профилем; окно приложения при этом открывается в браузере
+          на компьютере — в <b>собственном Chrome в папке приложения</b> (кнопка «установить» при первом запуске, ~130 МБ; до установки — браузер на Chromium с отдельным профилем); окно приложения при этом открывается в браузере
           по умолчанию — включая Firefox. На телефоне — в WebView приложения;
           ничего нажимать не нужно. Файл без подписи — система один раз спросит, запускать ли.</div></li>
         <li><b>кнопка-закладка</b> — универсально, любой браузер, без расширений: <b>перетащи эту кнопку на панель закладок</b>
@@ -431,6 +466,11 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
         <b>«Шаттл»</b>: после «искать» открывается одна вкладка; на каждой выдаче — закладка «📨 в фильтр товаров»
         (или скрипт-мост сам), вкладка идёт к следующему источнику и после последнего закрывается. Выбранный канал
         показывается в строке статуса; запасной выбор действует с ближайшего поиска и хранится в этом браузере.</p>
+    </section>
+
+    <section class="tsec" id="browserSec" hidden>
+      <h3>браузер приложения <span class="hsum" id="browserNow"></span></h3>
+      <div class="brow" id="browserCard"></div>
     </section>
 
     <section class="tsec">
@@ -571,13 +611,13 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
 
 <div id="relayDash" role="status" aria-live="polite" hidden></div>
 
-<script src="bridge-lib.js?v=3.8.0"></script>
-<script src="filter-core.js?v=3.8.0"></script>
-<script src="core.js?v=3.8.0"></script>
-<script src="planner.js?v=3.8.0"></script>
-<script src="shuttle.js?v=3.8.0"></script>
-<script src="channels.js?v=3.8.0"></script>
-<script src="app.js?v=3.8.0"></script>
+<script src="bridge-lib.js?v=3.9.0"></script>
+<script src="filter-core.js?v=3.9.0"></script>
+<script src="core.js?v=3.9.0"></script>
+<script src="planner.js?v=3.9.0"></script>
+<script src="shuttle.js?v=3.9.0"></script>
+<script src="channels.js?v=3.9.0"></script>
+<script src="app.js?v=3.9.0"></script>
 <script>
   // ссылки на скрипт-мост: абсолютные — чтобы работали и с file://
   (function(){

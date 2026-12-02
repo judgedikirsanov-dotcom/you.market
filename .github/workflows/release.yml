@@ -111,6 +111,11 @@ jobs:
         run: node apps/helper/build.js --out helper-dist --smoke --log helper-build.log
         env:
           FS_HELPER_REQUIRE_BROWSER: ${{ matrix.require-browser }}
+      # настоящая установка своего Chrome: официальный дистрибутив dl.google.com,
+      # распаковка (Windows — msiexec /a из MSI, Linux — tar из deb) и приёмочный
+      # запуск. MSI-путь проверяется только здесь — на живой windows-машине
+      - name: Настоящая установка своего Chrome
+        run: node apps/helper/tests/install_test.js
       # причина сбоя — в аннотации (без входа в GitHub); «✗» идёт первой:
       # GitHub показывает не больше десяти аннотаций шага
       - name: Причина сбоя сборки — в аннотации

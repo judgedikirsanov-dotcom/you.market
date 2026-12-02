@@ -2379,6 +2379,7 @@ function initAppMode(){
       try { window.history.replaceState(null, "", "/"); } catch(e){}   // без «index.html» в адресе
       renderAppBar();
       appHeartbeat();
+      renderBrowserUI();
       logPanelInit();        // журнал для отладки: панель и кнопки
       logPageErrors();       // ошибки страницы — в журнал помощника
       // в приложении настраивать нечего: помощник встроен, скачиваний нет;
@@ -2497,11 +2498,14 @@ function renderAppBar(){
   var b = j.browser || {};
   var line = "приложение <b>you.market</b>" + (j.v ? " · v" + esc(j.v) : "") +
              " · всё на этом устройстве";
-  // выбор браузера для поиска: каким установленным браузером обходит помощник
-  // (список — из /ping; переключение — POST /browser на тот же адрес)
+  // обход: свой Chrome — основной и единственный (системные браузеры — фолбэк
+  // до установки); список для выбора не показываем: работаем только через него
   var list = (j.browsers || []).filter(function(x){ return x && x.name && x.path; });
   var sel = "";
-  if (list.length > 1){
+  if (list.length && list[0].embedded){
+    var ev = list[0].version ? " " + list[0].version : "";
+    sel = "<span class='appcur' title='поиск идёт в собственном Chrome в папке помощника'>обход: Chrome" + esc(String(ev)) + " (свой)</span>";
+  } else if (list.length > 1){
     sel = "<select class='appsel' id='appBrowser' title='браузер, которым приложение обходит источники поиска'>" +
       list.map(function(x){
         var cur = b && b.ok && (x.path === appBrowserPath || (!appBrowserPath && b.name === x.name));
@@ -2512,15 +2516,8 @@ function renderAppBar(){
     sel = "<span class='appcur' title='браузер, которым приложение обходит источники поиска — единственный найденный'>" +
           "обход: " + esc(list[0].name) + "</span>";
   }
-  // автообновление встроенного браузера: настройка (POST /browser-update).
-  // Прогресс скачивания сердце подставляет в ту же плашку строкой appDl
-  var upd = "";
-  if (typeof j.browserAutoUpdate === "boolean"){
-    upd = "<label class='appupd' title='скачивать и обновлять встроенный браузер Chrome автоматически (примерно раз в месяц, 205 МБ)'>" +
-          "<input type='checkbox' id='appUpd'" + (j.browserAutoUpdate ? " checked" : "") + "><i>обновлять браузер</i></label>";
-  }
   bar.innerHTML = "<span>" + line + "</span>" +
-    "<span class='appdl' id='appDl' hidden></span>" + sel + upd +
+    "<span class='appdl' id='appDl' hidden></span>" + sel +
     "<button type='button' class='appj' id='appLog' title='журнал помощника — для отладки: скопировать или скачать'>журнал</button>" +
     "<button type='button' class='appx' id='appExit'>закрыть</button>";
   bar.hidden = false;
@@ -2528,19 +2525,6 @@ function renderAppBar(){
   if (ex) ex.addEventListener("click", appShutdown);
   var jb = $("appLog");
   if (jb) jb.addEventListener("click", logPanelToggle);
-  var ud = $("appUpd");
-  if (ud) ud.addEventListener("change", function(){
-    var on = !!ud.checked;
-    try {
-      fetch("/browser-update", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ auto: on }) })
-        .then(function(r){ return r.ok ? r.json() : null; })
-        .then(function(j2){
-          if (j2 && typeof j2.browserAutoUpdate === "boolean")
-            addLog("автообновление встроенного браузера — " + (j2.browserAutoUpdate ? "включено" : "выключено"));
-          else addLog("не удалось изменить настройку обновления браузера", "warn");
-        }, function(){ addLog("не удалось изменить настройку обновления браузера", "warn"); });
-    } catch(e){}
-  });
   var bs = $("appBrowser");
   if (bs) bs.addEventListener("change", function(){
     var p = bs.value;
@@ -2558,6 +2542,118 @@ function renderAppBar(){
   });
 }
 var appBrowserPath = "";   // выбранный в приложении браузер (путь; '' — как в помощнике)
+
+// ---- свой Chrome: окно установки первого запуска и карточка в настройках ------------
+// Состояние — из /ping: browserEnv (поддержка и папка), browserInstall (ход
+// установки), browsers[0].embedded (установлен и основной). Обновление и
+// удаление — только кнопками, автоматически ничего не скачивается
+function browserInstallText(d){
+  if (!d) return "";
+  if (d.phase === "download")
+    return "качаю Chrome" + (d.percent != null ? ": " + d.percent + " %" : "") +
+           " (" + Math.round((d.received || 0) / 1048576) + " из " + Math.round((d.total || 0) / 1048576) + " МБ)";
+  if (d.phase === "unpack") return "распаковываю дистрибутив…";
+  if (d.phase === "verify") return "проверяю приёмочным запуском…";
+  if (d.phase === "error") return "не получилось: " + (d.error || "ошибка");
+  if (d.phase === "done") return "готово";
+  return "";
+}
+function browserInstallStart(){
+  try {
+    fetch("/browser/install", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+      .then(function(r){ return r.ok ? r.json() : null; }, function(){ return null; })
+      .then(function(j2){
+        if (j2 && j2.installing) addLog("устанавливаю свой Chrome — прогресс покажется здесь");
+        else if (j2 && j2.error) addLog("установка: " + esc(String(j2.error)), "warn");
+      });
+    renderBrowserUI();
+  } catch(e){}
+}
+// перерисовать карточки можно и сразу после действий — не ждём сердца
+function pingApp(){
+  fetch("/ping?ui=1", { cache: "no-store" }).then(function(r){
+    return r.ok ? r.json() : null;
+  }, function(){ return null; }).then(function(j){
+    if (j && j.fsHelper){
+      state.appInfo = j;
+      renderAppBar();
+      renderBrowserUI();
+    }
+  });
+}
+function renderBrowserUI(j2){
+  var j = j2 || state.appInfo || {};
+  var d = j.browserInstall || null;
+  var installed = !!(j.browsers && j.browsers[0] && j.browsers[0].embedded);
+  var supported = !!(j.browserEnv && j.browserEnv.supported);
+  var busy = !!(d && d.phase && d.phase !== "done" && d.phase !== "error");
+  // перерисовка только по изменению состояния — кнопки не дёргаются под курсором
+  var sig = [state.appMode ? 1 : 0, supported ? 1 : 0, installed ? 1 : 0, busy ? 1 : 0,
+             d && d.phase, d && d.percent, installed ? j.browsers[0].version : ""].join("|");
+  if (sig === state.browserSig) return;
+  state.browserSig = sig;
+  // окно установки первого запуска: пока своего Chrome нет
+  var card = $("appInstall");
+  if (card){
+    var need = state.appMode && supported && !installed;
+    card.hidden = !need;
+    var btn = $("appInstallBtn");
+    var note = $("appInstallNote");
+    if (need && btn){
+      btn.disabled = busy;
+      btn.textContent = busy ? "устанавливаю…" : "установить Chrome";
+      if (btn.getAttribute("data-bound") !== "1"){
+        btn.setAttribute("data-bound", "1");
+        btn.addEventListener("click", function(){ if (!btn.disabled) browserInstallStart(); });
+      }
+      if (note){ note.hidden = !busy; if (busy) note.textContent = browserInstallText(d); }
+    }
+  }
+  // карточка в настройках
+  var sec = $("browserSec");
+  if (!sec) return;
+  var box = $("browserCard");
+  if (!state.appMode || !supported){
+    sec.hidden = true;
+    return;
+  }
+  sec.hidden = false;
+  var now = $("browserNow");
+  if (now) now.textContent = installed ? "свой Chrome" : "не установлен";
+  var html = "";
+  if (installed){
+    var v = j.browsers[0].version ? " " + j.browsers[0].version : "";
+    html = "<span class='k'>свой Chrome" + esc(String(v)) + " — в папке помощника, системные браузеры не трогаются</span>" +
+           "<button type='button' class='brow-btn' id='browUpd'" + (busy ? " disabled" : "") + ">обновить</button>" +
+           "<button type='button' class='brow-btn danger' id='browDel'" + (busy ? " disabled" : "") + ">удалить</button>";
+  } else {
+    html = "<span class='k'>пока источники обходит системный браузер — поставьте свой Chrome в папку помощника</span>" +
+           "<button type='button' class='brow-btn' id='browUpd'" + (busy ? " disabled" : "") + ">установить Chrome</button>";
+  }
+  if (busy) html += "<span class='k'>" + esc(browserInstallText(d)) + "</span>";
+  else if (d && d.phase === "error")
+    html += "<span class='k' style='color:#8a3b3b'>" + esc(String(d.error || "ошибка установки")) + "</span>";
+  box.innerHTML = html;
+  var up = $("browUpd");
+  if (up) up.addEventListener("click", function(){ if (!up.disabled) browserInstallStart(); });
+  var del = $("browDel");
+  if (del) del.addEventListener("click", function(){
+    if (del.disabled) return;
+    if (!window.confirm("Удалить свой Chrome из папки помощника? Поиск вернётся к системному браузеру.")) return;
+    del.disabled = true; del.textContent = "удаляю…";
+    try {
+      fetch("/browser/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+        .then(function(r){ return r.ok ? r.json() : null; }, function(){ return null; })
+        .then(function(j3){
+          if (j3 && j3.removed)
+            addLog("свой Chrome удалён — обход вернулся на " + (j3.browser ? j3.browser.name : "системные браузеры"));
+          else addLog("не удалось удалить свой Chrome", "warn");
+          state.browserSig = "";
+          pingApp();
+        });
+    } catch(e){}
+  });
+}
 function appShutdown(){
   var ex = $("appExit");
   if (ex){ ex.disabled = true; ex.textContent = "останавливаю…"; }
@@ -2581,24 +2677,28 @@ function appHeartbeat(){
         addLog("вышла версия приложения " + esc(j.update.version) + " — скачать: " +
                esc(j.update.url || "страница выпусков"), "warn");
       }
-      // встроенный браузер: прогресс скачивания — строкой в плашке; закончилось —
-      // строка уходит, а в журнал идёт короткая отметка (подробности — кнопка «журнал»)
+      // свой Chrome: ход установки — строкой в плашке и в карточке настроек;
+      // закончилось — короткая отметка в журнал. Ничего автоматического:
+      // скачивание запускает только кнопка
       var dl = $("appDl");
       if (dl){
-        var d = j.browserDownload;
-        if (d && d.total){
+        var d = j.browserInstall;
+        if (d && d.phase && d.phase !== "done" && d.phase !== "error"){
           dl.hidden = false;
-          state.dlVersion = d.version;
-          dl.textContent = "качаю браузер " + esc(d.version) + ": " + (d.percent != null ? d.percent + " %" : "") +
-                           " (" + Math.round(d.received / 1048576) + " из " + Math.round(d.total / 1048576) + " МБ)";
+          dl.textContent = browserInstallText(d);
         } else {
-          if (!dl.hidden && state.dlVersion){
-            addLog("встроенный браузер " + esc(state.dlVersion) + " скачан — подробности в журнале");
-            state.dlVersion = "";
+          if (!dl.hidden && state.dlPhase && state.dlPhase !== "done"){
+            addLog(d && d.phase === "error"
+                   ? "установка своего Chrome не удалась (" + esc(String(d.error || "ошибка")) + ")"
+                   : "свой Chrome готов — поиск идёт в нём");
           }
+          state.dlPhase = "";
           dl.hidden = true;
         }
+        if (d && d.phase) state.dlPhase = d.phase;
       }
+      // состояние карточек браузера — по свежему /ping
+      renderBrowserUI(j);
     });
   }, APP_HB_MS);
 }

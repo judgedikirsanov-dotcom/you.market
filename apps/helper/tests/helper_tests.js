@@ -12,15 +12,15 @@
 //      отвечает поддельная сеть fake_net.js (имена источников → 127.0.0.1 через
 //      --host-resolver-rules). Пропускается, если нет браузера или openssl;
 //      FS_HELPER_REQUIRE_BROWSER=1 превращает пропуск в провал (CI);
-//      здесь же — приёмочный запуск версии встроенного браузера и e2e
-//      встроенного (Chrome for Testing): обход вкладками сессии без окна,
+//      здесь же — приёмочный запуск версии своего Chrome и e2e
+//      своего Chrome: обход вкладками сессии без окна,
 //      переключение embedded ↔ системный, окно --app на настоящем экране
 //      (Xvfb), смерть окна в середине поиска доходит источники;
 //   4. проверка обновления по манифесту latest.json;
-//   5. окружение встроенного браузера (Chrome for Testing): манифест и архив
+//   5. окружение своего Chrome (официальный MSI/deb): установка, обновление,
 //      отвечает локальный сервер — версии, приёмочный запуск, откат, сбои
 //      скачивания; автообновление — первый запуск скачивает сразу, недельная
-//      каденция, 28 дней, подмена при следующем запуске, --no-browser-update
+//      удаление — кнопками из приложения, автоматически ничего
 //      и настройка в приложении; всё офлайн, сети нет.
 //
 //   node apps/helper/tests/helper_tests.js  → «ВСЕ ТЕСТЫ ПОМОЩНИКА ЗЕЛЁНЫЕ»
@@ -33,7 +33,6 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 const vm = require("vm");
-const zlib = require("zlib");
 const { Readable } = require("stream");
 const { spawn, spawnSync } = require("child_process");
 const H = require("../helper.js");
@@ -107,65 +106,65 @@ function req(port, method, p, o){
 const json = (obj) => JSON.stringify(obj);
 const src = (id, extra) => ({ id: id, url: FS.buildEngineUrl(id, Q) + (extra || "") });
 
-// собрать zip в тесте: собственный писатель архива (и для честных фикстур, и
-// для вредоносных — порченая сумма, путь наружу); методы — deflate и хранение,
-// имена utf-8, права unix. badCrc — намеренно неверная контрольная сумма
-function makeZip(entries, o){
+// собрать фейковый deb в тесте: ar-контейнер, внутри data.tar.gz (системный
+// tar) с google-chrome, который честно отвечает --version. Для вредоносных
+// случаев — badAr (не ar), без data.tar, кривое оглавление
+function makeDeb(version, o){
   o = o || {};
-  const chunks = [], central = [];
-  let off = 0;
-  for (const e of entries){
-    const nameBuf = Buffer.from(e.name, "utf8");
-    const data = e.dir ? Buffer.alloc(0) : Buffer.isBuffer(e.data) ? e.data : Buffer.from(String(e.data), "utf8");
-    const method = e.dir || e.method === "store" ? 0 : 8;
-    const packed = method === 0 ? data : zlib.deflateRawSync(data);
-    const crc = (H.zipCrc32(data) + (o.badCrc ? 1 : 0)) >>> 0;
-    const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0);
-    local.writeUInt16LE(20, 4);                     // минимальная версия для чтения
-    local.writeUInt16LE(0x800, 6);                   // имя в utf-8
-    local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(crc, 14);
-    local.writeUInt32LE(packed.length, 18);
-    local.writeUInt32LE(data.length, 22);
-    local.writeUInt16LE(nameBuf.length, 26);
-    chunks.push(local, nameBuf, packed);
-    const c = Buffer.alloc(46);
-    c.writeUInt32LE(0x02014b50, 0);
-    c.writeUInt16LE(0x031e, 4);                      // сделан в unix — права значимы
-    c.writeUInt16LE(20, 6);
-    c.writeUInt16LE(0x800, 8);
-    c.writeUInt16LE(method, 10);
-    c.writeUInt32LE(crc, 16);
-    c.writeUInt32LE(packed.length, 20);
-    c.writeUInt32LE(data.length, 24);
-    c.writeUInt16LE(nameBuf.length, 28);
-    c.writeUInt32LE(((e.mode != null ? e.mode : 0o644) | (e.dir ? 0x10 : 0)) << 16, 38);
-    c.writeUInt32LE(off, 42);
-    central.push(Buffer.concat([c, nameBuf]));
-    off += 30 + nameBuf.length + packed.length;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-deb-"));
+  const chromeDir = path.join(root, "opt", "google", "chrome");
+  fs.mkdirSync(chromeDir, { recursive: true });
+  const fakeChrome = "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo 'Google Chrome " + version + "' && exit 0\nexit 0\n";
+  fs.writeFileSync(path.join(chromeDir, "google-chrome"), fakeChrome, { mode: 0o755 });
+  const tarPath = path.join(root, "data.tar.gz");
+  const t = spawnSync("tar", ["-czf", tarPath, "-C", root, "opt"], { timeout: 60000 });
+  if (t.error || t.status !== 0) throw new Error("не собрался фейковый deb: tar — " + (t.error ? t.error.message : t.status));
+  const names = o.noData ? ["debian-binary", "control.tar.gz"] : ["debian-binary", "control.tar.gz", "data.tar.gz"];
+  const parts = [Buffer.from("!<arch>\n")];
+  const entry = (name, data) => {
+    const h = Buffer.alloc(60);
+    h.write(name.padEnd(16).slice(0, 16), 0, "utf8");
+    h.write("0".padStart(10), 16);                       // mtime
+    h.write("0".padStart(6), 26);                          // uid
+    h.write("0".padStart(6), 32);                          // gid
+    h.write("100644".padStart(8), 38);                     // mode
+    h.write(String(data.length).padStart(10), 46);         // размер
+    h.write("`\n", 58);                                    // признак ar
+    return Buffer.concat([h, data, data.length % 2 ? Buffer.from("\n") : Buffer.alloc(0)]);
+  };
+  parts.push(entry("debian-binary", Buffer.from("2.0\n")));
+  parts.push(entry("control.tar.gz", Buffer.alloc(0)));
+  if (!o.noData) parts.push(entry("data.tar.gz", fs.readFileSync(tarPath)));
+  fs.rmSync(root, { recursive: true, force: true });
+  if (o.badAr) return Buffer.concat([Buffer.from("это не ar-архив"), parts[1] || Buffer.alloc(0)]);
+  if (o.brokenSize){
+    const h = Buffer.alloc(60);
+    h.write("data.tar.gz".padEnd(16).slice(0, 16), 0);
+    h.write(String(999999).padStart(10), 46);            // обещаем больше, чем есть в файле
+    h.write("`\n", 58);
+    return Buffer.concat([Buffer.from("!<arch>\n"), h, Buffer.from("abcd")]);
   }
-  const cd = Buffer.concat(central);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(central.length, 8);
-  eocd.writeUInt16LE(central.length, 10);
-  eocd.writeUInt32LE(cd.length, 12);
-  eocd.writeUInt32LE(off, 16);                       // оглавление — сразу за данными
-  return Buffer.concat(chunks.concat([cd, eocd]));
+  return Buffer.concat(parts);
 }
 
-// фейковая установка встроенного браузера для e2e: настоящий бинарник лежит
-// там, куда распаковывает Chrome for Testing, installed.json — как после
+// фейковая установка своего Chrome для e2e: настоящий бинарник лежит там, куда
+// распаковывается официальный дистрибутив, installed.json — как после
 // приёмки. Возвращает номер версии
 function fakeEmbeddedInstall(dir, exe){
   const ver = "158.0.8127.88";
-  const plat = H.cftPlatform();
-  const rel = path.join("chrome-" + plat, process.platform === "win32" ? "chrome.exe" : "chrome");
-  fs.mkdirSync(path.dirname(path.join(dir, "browser", ver, rel)), { recursive: true });
-  fs.symlinkSync(exe, path.join(dir, "browser", ver, rel));
+  if (process.platform === "win32"){
+    // junction на папку настоящего браузера: в ней лежит chrome.exe — так же,
+    // как после распаковки MSI (msiexec /a кладёт Google/Chrome/Application)
+    const appDir = path.join(dir, "browser", ver, "Google", "Chrome", "Application");
+    fs.mkdirSync(path.dirname(appDir), { recursive: true });
+    fs.symlinkSync(path.dirname(exe), appDir, "junction");
+  } else {
+    const dst = path.join(dir, "browser", ver, "opt", "google", "chrome", "google-chrome");
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.symlinkSync(exe, dst);
+  }
   fs.writeFileSync(path.join(dir, "browser", "installed.json"),
-                   JSON.stringify({ current: ver, previous: "", fails: 0, failedVersion: "" }));
+                   JSON.stringify({ current: ver, previous: "", currentAt: Date.now() }));
   return ver;
 }
 
@@ -213,19 +212,19 @@ console.log("аргументы командной строки");
   withEnv(NOENV, () => {
     eq(H.parseArgs([]), { port: 8765, host: "127.0.0.1", origins: [], browser: null, browserArgs: [], headless: null,
                           dataDir: null, pause: 1500, quiet: false, noBrowser: false, noUpdate: false,
-                          noBrowserUpdate: false, noWindow: false, version: false, help: false },
+                          noWindow: false, version: false, help: false },
        "без аргументов — значения по умолчанию");
     eq(H.parseArgs(["--port", "8766", "--origin", "http://127.0.0.1:8000", "--origin", "https://site.example", "--pause", "0",
                     "--headless", "--quiet", "--no-update", "--no-browser", "--no-window", "--browser", "/x/chrome", "--browser-arg", "--a=1",
                     "--browser-arg", "--b", "--data-dir", "/tmp/dd"]),
        { port: 8766, host: "127.0.0.1", origins: ["http://127.0.0.1:8000", "https://site.example"], browser: "/x/chrome",
          browserArgs: ["--a=1", "--b"], headless: true, dataDir: "/tmp/dd", pause: 0, quiet: true, noBrowser: true,
-         noUpdate: true, noBrowserUpdate: false, noWindow: true, version: false, help: false },
+         noUpdate: true, noWindow: true, version: false, help: false },
        "все ключи разбираются");
-    ok(H.parseArgs(["--no-browser-update"]).noBrowserUpdate === true, "--no-browser-update отключает обновление встроенного браузера");
     eq(H.parseArgs(["--headed", "--host", "localhost"]).headless, false, "--headed выключает безоконный режим");
     eq(H.parseArgs(["--host", "localhost"]).host, "localhost", "--host localhost разрешён");
     throws(() => H.parseArgs(["--port", "0"]), "--port 0 — ошибка (фиксированный порт обязателен)");
+    throws(() => H.parseArgs(["--no-browser-update"]), "--no-browser-update больше не нужен (авто-режима нет) — неизвестный ключ");
     throws(() => H.parseArgs(["--port", "abc"]), "--port abc — ошибка");
     throws(() => H.parseArgs(["--pause", "70000"]), "--pause 70000 — ошибка");
     throws(() => H.parseArgs(["--origin", "https://site.example/path"]), "--origin с путём — ошибка");
@@ -280,7 +279,7 @@ console.log("аргументы запуска браузера");
   ok(H.browserArgs({ port: 9333, profile: "/p" }).indexOf("--no-sandbox") < 0, "--no-sandbox ставится только для root");
   ok(H.browserArgs({ port: 9333, profile: "/p", darwin: true }).indexOf("--use-mock-keychain") > 0, "macOS → --use-mock-keychain: ключ печенок в профиле, а не в связке ключей пользователя");
   ok(base.indexOf("--use-mock-keychain") < 0, "--use-mock-keychain ставится только на macOS");
-  // окно приложения --app встроенного браузера: вместо пустой вкладки — адрес
+  // окно приложения --app своего Chrome: вместо пустой вкладки — адрес
   // приложения (с --app пустая вкладка открывалась бы второй в том же окне)
   const app = H.browserArgs({ port: 9333, profile: "/p", app: "http://127.0.0.1:8765/", extra: ["--x=1"] });
   eq(app.slice(-2), ["--x=1", "--app=http://127.0.0.1:8765/"], "окно --app: адрес приложения последним, after:blank нет");
@@ -340,59 +339,41 @@ console.log("таблица источников");
   ok(unknown.length === 0, "все хосты поддельной сети — известные помощнику источники", unknown.join(", "));
 })();
 
-console.log("встроенный браузер: платформы и адреса");
+console.log("свой Chrome: платформы и адреса");
 (function(){
-  eq([H.cftPlatform("win32", "x64"), H.cftPlatform("darwin", "arm64"), H.cftPlatform("darwin", "x64"), H.cftPlatform("linux", "x64")],
-     ["win64", "mac-arm64", "mac-x64", "linux64"], "платформа Chrome for Testing — по системе");
-  eq([H.cftPlatform("linux", "arm64"), H.cftPlatform("win32", "ia32"), H.cftPlatform("sunos", "x64")],
-     [null, null, null], "сборки нет — null: помощник остаётся на системном Chromium");
-  eq(H.cftArchiveUrl("158.0.8127.88", "win64"),
-     "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/win64/chrome-win64.zip",
-     "адрес архива детерминирован — собирается сам, а не берётся из манифеста");
-  throws(() => H.cftArchiveUrl("158.0.8127.88/..", "win64"), "версия с путём — ошибка (в адрес её не подставить)");
-  throws(() => H.cftArchiveUrl("stable", "win64"), "версия не из четырёх чисел — ошибка");
-  throws(() => H.cftArchiveUrl("158.0.8127.88", "win32-x86"), "неизвестная платформа — ошибка");
-  ok(/^https:\/\/googlechromelabs\.github\.io\//.test(H.CFT_MANIFEST_URL) &&
-     /^https:\/\/storage\.googleapis\.com\//.test(H.CFT_DOWNLOAD_BASE),
-     "эндпоинты встроенного браузера — только официальные Google");
+  eq([H.chromePlatform("win32", "x64"), H.chromePlatform("linux", "x64")],
+     ["win64", "linux64"], "платформа дистрибутива — по системе");
+  eq([H.chromePlatform("darwin", "arm64"), H.chromePlatform("darwin", "x64"),
+      H.chromePlatform("linux", "arm64"), H.chromePlatform("win32", "ia32"), H.chromePlatform("sunos", "x64")],
+     [null, null, null, null, null], "своего Chrome нет — помощник остаётся на системных браузерах");
+  eq(H.chromePackageUrl("win64"), "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi",
+     "адрес MSI — официальный dl.google.com, детерминированный");
+  eq(H.chromePackageUrl("linux64"), "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb",
+     "адрес deb — официальный dl.google.com");
+  eq([H.chromePackageUrl("win64", "http://127.0.0.1:1"), H.chromePackageUrl("linux64", "http://127.0.0.1:1")],
+     ["http://127.0.0.1:1/chrome.msi", "http://127.0.0.1:1/chrome.deb"],
+     "база адреса подменяется (тесты)");
+  throws(() => H.chromePackageUrl("sunos-x64"), "неизвестная платформа — ошибка");
 })();
 
-console.log("встроенный браузер: распаковка zip без зависимостей");
+console.log("свой Chrome: разбор deb (ar-контейнер)");
 (function(){
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-zip-"));
-  try {
-    const zip = makeZip([
-      { name: "./", dir: true },                                   // безвредная запись корня
-      { name: "chrome-win64/", dir: true, mode: 0o755 },
-      { name: "chrome-win64/chrome.exe", data: "MZ браузер", mode: 0o755 },
-      { name: "chrome-win64/языки/ru.pak", data: "привет" },      // utf-8 и вложенная папка
-      { name: "chrome-win64/README", data: "текст".repeat(200), method: "store" },
-      { name: "chrome-win64/locales/", dir: true, mode: 0o755 },
-      { name: "chrome-win64/locales/en.pak", data: "hello" },
-    ]);
-    const out = path.join(dir, "a");
-    const r = H.unzipSync(zip, out);
-    eq([r.files, r.dirs], [4, 2], "файлы и папки распакованы, каждая запись на месте (запись «./» — безвредна)");
-    eq(fs.readFileSync(path.join(out, "chrome-win64/языки/ru.pak"), "utf8"), "привет", "имя в utf-8 — файл по своему имени");
-    eq(fs.readFileSync(path.join(out, "chrome-win64/README"), "utf8"), "текст".repeat(200), "запись без сжатия — как есть");
-    ok(!!(fs.statSync(path.join(out, "chrome-win64/chrome.exe")).mode & 0o111),
-       "права unix доехали: бинарник исполняемый (" + (fs.statSync(path.join(out, "chrome-win64/chrome.exe")).mode & 0o777).toString(8) + ")");
-    // порченая контрольная сумма — файл не распаковывается и не остаётся
-    const bad = makeZip([{ name: "a.txt", data: "данные" }], { badCrc: true });
-    throws(() => H.unzipSync(bad, path.join(dir, "b")), "порченая контрольная сумма — ошибка");
-    ok(!fs.existsSync(path.join(dir, "b", "a.txt")), "файл с порченой суммой на диске не остаётся");
-    // пути наружу и записи через ссылки — не распаковываем
-    throws(() => H.unzipSync(makeZip([{ name: "../снаружи.txt", data: "x" }]), path.join(dir, "c")), "«..» в имени — ошибка (zip-slip)");
-    throws(() => H.unzipSync(makeZip([{ name: "C:/зло.txt", data: "x" }]), path.join(dir, "c")), "диск Windows в имени — ошибка");
-    throws(() => H.unzipSync(makeZip([{ name: "/etc/зло", data: "x" }]), path.join(dir, "c")), "абсолютный путь — ошибка");
-    throws(() => H.unzipSync(makeZip([{ name: "a", data: "/etc", mode: 0o120777 }, { name: "a/зло", data: "x" }]),
-                            path.join(dir, "d")), "запись через ссылку мимо папки — ошибка");
-    // битые архивы и лимиты
-    throws(() => H.unzipSync(Buffer.from("это не zip, хотя и длинная строка"), path.join(dir, "e")), "не zip — понятная ошибка");
-    throws(() => H.unzipSync(zip.subarray(0, zip.length - 10), path.join(dir, "e")), "обрубок без конца оглавления — ошибка");
-    throws(() => H.unzipSync(zip, path.join(dir, "f"), { maxEntries: 2 }), "лимит записей — ошибка");
-    throws(() => H.unzipSync(zip, path.join(dir, "f"), { maxTotal: 10 }), "лимит объёма (zip-бомба) — ошибка");
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  const good = makeDeb("123.0.4.5");
+  const entry = H.debDataTar(good);
+  ok(entry && entry.name === "data.tar.gz" && entry.size > 100, "честный deb: data.tar.gz найден (" + (entry && entry.name) + ")");
+  const said = (fn) => { try { return { v: fn() }; } catch (e){ return { e: e.message }; } };
+  const badAr = said(() => H.debDataTar(makeDeb("1.1.1.1", { badAr: true })));
+  ok(/не ar-архив/.test(badAr.e || ""), "не ar-архив — понятная ошибка", json(badAr));
+  const noData = said(() => H.debDataTar(makeDeb("1.1.1.1", { noData: true })));
+  ok(!noData.e && !noData.v, "deb без data.tar — ничего не найдено", json(noData));
+  const broken = said(() => H.debDataTar(makeDeb("1.1.1.1", { brokenSize: true })));
+  ok(broken.e && /повреждён|не сходится/.test(broken.e), "кривое оглавление (размер за пределами файла) — понятная ошибка", json(broken));
+  // xz-приоритет: если вдруг найдётся и .xz, и .gz — берём xz (как в настоящем deb)
+  const withXz = Buffer.concat([
+    Buffer.from("!<arch>\n"),
+    (() => { const b = Buffer.alloc(60); b.write("data.tar.xz".padEnd(16).slice(0, 16), 0); b.write(String(4).padStart(10), 46); b.write("`\n", 58); return Buffer.concat([b, Buffer.from("abcd")]); })(),
+  ]);
+  eq(H.debDataTar(withXz) && H.debDataTar(withXz).name, "data.tar.xz", "data.tar.xz распознаётся");
 })();
 
 // ---- 2. HTTP API без браузера ------------------------------------------------------
@@ -562,7 +543,7 @@ async function browserTests(){
       fs.rmSync(warmDir, { recursive: true, force: true });
     }
 
-    // приёмочный запуск версии встроенного браузера: настоящий браузер
+    // приёмочный запуск версии своего Chrome: настоящий браузер
     // поднимается без окна и закрывается; не-браузер — честный false без падения
     console.log("приёмочный запуск");
     ok(await H.probeBrowser(browser.path, { log: function(){} }) === true,
@@ -572,14 +553,14 @@ async function browserTests(){
     ok(await H.probeBrowser(notBrowser, { startMs: 1500, log: function(){} }) === false,
        "приёмочный запуск не-браузера — false, без падения");
 
-    // ---- встроенный браузер (Chrome for Testing): e2e на поддельной сети ----
+    // ---- свой Chrome: e2e на поддельной сети ----
     // Фейковая установка: настоящий бинарник лежит по пути Chrome for Testing,
     // installed.json — как после приёмки. Помощник обязан взять его сам:
     // embedded по умолчанию, системные — фолбэк и ручной выбор
-    console.log("встроенный браузер: обход без окна");
-    const embPlat = H.cftPlatform();
+    console.log("свой Chrome: обход без окна");
+    const embPlat = H.chromePlatform();
     if (!embPlat){
-      console.log("  — ПРОПУЩЕНО встроенный e2e: для этой системы нет сборки Chrome for Testing");
+      console.log("  — ПРОПУЩЕНО e2e своего Chrome: для этой системы дистрибутива нет");
       skipped++;
     } else {
       const embDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-emb-"));
@@ -590,11 +571,11 @@ async function browserTests(){
       try {
         const pe = he.ping();
         eq([pe.browser.name, pe.browser.version, pe.browsers[0].name],
-           ["Chrome (встроенный)", embVer, "Chrome (встроенный)"],
-           "встроенный установлен — он основной и первый в списке /ping");
+           ["Chrome (свой)", embVer, "Chrome (свой)"],
+           "свой Chrome установлен — он основной и первый в списке /ping");
         ok(pe.browsers.length > 1 && pe.browsers.slice(1).some((x) => x.path === browser.path),
            "системные браузеры остались в списке — фолбэк и ручной выбор");
-        eq(he.profileDir, path.join(embDir, "browser-profile"), "профиль сессии встроенного — в папке данных");
+        eq(he.profileDir, path.join(embDir, "browser-profile"), "профиль сессии своего Chrome — в папке данных");
         const post = (p, body) => req(he.port, "POST", p, { origin: H.SITE_ORIGIN, type: "application/json", body: body });
         const search = (sid, sources) => post("/search", { sid: sid, q: Q, sources: sources });
 
@@ -610,7 +591,7 @@ async function browserTests(){
            "сессия: фиксированный порт отладки, без флагов автоматизации");
         const pid1 = live1 ? live1.proc.pid : null;
         await j1.done_promise;
-        eq(j1.done, 2, "встроенный: оба источника отвечают (вкладки сессии)", json(j1.results.map((r) => r.state)));
+        eq(j1.done, 2, "свой Chrome: оба источника отвечают (вкладки сессии)", json(j1.results.map((r) => r.state)));
 
         // второй поиск — тот же процесс: между поисками ничего не перезапускается
         await search("emb2", [src("yandex", "&fsn=3"), src("google")]);
@@ -622,7 +603,7 @@ async function browserTests(){
         const embLog = fs.readFileSync(path.join(embDir, "helper.log"), "utf8");
         eq((embLog.match(/запускаю браузер/g) || []).length, 1, "журнал: на два поиска — ровно один запуск браузера");
         ok(embLog.indexOf("navigator.webdriver = false") >= 0,
-           "встроенный для сайтов — обычный браузер (webdriver = false)");
+           "свой Chrome для сайтов — обычный браузер (webdriver = false)");
 
         // смерть сессии в середине поиска: перезапуск без окна, источники доходим
         await search("emb3", [src("yandex", "&fsslow=2500"), src("ozon"), src("google")]);
@@ -645,7 +626,7 @@ async function browserTests(){
         const pidA = live4 ? live4.proc.pid : null;
         await sleep(400);
         const c4 = await post("/cancel", { sid: "emb4" });
-        eq([c4.status, c4.json && c4.json.cancelled], [200, true], "отмена поиска во встроенном принята");
+        eq([c4.status, c4.json && c4.json.cancelled], [200, true], "отмена поиска в своём Chrome принята");
         await j4.done_promise;
         ok(j4.cancelled && j4.results.some((r) => r.error === "отменено"), "источники отменённого поиска — «отменено»");
         await search("emb5", [src("yandex", "&fsn=3")]);
@@ -655,7 +636,7 @@ async function browserTests(){
         await j5.done_promise;
         eq(j5.done, 1, "после отмены поиск работает — сессия цела");
 
-        // переключение в приложении: системный ← и обратно на встроенный
+        // переключение в приложении: системный ← и обратно на свой Chrome
         const sw = await post("/browser", { path: browser.path });
         eq([sw.status, sw.json && sw.json.browser && sw.json.browser.ok], [200, true], "POST /browser: выбран системный");
         ok(he.browser && he.browser.path === browser.path && !he.browser.embedded, "помощник переключился на системный");
@@ -663,13 +644,13 @@ async function browserTests(){
         const j6 = he.jobs.get("emb6");
         await j6.done_promise;
         eq(j6.done, 1, "поиск системным браузером работает (фолбэк на месте)");
-        const back = await post("/browser", { name: "Chrome (встроенный)" });
-        eq([back.status, back.json && back.json.browser && back.json.browser.ok], [200, true], "POST /browser: обратно на встроенный");
-        ok(he.browser && he.browser.embedded && he.browser.version === embVer, "помощник снова на встроенном");
+        const back = await post("/browser", { name: "Chrome (свой)" });
+        eq([back.status, back.json && back.json.browser && back.json.browser.ok], [200, true], "POST /browser: обратно на свой Chrome");
+        ok(he.browser && he.browser.embedded && he.browser.version === embVer, "помощник снова на своём Chrome");
         await search("emb7", [src("yandex", "&fsn=3")]);
         const j7 = he.jobs.get("emb7");
         await j7.done_promise;
-        eq(j7.done, 1, "поиск встроенным после переключений работает");
+        eq(j7.done, 1, "поиск своим Chrome после переключений работает");
         await he.stop();
         // главные процессы браузера с профилем папки данных: осиротевших быть
         // не должно (дети убитого тестом процесса замечают смерть родителя
@@ -681,7 +662,7 @@ async function browserTests(){
                     return /^\d+$/.test(d) && cl.indexOf(embDir) >= 0 && cl.indexOf("--type=") < 0; }
               catch (e){ return false; } })
           : [];
-        eq(left.length, 0, "остановка помощника закрыла сессию встроенного (осиротевших процессов нет)", json(left.slice(0, 5)));
+        eq(left.length, 0, "остановка помощника закрыла сессию своего Chrome (осиротевших процессов нет)", json(left.slice(0, 5)));
       } finally {
         try { await he.stop(); } catch (e){}
         fs.rmSync(embDir, { recursive: true, force: true });
@@ -848,15 +829,15 @@ async function browserTests(){
     eq(Array.from(h.jobs.keys()), ["replaceB", "neterr", "killed", "afterkill"], "помощник помнит только последние 4 поиска");
     eq((await req(h.port, "GET", "/job/job1", { origin: H.SITE_ORIGIN })).status, 404, "первый поиск уже забыт");
 
-    // ---- окно --app встроенного браузера на настоящем экране (Xvfb) ----
+    // ---- окно --app своего Chrome на настоящем экране (Xvfb) ----
     // Вся сессия в одном процессе: окно --app открывает сам помощник, сердце
     // окна дышит настоящей страницей приложения, обход идёт фоновыми вкладками
     // того же процесса. Смерть окна в середине поиска доходит источники
     // перезапуском без окна — это и есть целевая архитектура 3.8.0
-    console.log("встроенный браузер: окно приложения");
+    console.log("свой Chrome: окно приложения");
     const xvfb = H.whichSync("Xvfb");
     if (!xvfb){
-      console.log("  — ПРОПУЩЕНО окно --app встроенного: нет Xvfb (экрана для окна)");
+      console.log("  — ПРОПУЩЕНО окно --app своего Chrome: нет Xvfb (экрана для окна)");
       skipped++;
     } else {
       const disp = ":" + (88 + Math.floor(Math.random() * 10));
@@ -872,13 +853,13 @@ async function browserTests(){
                               headless: false, browserArgs: net.browserArgs.concat(extra) });
         await hw.start();
         const win = await hw.startAppWindow();
-        ok(!!win, "окно --app встроенного браузера открыто (экран " + disp + ")");
+        ok(!!win, "окно --app своего Chrome открыто (экран " + disp + ")");
         const wargs = win ? win.proc.spawnargs.join(" ") : "";
         ok(wargs.indexOf("--app=http://127.0.0.1:" + hw.port + "/") >= 0 && wargs.indexOf("about:blank") < 0,
            "окно открыто адресом --app, без пустой вкладки");
         ok(wargs.indexOf("--user-data-dir=" + hw.profileDir) >= 0, "окно живёт в профиле сессии помощника");
         ok(hw.browser && hw.browser.embedded && hw.browser.version === winVer,
-           "окно — именно встроенный Chrome " + winVer + " (embedded по умолчанию)");
+           "окно — именно свой Chrome " + winVer + " (embedded по умолчанию)");
         const seen = await until(() => hw.ui.seen ? true : null, 25000);
         ok(!!seen, "окно приложения дышит: страница открылась и шлёт /ping?ui=1");
 
@@ -957,69 +938,54 @@ async function updateTests(){
   eq(await check({ version: "9.9.9", helper: { version: "9.9.9" } }, 200, { noUpdate: true }), null, "--no-update отключает проверку");
 }
 
-// ---- 5. окружение встроенного браузера (Chrome for Testing) -----------------------
+// ---- 5. окружение своего Chrome (официальный дистрибутив) -------------------------
 async function embeddedTests(){
-  console.log("встроенный браузер: окружение версий");
-  // манифест и архив отвечает локальный сервер: сети нет, весь цикл офлайн
-  const zips = {};
-  function zipOf(version, plat){
-    const key = version + "-" + plat;
-    if (!zips[key]){
-      const exe = plat === "win64" ? "chrome.exe" : "chrome";
-      // стабильную версию качает автообновление: файл побольше, а архив
-      // отдаётся каплями — прогресс скачивания виден в /ping
-      const pad = version === "158.0.9.9" ? "=".repeat(420 * 1024) : "";
-      zips[key] = makeZip([
-        { name: "chrome-" + plat + "/", dir: true, mode: 0o755 },
-        { name: "chrome-" + plat + "/" + exe, data: "MZ браузер " + version + pad, mode: 0o755 },
-        { name: "chrome-" + plat + "/version", data: version },
-      ]);
-    }
-    return zips[key];
-  }
-  let stableVer = "158.0.9.9";     // манифест может сообщить свежую версию
+  console.log("свой Chrome: окружение версий");
+  // дистрибутив отвечает локальный сервер: сети нет, весь цикл офлайн. Версия
+  // распознаётся из ответа --version распакованного google-chrome
+  let debVer = "123.0.9.9";
+  const debs = {};
+  const debOf = (version) => {
+    if (!debs[version]) debs[version] = makeDeb(version);
+    return debs[version];
+  };
   const hits = [];
   const srv = http.createServer((q, res) => {
     hits.push(q.url || "");
-    if (/\/manifest(-500)?\.json$/.test(q.url || "")){
-      if (/manifest-500/.test(q.url || "")){ res.writeHead(500); res.end("ломается"); return; }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ channels: { Stable: { version: stableVer, revision: "x" } } }));
-      return;
-    }
-    const m = /^\/(\d+\.\d+\.\d+\.\d+)\/(win64|linux64)\/chrome-(win64|linux64)\.zip$/.exec(q.url || "");
+    const m = /^\/(junk|nodata|big)\/chrome\.deb$/.exec(q.url || "");
     if (m){
-      const ver = m[1], plat = m[2];
-      if (ver === "157.0.0.1"){ res.writeHead(404); res.end("нет такого архива"); return; }
-      if (ver === "158.0.5.5"){                        // не zip — мусор правильного размера
-        const junk = Buffer.from("это не архив Chrome, хотя строка и длинная");
-        res.writeHead(200, { "Content-Type": "application/zip", "Content-Length": junk.length });
+      if (m[1] === "junk"){
+        const junk = Buffer.from("это не дистрибутив Chrome, хотя строка и длинная");
+        res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": junk.length });
         res.end(junk);
         return;
       }
-      if (ver === "158.0.6.6"){                         // обещает больше лимита окружения
-        res.writeHead(200, { "Content-Type": "application/zip", "Content-Length": 999 * 1024 * 1024 });
-        res.end("обрыв");
+      if (m[1] === "nodata"){
+        const no = makeDeb(debVer, { noData: true });
+        res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": no.length });
+        res.end(no);
         return;
       }
-      const zip = zipOf(ver, plat);
-      res.writeHead(200, { "Content-Type": "application/zip", "Content-Length": zip.length });
-      if (ver === "158.0.9.9"){                        // стабильную — каплями: прогресс виден
-        let off = 0;
-        const step = Math.ceil(zip.length / 8);
-        const iv = setInterval(() => {
-          res.write(zip.subarray(off, Math.min(off + step, zip.length)));
-          off += step;
-          if (off >= zip.length){ clearInterval(iv); res.end(); }
-        }, 30);
-        return;
-      }
-      const half = Math.ceil(zip.length / 2);           // двумя кусками: прогресс видит оба
-      res.write(zip.subarray(0, half));
-      setTimeout(() => res.end(zip.subarray(half)), 30);
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": 999 * 1024 * 1024 });
+      res.end("обрыв");
       return;
     }
-    res.writeHead(404); res.end("нет");
+    if (!/^\/chrome\.deb$/.test(q.url || "")){ res.writeHead(404); res.end("нет"); return; }
+    const deb = debOf(debVer);
+    res.writeHead(200, { "Content-Type": "application/vnd.debian.binary-package", "Content-Length": deb.length });
+    if (debVer === "123.0.9.9"){                        // стабильную — каплями: прогресс виден
+      let off = 0;
+      const step = Math.ceil(deb.length / 8);
+      const iv = setInterval(() => {
+        res.write(deb.subarray(off, Math.min(off + step, deb.length)));
+        off += step;
+        if (off >= deb.length){ clearInterval(iv); res.end(); }
+      }, 30);
+      return;
+    }
+    const half = Math.ceil(deb.length / 2);             // двумя кусками: прогресс видит оба
+    res.write(deb.subarray(0, half));
+    setTimeout(() => res.end(deb.subarray(half)), 30);
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const base = "http://127.0.0.1:" + srv.address().port;
@@ -1028,82 +994,69 @@ async function embeddedTests(){
   const say = (m, c) => logs.push((c ? "[" + c + "] " : "") + m);
   const noJunk = (env) => fs.readdirSync(env.dir).every((n) => !n.startsWith("."));
   try {
-    // система без сборки — окружение честно бездействует
+    // система без своего Chrome — окружение честно бездействует
     const nowhere = H.createBrowserEnv({ dataDir: dataDir, os: "sunos", log: say });
-    eq([nowhere.status().platform, nowhere.installed()], [null, null], "нет сборки для системы — платформа null, версии нет");
-    let err = null; try { await nowhere.download("158.0.1.1"); } catch (e){ err = e.message; }
-    ok(/нет сборки/.test(err || ""), "скачивание без сборки — понятная ошибка", err);
+    eq([nowhere.status().platform, nowhere.installed()], [null, null],
+       "своего Chrome для системы нет — платформа null, версии нет");
+    let err = null; try { await nowhere.install(); } catch (e){ err = e.message; }
+    ok(/своего Chrome нет/.test(err || ""), "установка без поддержки системы — понятная ошибка", err);
 
-    const env = H.createBrowserEnv({ dataDir: dataDir, os: "win32", arch: "x64", log: say,
-                                     manifestUrl: base + "/manifest.json", urlBase: base,
-                                     minBytes: 0, maxBytes: 1024 * 1024 });
-    console.log("манифест версии");
-    eq(await env.fetchStable(), "158.0.9.9", "стабильная версия читается из манифеста");
-    const fake = (status, obj, brokenJson) => async () => ({ ok: status === 200, status: status, headers: { get: () => null },
-      json: brokenJson ? async () => { throw new Error("не JSON"); } : async () => obj });
-    eq(await H.cftStableVersion({ fetchImpl: fake(200, { channels: { Stable: { version: "158.0.1.1" } } }) }), "158.0.1.1",
-       "манифест: стабильная версия распознаётся");
-    eq(await H.cftStableVersion({ fetchImpl: fake(200, { channels: { Stable: { version: "stable" } } }) }), null,
-       "манифест: версия не из четырёх чисел — null");
-    eq(await H.cftStableVersion({ fetchImpl: fake(200, { нет: 1 }) }), null, "манифест непонятной формы — null");
-    eq(await H.cftStableVersion({ fetchImpl: fake(500, null) }), null, "манифест недоступен — null, не ошибка");
-    eq(await H.cftStableVersion({ fetchImpl: fake(200, null, true) }), null, "манифест не JSON — null");
-
-    console.log("скачивание версии");
+    // linux: полный цикл установки через deb
+    const env = H.createBrowserEnv({ dataDir: dataDir, os: "linux", arch: "x64", log: say,
+                                     urlBase: base, minBytes: 0, maxBytes: 1024 * 1024 });
+    eq(env.status().platform, "linux64", "платформа окружения — linux64");
+    console.log("установка: скачивание, распаковка, приёмка");
     eq(env.status().current, "", "до установки текущей версии нет");
-    const progress = [];
-    const d = await env.download("158.0.1.1", (got, total) => progress.push([got, total]));
-    ok(/chrome-win64[\\\/]chrome\.exe$/.test(d.exe) && fs.existsSync(d.exe), "версия распакована, браузер на месте", d.exe);
-    eq(env.status().current, "", "скачанная версия ещё не текущая — решает приёмочный запуск");
-    ok(progress.length >= 2 && progress[progress.length - 1][0] === progress[progress.length - 1][1],
-       "прогресс скачивания дошёл до конца (" + progress.length + " отметок)");
-    ok(noJunk(env), "после скачивания служебных файлов не осталось", json(fs.readdirSync(env.dir)));
-    const hits0 = hits.length;
-    eq([(await env.download("158.0.1.1")).already, hits.length - hits0], [true, 0],
-       "уже скачанная версия не качается снова");
-
-    console.log("приёмочный запуск, обновление, откат");
+    const progress = [], phases = [];
     let probeExe = "";
     const probeOk = async (exe) => { probeExe = exe; return fs.existsSync(exe); };
-    const probeBad = async () => false;
-    eq(await env.accept("158.0.1.1", probeBad), false, "версия без приёмочного запуска не назначается");
-    eq([env.status().fails, env.status().current], [1, ""], "первая неудача запуска — счётчик 1, версии нет");
-    eq(await env.accept("158.0.1.1", probeOk), true, "приёмочный запуск прошёл — версия назначена");
-    eq(probeExe, d.exe, "приёмочный запуск проверял именно скачанный файл");
-    eq(env.installed().version, "158.0.1.1", "установленная версия — та, что приняла запуск");
-    ok(logs.some((s) => s.indexOf("принял запуск") >= 0), "журнал: версия приняла запуск");
-    await env.download("158.0.2.2");
-    eq(await env.accept("158.0.2.2", probeOk), true, "новая версия установлена");
-    eq([env.status().current, env.status().previous], ["158.0.2.2", "158.0.1.1"], "текущая и предыдущая версии на месте");
-    await env.download("158.0.3.3");
-    eq(await env.accept("158.0.3.3", probeBad), false, "неудачный кандидат: первая попытка");
-    eq(await env.accept("158.0.3.3", probeBad), false, "неудачный кандидат: вторая попытка");
-    eq(env.installed().version, "158.0.2.2", "кандидат не прошёл — текущая версия остаётся как была");
-    ok(!fs.existsSync(path.join(env.dir, "158.0.3.3")), "дважды неудачный кандидат удалён с диска");
-    ok(logs.some((s) => s.indexOf("158.0.3.3 не запустился дважды") >= 0), "журнал: неудача названа по имени версии");
-    await env.download("158.0.4.4");
-    await env.accept("158.0.4.4", probeOk);
-    eq([fs.existsSync(path.join(env.dir, "158.0.2.2")), fs.existsSync(path.join(env.dir, "158.0.1.1"))],
-       [true, false], "на диске — только текущая и предыдущая, третья удалена");
-    // сломалась сама текущая версия — возврат на предыдущую
-    eq(await env.accept("158.0.4.4", probeBad), false, "текущая версия сломалась: первая неудача");
-    eq(await env.accept("158.0.4.4", probeBad), false, "текущая версия сломалась: вторая неудача");
-    eq(env.installed().version, "158.0.2.2", "сломавшаяся текущая — откат на предыдущую");
-    ok(!fs.existsSync(path.join(env.dir, "158.0.4.4")), "сломавшаяся версия удалена с диска");
-    ok(logs.some((s) => s.indexOf("откат на 158.0.2.2") >= 0), "журнал: откат назван по имени");
+    const r = await env.install((got, total) => progress.push([got, total]), (p) => phases.push(p), probeOk);
+    ok(/opt[\\\/]google[\\\/]chrome[\\\/]google-chrome$/.test(r.exe) && fs.existsSync(r.exe),
+       "дистрибутив распакован, браузер на месте", r.exe);
+    eq(r.version, "123.0.9.9", "версия распознана из ответа --version распакованного браузера");
+    eq(env.status().current, "123.0.9.9", "установленная версия стала текущей");
+    eq(env.installed() && env.installed().version, "123.0.9.9", "installed() называет версию");
+    ok(phases.length >= 3 && phases[0] === "download" && phases.indexOf("unpack") > 0 &&
+       phases.indexOf("verify") > phases.indexOf("unpack"),
+       "фазы установки идут по порядку (download → unpack → verify)", json(phases));
+    ok(progress.length >= 2 && progress[progress.length - 1][0] === progress[progress.length - 1][1],
+       "прогресс скачивания дошёл до конца (" + progress.length + " отметок)");
+    ok(/\.unpack-/.test(probeExe) && fs.existsSync(r.exe),
+       "приёмка проверяла распакованный файл (до атомарного переименования), а на месте — итоговый");
+    ok(noJunk(env), "после установки служебных файлов не осталось", json(fs.readdirSync(env.dir)));
+    ok(logs.some((s) => s.indexOf("установлен в папку помощника") >= 0), "журнал: установка названа честно");
 
-    console.log("сбои скачивания");
-    err = null; try { await env.download("157.0.0.1"); } catch (e){ err = e.message; }
-    ok(/сервер ответил 404/.test(err || ""), "архива нет — понятная ошибка", err);
-    ok(noJunk(env), "после 404 служебных файлов не осталось");
-    err = null; try { await env.download("158.0.5.5"); } catch (e){ err = e.message; }
-    ok(/оглавления|не zip/.test(err || ""), "архив-мусор — понятная ошибка", err);
-    ok(noJunk(env) && !fs.existsSync(path.join(env.dir, "158.0.5.5")), "мусорный архив не оставил следов и не стал версией");
-    err = null; try { await env.download("158.0.6.6"); } catch (e){ err = e.message; }
-    ok(/больше лимита/.test(err || ""), "архив больше лимита — ошибка", err);
-    const env500 = H.createBrowserEnv({ dataDir: dataDir, os: "win32", arch: "x64", log: say,
-                                         manifestUrl: base + "/manifest-500.json", urlBase: base });
-    eq(await env500.fetchStable(), null, "манифест 500 — null, не ошибка");
+    console.log("обновление и неудачная приёмка");
+    debVer = "123.0.10.10";
+    const r2 = await env.install(null, null, probeOk);
+    eq([r2.version, env.status().current, env.status().previous], ["123.0.10.10", "123.0.10.10", "123.0.9.9"],
+       "новая версия установлена, прежняя — запасной");
+    ok(fs.existsSync(path.join(env.dir, "123.0.9.9")), "прежняя версия осталась на диске (запасная)");
+    debVer = "123.0.11.11";
+    err = null; try { await env.install(null, null, async () => false); } catch (e){ err = e.message; }
+    ok(/не прошёл приёмочный запуск/.test(err || ""), "не прошедший приёмку дистрибутив — понятная ошибка", err);
+    eq([env.status().current, env.status().previous], ["123.0.10.10", "123.0.9.9"],
+       "неудачная установка ничего не поменяла");
+    ok(!fs.existsSync(path.join(env.dir, "123.0.11.11")), "неудачный кандидат не остался на диске");
+    ok(noJunk(env), "после неудачи служебных файлов нет");
+
+    console.log("сбои скачивания и пакета");
+    const mkEnv = (sub) => H.createBrowserEnv({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-bad-")),
+                                                os: "linux", arch: "x64", log: say,
+                                                urlBase: base + (sub || "/missing"), minBytes: 0, maxBytes: 1024 * 1024 });
+    err = null; try { await mkEnv().install(null, null, probeOk); } catch (e){ err = e.message; }
+    ok(/сервер ответил 404/.test(err || ""), "дистрибутива нет — понятная ошибка", err);
+    err = null; try { const e1 = mkEnv("/junk"); await e1.install(null, null, probeOk); } catch (e){ err = e.message; }
+    ok(/не ar-архив/.test(err || ""), "пакет-мусор — понятная ошибка", err);
+    err = null; try { const e2 = mkEnv("/nodata"); await e2.install(null, null, probeOk); } catch (e){ err = e.message; }
+    ok(/нет data\.tar/.test(err || ""), "deb без data.tar — понятная ошибка", err);
+    err = null; try { const e3 = mkEnv("/big"); await e3.install(null, null, probeOk); } catch (e){ err = e.message; }
+    ok(/больше лимита/.test(err || ""), "пакет больше лимита — ошибка", err);
+
+    console.log("удаление");
+    env.remove();
+    eq([env.status().current, env.installed()], ["", null], "после удаления версии нет");
+    ok(!fs.existsSync(env.dir), "папка браузера удалена целиком");
 
     console.log("скачивание: лимиты и целостность файла");
     const dl = path.join(dataDir, "файл.zip");
@@ -1125,122 +1078,78 @@ async function embeddedTests(){
                                                         expectedBytes: Buffer.byteLength("архив") });
     eq([okDl.bytes, fs.readFileSync(dl, "utf8")], [Buffer.byteLength("архив"), "архив"], "файл скачан на диск целиком");
 
-    // ---- автообновление: первый запуск, недельная каденция, 28 дней, настройка ----
-    console.log("автообновление встроенного браузера");
-    if (!H.cftPlatform()){
-      console.log("  — ПРОПУЩЕНО автообновление: для этой системы нет сборки Chrome for Testing");
+    // ---- установка и удаление — кнопками в приложении, автоматически ничего ----
+    console.log("свой Chrome: кнопки установки и удаления");
+    if (process.platform !== "linux"){
+      console.log("  — ПРОПУЩЕНО: полный цикл deb здесь не работает (тест на linux, msi — на windows-релизе)");
       skipped++;
     } else {
-      // createHelper с ручками для теста: манифест и архивы — локальный сервер,
+      // createHelper с ручками для теста: дистрибутив — локальный сервер,
       // приёмочный запуск — заглушка (настоящий проверен выше и в живом обходе)
       const probeStub = async () => true;
-      const updDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-auto-"));
-      const updOpts = (extra) => Object.assign({ port: 0, quiet: true, noUpdate: true, dataDir: updDir, pause: 0,
-        browserAutoUpdate: true, browserManifestUrl: base + "/manifest.json", browserUrlBase: base,
-        browserProbe: probeStub, browserMinBytes: 0 }, extra || {});
+      const updDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-install-"));
+      const instOpts = (extra) => Object.assign({ port: 0, quiet: true, noUpdate: true, dataDir: updDir, pause: 0,
+        browserUrlBase: base, browserProbe: probeStub, browserMinBytes: 0 }, extra || {});
       const stateOf = () => JSON.parse(fs.readFileSync(path.join(updDir, "browser", "installed.json"), "utf8"));
       const updLog = () => fs.readFileSync(path.join(updDir, "helper.log"), "utf8");
-      const age = (days) => { const st = stateOf();   // неделя/28 дней прошли
-        st.checkedAt = Date.now() - days * 86400 * 1000;
-        st.currentAt = Date.now() - days * 86400 * 1000;
-        fs.writeFileSync(path.join(updDir, "browser", "installed.json"), JSON.stringify(st)); };
-      const manifestHits = () => hits.filter((h) => /\/manifest\.json$/.test(h)).length;
 
-      // первый запуск: встроенного нет — скачивает сразу, прогресс виден в /ping,
-      // и следующий поиск уже идёт во встроенном
-      const hu = H.createHelper(updOpts());
+      // при старте ничего не скачивается: авто-режима нет — только кнопка
+      const hu = H.createHelper(instOpts());
       await hu.start();
-      ok(!hu.browser || !hu.browser.embedded, "до скачивания обход — не встроенный браузер", json(hu.browser && hu.browser.name));
-      let seenDl = null;
-      const poll = setInterval(() => { const d = hu.ping().browserDownload;
-                                       if (d && (!seenDl || d.received > seenDl.received)) seenDl = d; }, 4);
-      await hu.browserUpdated;
-      clearInterval(poll);
-      ok(seenDl && seenDl.version === "158.0.9.9" && seenDl.total > 0 && seenDl.received > 0,
-         "прогресс скачивания виден в /ping", json(seenDl));
-      eq(hu.ping().browserDownload, null, "скачивание закончилось — прогресс из /ping ушёл");
-      eq([hu.ping().browser.name, hu.ping().browsers[0].name], ["Chrome (встроенный)", "Chrome (встроенный)"],
-         "первая загрузка готова: обход переходит на встроенный, в списке он первый");
-      ok(hu.browser.embedded &&
-         hu.browser.path.indexOf(path.join("browser", "158.0.9.9", "chrome-" + H.cftPlatform())) >= 0,
-         "браузер поиска — встроенный 158.0.9.9", hu.browser.path);
-      eq(hu.profileDir, path.join(updDir, "browser-profile"), "профиль обхода — профиль сессии встроенного");
-      eq([stateOf().current, stateOf().autoUpdate], ["158.0.9.9", true],
-         "установлена стабильная версия из манифеста, автообновление включено");
-      ok(stateOf().checkedAt > 0 && stateOf().currentAt > 0, "состояние помнит проверку манифеста и принятие версии");
-      ok(updLog().indexOf("следующий поиск идёт уже в нём") >= 0, "журнал: первый запуск обещает встроенный следующему поиску");
+      await sleep(400);
+      const h0 = hits.length;
+      eq(hu.ping().browserInstall, null, "автоматической установки нет — прогресса в /ping нет");
+      eq(hits.length - h0, 0, "старт не ходит за дистрибутивом — только кнопка");
+      ok(!hu.browser || !hu.browser.embedded, "до установки обход — системный браузер (или его нет)");
+      eq(hu.ping().browserEnv && hu.ping().browserEnv.supported, true, "/ping говорит: свой Chrome поддерживается");
+      ok(hu.ping().browserEnv.dir.indexOf(path.join(updDir, "browser")) >= 0, "/ping называет папку своего Chrome");
+
+      // кнопка «установить»: отвечает сразу, прогресс — в /ping, по готовности
+      // обход переходит на свой Chrome
+      debVer = "123.0.12.12";
+      const st = await req(hu.port, "POST", "/browser/install",
+                           { origin: H.SITE_ORIGIN, type: "application/json", body: {} });
+      eq(st.status, 202, "POST /browser/install отвечает сразу, установка идёт фоном");
+      const again = await req(hu.port, "POST", "/browser/install",
+                              { origin: H.SITE_ORIGIN, type: "application/json", body: {} });
+      ok(again.status === 409 || again.status === 202, "повторная кнопка во время установки — вежливый отказ (409) или уже занято", again.status);
+      let seen = null;
+      const done = await until(() => {
+        const p = hu.ping();
+        if (p.browserInstall && p.browserInstall.phase !== "done" && p.browserInstall.phase !== "error") seen = p.browserInstall;
+        return (p.browserInstall && (p.browserInstall.phase === "done" || p.browserInstall.phase === "error")) ? p : null;
+      }, 20000);
+      ok(!!done && done.browserInstall.phase === "done", "установка дошла до конца, финальная фаза — done",
+         json(done && done.browserInstall));
+      ok(seen && seen.total > 0 && seen.received > 0, "прогресс скачивания виден в /ping", json(seen));
+      eq(hu.ping().browser && hu.ping().browser.name, "Chrome (свой)",
+         "готово: обход переходит на свой Chrome");
+      ok(hu.ping().browsers[0] && hu.ping().browsers[0].name === "Chrome (свой)",
+         "в списке браузеров свой Chrome — первым");
+      ok(hu.browser.embedded && hu.browser.path.indexOf(path.join("browser", "123.0.12.12")) >= 0,
+         "браузер поиска — свой Chrome 123.0.12.12", hu.browser.path);
+      eq(hu.profileDir, path.join(updDir, "browser-profile"), "профиль обхода — профиль сессии своего Chrome");
+      eq(stateOf().current, "123.0.12.12", "установленная версия — в installed.json");
+      ok(updLog().indexOf("поиск идёт уже в нём") >= 0, "журнал: свой Chrome готов — поиск в нём");
+      eq(hu.ping().browserInstall.phase, "done", "финальная фаза остаётся в /ping (для кнопок)");
+
+      // кнопка «удалить»: папка уходит, обход — назад к системному браузеру
+      const rm = await req(hu.port, "POST", "/browser/remove",
+                           { origin: H.SITE_ORIGIN, type: "application/json", body: {} });
+      eq([rm.status, rm.json && rm.json.removed], [200, true], "POST /browser/remove: удалён");
+      eq(hu.ping().browsers.filter((x) => /свой/.test(x.name)).length, 0, "свой Chrome исчез из списка браузеров");
+      ok(!fs.existsSync(path.join(updDir, "browser", "installed.json")), "папка браузера удалена целиком");
+      ok(!hu.browser || !hu.browser.embedded, "обход вернулся на системный (или системного нет)");
+      // и снова ставится — кнопкой
+      const st2 = await req(hu.port, "POST", "/browser/install",
+                            { origin: H.SITE_ORIGIN, type: "application/json", body: {} });
+      eq(st2.status, 202, "после удаления установка снова доступна");
+      const done2 = await until(() => {
+        const p = hu.ping();
+        return p.browserInstall && p.browserInstall.phase === "done" ? p : null;
+      }, 20000);
+      ok(!!done2 && hu.browser && hu.browser.embedded, "повторная установка работает");
       await hu.stop();
-
-      // недельная каденция: недавно проверяли — манифест не запрашивается
-      const m0 = manifestHits();
-      const hu2 = H.createHelper(updOpts());
-      await hu2.start();
-      await hu2.browserUpdated;
-      eq([manifestHits() - m0, hu2.browser.version], [0, "158.0.9.9"],
-         "неделя не прошла — манифест не проверяется, версия прежняя");
-      await hu2.stop();
-
-      // неделя прошла, но установленной меньше 28 дней — не гонится за свежей
-      stableVer = "160.0.0.0";
-      age(8);
-      const hu3 = H.createHelper(updOpts());
-      await hu3.start();
-      await hu3.browserUpdated;
-      eq([stateOf().current, manifestHits() - m0], ["158.0.9.9", 1],
-         "свежая версия есть, но установленной меньше 28 дней — не качается (манифест проверен один раз)");
-      ok(!hits.some((h) => h.indexOf("160.0.0.0") >= 0), "архив новой версии даже не запрашивался");
-      ok(updLog().indexOf("меньше 28 дней") >= 0, "журнал честно объясняет, почему не гонится");
-      await hu3.stop();
-
-      // установленной больше 28 дней — скачивает и принимает; работающая сессия
-      // не подменяется, новая версия — со следующего запуска
-      age(40);
-      const hu4 = H.createHelper(updOpts());
-      await hu4.start();
-      ok(hu4.browser.embedded && hu4.browser.version === "158.0.9.9", "до обновления сессия на прежней версии");
-      await hu4.browserUpdated;
-      eq(stateOf().current, "160.0.0.0", "установленной больше 28 дней — новая версия принята");
-      eq(hu4.browser.version, "158.0.9.9", "работающая сессия осталась на прежней версии (подмена — при следующем запуске)");
-      ok(updLog().indexOf("вступит в силу при следующем запуске") >= 0, "журнал: подмена — при следующем запуске");
-      await hu4.stop();
-      const hu5 = H.createHelper(updOpts());
-      await hu5.start();
-      ok(hu5.browser.embedded && hu5.browser.version === "160.0.0.0", "следующий запуск поднимает новую версию");
-      await hu5.stop();
-
-      // --no-browser-update: ни манифеста, ни скачивания
-      stableVer = "161.0.0.0";
-      age(40);
-      const h6 = manifestHits(), a6 = hits.length;
-      const hu6 = H.createHelper(updOpts({ noBrowserUpdate: true }));
-      await hu6.start();
-      await sleep(300);
-      eq([manifestHits() - h6, hits.length - a6, stateOf().current], [0, 0, "160.0.0.0"],
-         "--no-browser-update: ни манифеста, ни архивов, версия прежняя");
-      await hu6.stop();
-
-      // настройка в приложении: выкл — не проверяет, переживает перезапуск
-      const hu7 = H.createHelper(updOpts());
-      await hu7.start();
-      const off = await req(hu7.port, "POST", "/browser-update",
-                            { origin: H.SITE_ORIGIN, type: "application/json", body: { auto: false } });
-      eq([off.status, off.json && off.json.browserAutoUpdate, hu7.ping().browserAutoUpdate], [200, false, false],
-         "настройка «выкл» из приложения видна в /ping");
-      const badUpd = await req(hu7.port, "POST", "/browser-update",
-                               { origin: H.SITE_ORIGIN, type: "application/json", body: {} });
-      ok(badUpd.status === 400, "мусор в /browser-update — 400");
-      await hu7.stop();
-      age(40);
-      const h8 = manifestHits();
-      const hu8 = H.createHelper(updOpts());
-      await hu8.start();
-      await hu8.browserUpdated;
-      eq([manifestHits() - h8, stateOf().current, hu8.ping().browserAutoUpdate], [0, "160.0.0.0", false],
-         "настройка «выкл» переживает перезапуск — манифест не проверяется");
-      const back = await req(hu8.port, "POST", "/browser-update",
-                             { origin: H.SITE_ORIGIN, type: "application/json", body: { auto: true } });
-      eq([back.status, back.json && back.json.browserAutoUpdate], [200, true], "настройка включается обратно");
-      await hu8.stop();
     }
   } finally {
     srv.closeAllConnections && srv.closeAllConnections();
