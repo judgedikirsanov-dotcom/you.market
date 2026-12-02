@@ -839,14 +839,35 @@ function debDataTar(buf){
 function extractPackage(pkgPath, tmpDir, osName, log){
   fs.mkdirSync(tmpDir, { recursive: true });
   if (osName === "win32"){
+    // MSI: штатная административная установка (msiexec /a) достаёт файлы без
+    // установки в систему. Куда именно лягут файлы — решает таблица Directory
+    // конкретного MSI, поэтому chrome.exe ищем по дереву (с приоритетом
+    // привычного Google/Chrome/Application). При неудаче — 7z, если он есть
+    // на машине (7z понимает MSI напрямую); в ошибку попадает и хвост
+    // журнала msiexec (ключ /l*v), чтобы причина была видна без входа в систему
+    const msiLog = path.join(path.dirname(tmpDir), ".msiexec.log");
     log("браузер приложения: распаковываю MSI (msiexec /a, без установки в систему)…");
-    const r = spawnSync("msiexec", ["/a", pkgPath, "/qn", "TARGETDIR=" + tmpDir],
+    const r = spawnSync("msiexec", ["/a", pkgPath, "/qn", "/l*v", msiLog, "TARGETDIR=" + tmpDir],
                         { encoding: "utf8", timeout: EXTRACT_MS });
-    if (r.error || r.status !== 0)
-      throw new Error("msiexec не распаковал MSI — код " + (r.error ? r.error.message : r.status) +
-                      (r.stderr ? "; " + String(r.stderr).slice(-300) : ""));
-    const exe = path.join(tmpDir, "Google", "Chrome", "Application", "chrome.exe");
-    if (!fs.existsSync(exe)) throw new Error("в распакованном MSI нет Google/Chrome/Application/chrome.exe");
+    const msiTail = function(){
+      try { return String(fs.readFileSync(msiLog, "utf8")).slice(-600); } catch (e){ return ""; }
+    };
+    let exe = findChromeExe(tmpDir);
+    if ((r.error || r.status !== 0) && !exe){
+      let said = "msiexec не распаковал MSI — код " + (r.error ? r.error.message : r.status);
+      const tail = msiTail().split(/\r?\n/).filter(Boolean).slice(-3).join(" | ");
+      if (tail) said += "; " + tail;
+      log("браузер приложения: " + said + " — пробую 7z", "warn");
+      const z = spawnSync("7z", ["x", "-y", "-o" + tmpDir, pkgPath], { encoding: "utf8", timeout: EXTRACT_MS });
+      exe = findChromeExe(tmpDir);
+      if ((z.error || z.status !== 0) && !exe)
+        throw new Error(said + "; 7z тоже не смог — код " + (z.error ? z.error.message : z.status) +
+                        (z.stderr ? "; " + String(z.stderr).slice(-200) : ""));
+      if (!exe) throw new Error("msiexec/7z отработали, но chrome.exe в распакованном MSI не найден");
+    } else if (!exe)
+      throw new Error("msiexec отработал, но chrome.exe в распакованном MSI не найден" +
+                      (r.status !== 0 ? " (код " + r.status + ")" : ""));
+    try { fs.unlinkSync(msiLog); } catch (x){}
     return exe;
   }
   const entry = debDataTar(fs.readFileSync(pkgPath));
@@ -864,6 +885,26 @@ function extractPackage(pkgPath, tmpDir, osName, log){
   const exe = path.join(tmpDir, "opt", "google", "chrome", "google-chrome");
   if (!fs.existsSync(exe)) throw new Error("в распакованном deb нет opt/google/chrome/google-chrome");
   return exe;
+}
+
+// chrome.exe где бы он ни лежал в распакованном MSI (таблица Directory
+// решает сама); приоритет — привычный Google/Chrome/Application
+function findChromeExe(root){
+  const found = [];
+  (function walk(dir, depth){
+    if (depth > 6 || found.length > 3) return;
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (e){ return; }
+    for (const n of names){
+      const p = path.join(dir, n);
+      let st = null;
+      try { st = fs.lstatSync(p); } catch (e){ continue; }
+      if (st.isDirectory()) walk(p, depth + 1);
+      else if (/^chrome\.exe$/i.test(n)) found.push(p);
+    }
+  })(root, 0);
+  const good = found.find((p) => /Application/i.test(p));
+  return good || found[0] || null;
 }
 
 // скачивание файла на диск потоком — большие архивы не собираются в память.

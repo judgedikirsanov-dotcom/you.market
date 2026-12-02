@@ -123,9 +123,11 @@ jobs:
         shell: bash
         run: |
           {
+            echo '— установка своего Chrome:'
+            tail -n 8 install_test.log 2>/dev/null
             echo '— хвост журнала сборки:'
-            tail -n 30 helper-build.log 2>/dev/null
-            grep -E '^✗' helper-build.log 2>/dev/null | head -3
+            tail -n 12 helper-build.log 2>/dev/null
+            grep -E '^✗' helper-build.log install_test.log 2>/dev/null | head -3
           } | tail -n 10 | while IFS= read -r line; do
             printf '::error::%s\n' "${line:0:240}"
           done || true
