@@ -676,7 +676,6 @@ async function launchBrowser(spec){
     const args = browserArgs({ port: port, profile: spec.profile, headless: spec.headless,
                                root: isRoot() || noSandbox, linux: process.platform === "linux",
                                darwin: process.platform === "darwin", app: spec.app, extra: spec.args });
-    spec.log("запускаю браузер (" + spec.name + ", " + (spec.headless ? "без окна" : "с окном") + ")");
     const proc = spawn(spec.path, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: false });
     let stderr = "";
     proc.stderr.on("data", (d) => { stderr = (stderr + d.toString("utf8")).slice(-6000); });
@@ -726,6 +725,10 @@ async function launchBrowser(spec){
       throw new Error("браузер не открыл порт отладки за " + Math.round(startMs / 1000) + " с" +
                       (tail ? " — " + tail : ""));
     }
+    // журнал: «запускаю браузер» — только про реально поднявшийся браузер;
+    // неудавшиеся попытки честно описаны своими строками выше
+    spec.log("запускаю браузер (" + spec.name + ", " + (spec.headless ? "без окна" : "с окном") +
+             (noSandbox ? ", без песочницы" : "") + ")");
     const cdp = new Cdp(ver.webSocketDebuggerUrl);
     try { await cdp.open(); }
     catch (e){ killProc(proc); throw e; }
