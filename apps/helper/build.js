@@ -367,8 +367,11 @@ function build(opts){
     log("прогоняю tests/sea_smoke.js по собранному файлу");
     const r = spawnSync(process.execPath, [SMOKE_TEST, exe], { encoding: "utf8", timeout: 900000, maxBuffer: 32 * 1024 * 1024 });
     process.stdout.write(r.stdout || "");
+    if (r.error || r.status !== 0) process.stderr.write(r.stderr || "");
+    // смоук — в журнал сборки: без этого аннотация сбоя показывает только
+    // строку-обёртку, а настоящая причина остаётся в терминале runner-а
+    String((r.stdout || "") + (r.stderr || "")).split("\n").forEach((l) => logLine(l));
     if (r.error || r.status !== 0){
-      process.stderr.write(r.stderr || "");
       fail("проверка собранного файла не прошла (код " + (r.error ? r.error.message : r.status) + ")");
     }
   }
