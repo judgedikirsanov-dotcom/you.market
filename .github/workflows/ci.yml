@@ -57,7 +57,7 @@ jobs:
           curl -fsSL -o /tmp/cft.zip "https://storage.googleapis.com/chrome-for-testing-public/$v/linux64/chrome-linux64.zip"
           mkdir -p "$HOME/chrome-for-testing" && unzip -q /tmp/cft.zip -d "$HOME/chrome-for-testing"
       - name: Chrome for Testing на месте
-        run: "$HOME/chrome-for-testing/chrome-linux64/chrome" --version
+        run: $HOME/chrome-for-testing/chrome-linux64/chrome --version
       # помощник (этап 3): HTTP API, настоящий обход источников в Chromium
       # (на машине сборки есть Chrome), сборщик одного исполняемого файла (шаг 6)
       # и проверка готового файла — в том числе настоящим обходом источников.
