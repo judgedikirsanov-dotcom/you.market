@@ -2512,7 +2512,15 @@ function renderAppBar(){
     sel = "<span class='appcur' title='браузер, которым приложение обходит источники поиска — единственный найденный'>" +
           "обход: " + esc(list[0].name) + "</span>";
   }
-  bar.innerHTML = "<span>" + line + "</span>" + sel +
+  // автообновление встроенного браузера: настройка (POST /browser-update).
+  // Прогресс скачивания сердце подставляет в ту же плашку строкой appDl
+  var upd = "";
+  if (typeof j.browserAutoUpdate === "boolean"){
+    upd = "<label class='appupd' title='скачивать и обновлять встроенный браузер Chrome автоматически (примерно раз в месяц, 205 МБ)'>" +
+          "<input type='checkbox' id='appUpd'" + (j.browserAutoUpdate ? " checked" : "") + "><i>обновлять браузер</i></label>";
+  }
+  bar.innerHTML = "<span>" + line + "</span>" +
+    "<span class='appdl' id='appDl' hidden></span>" + sel + upd +
     "<button type='button' class='appj' id='appLog' title='журнал помощника — для отладки: скопировать или скачать'>журнал</button>" +
     "<button type='button' class='appx' id='appExit'>закрыть</button>";
   bar.hidden = false;
@@ -2520,6 +2528,19 @@ function renderAppBar(){
   if (ex) ex.addEventListener("click", appShutdown);
   var jb = $("appLog");
   if (jb) jb.addEventListener("click", logPanelToggle);
+  var ud = $("appUpd");
+  if (ud) ud.addEventListener("change", function(){
+    var on = !!ud.checked;
+    try {
+      fetch("/browser-update", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ auto: on }) })
+        .then(function(r){ return r.ok ? r.json() : null; })
+        .then(function(j2){
+          if (j2 && typeof j2.browserAutoUpdate === "boolean")
+            addLog("автообновление встроенного браузера — " + (j2.browserAutoUpdate ? "включено" : "выключено"));
+          else addLog("не удалось изменить настройку обновления браузера", "warn");
+        }, function(){ addLog("не удалось изменить настройку обновления браузера", "warn"); });
+    } catch(e){}
+  });
   var bs = $("appBrowser");
   if (bs) bs.addEventListener("change", function(){
     var p = bs.value;
@@ -2559,6 +2580,24 @@ function appHeartbeat(){
         state.appInfo = j;
         addLog("вышла версия приложения " + esc(j.update.version) + " — скачать: " +
                esc(j.update.url || "страница выпусков"), "warn");
+      }
+      // встроенный браузер: прогресс скачивания — строкой в плашке; закончилось —
+      // строка уходит, а в журнал идёт короткая отметка (подробности — кнопка «журнал»)
+      var dl = $("appDl");
+      if (dl){
+        var d = j.browserDownload;
+        if (d && d.total){
+          dl.hidden = false;
+          state.dlVersion = d.version;
+          dl.textContent = "качаю браузер " + esc(d.version) + ": " + (d.percent != null ? d.percent + " %" : "") +
+                           " (" + Math.round(d.received / 1048576) + " из " + Math.round(d.total / 1048576) + " МБ)";
+        } else {
+          if (!dl.hidden && state.dlVersion){
+            addLog("встроенный браузер " + esc(state.dlVersion) + " скачан — подробности в журнале");
+            state.dlVersion = "";
+          }
+          dl.hidden = true;
+        }
       }
     });
   }, APP_HB_MS);

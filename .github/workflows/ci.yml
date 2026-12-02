@@ -35,9 +35,34 @@ jobs:
       - run: node apps/web/tests/app_tests.js
         env:
           FS_APP_REQUIRE_BROWSER: "1"
+      # встроенный браузер (Chrome for Testing): тесты помощника поднимают
+      # ровно тот же бинарник, что будет у пользователя, — скачиваем его один
+      # раз и держим в кэше по версии (иначе 205 МБ на каждый прогон)
+      - name: Версия стабильного Chrome for Testing
+        id: cft
+        run: |
+          v=$(curl -fsSL https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{process.stdout.write(String(JSON.parse(s).channels.Stable.version))})')
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Кэш Chrome for Testing
+        id: cache-cft
+        uses: actions/cache@v6
+        with:
+          path: ~/chrome-for-testing
+          key: cft-${{ steps.cft.outputs.version }}-linux64
+      - name: Скачать Chrome for Testing
+        if: steps.cache-cft.outputs.cache-hit != 'true'
+        run: |
+          v='${{ steps.cft.outputs.version }}'
+          curl -fsSL -o /tmp/cft.zip "https://storage.googleapis.com/chrome-for-testing-public/$v/linux64/chrome-linux64.zip"
+          mkdir -p "$HOME/chrome-for-testing" && unzip -q /tmp/cft.zip -d "$HOME/chrome-for-testing"
+      - name: Chrome for Testing на месте
+        run: "$HOME/chrome-for-testing/chrome-linux64/chrome" --version
       # помощник (этап 3): HTTP API, настоящий обход источников в Chromium
       # (на машине сборки есть Chrome), сборщик одного исполняемого файла (шаг 6)
       # и проверка готового файла — в том числе настоящим обходом источников.
+      # FS_BROWSER — Chrome for Testing: системный обход и встроенный (фейковая
+      # установка — симлинк на него) идут тем же бинарником, что у пользователя.
       # Хвост прогона пишется в файл: строки провалов уходят в аннотации —
       # причину сбоя видно без входа в GitHub
       - run: |
@@ -45,6 +70,7 @@ jobs:
           node apps/helper/tests/helper_tests.js 2>&1 | tee helper-tests.log
         env:
           FS_HELPER_REQUIRE_BROWSER: "1"
+          FS_BROWSER: /home/runner/chrome-for-testing/chrome-linux64/chrome
       - name: Провалы тестов помощника — в аннотации
         if: failure()
         run: |
@@ -55,6 +81,7 @@ jobs:
       - run: node apps/helper/build.js --out helper-build --smoke
         env:
           FS_HELPER_REQUIRE_BROWSER: "1"
+          FS_BROWSER: /home/runner/chrome-for-testing/chrome-linux64/chrome
       # выпуск (шаги 5 и 6): папка dist/ собирается, воспроизводится и описывается
       # заметками. Архив помощника этой системы (helper-build) в неё не
       # подставляется: помощник входит в выпуск всеми системами сразу

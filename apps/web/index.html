@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="you.market — честный поиск товаров: строка поиска и карточки. Выдачу приносят ваши собственные вкладки, всё считается в браузере.">
-<meta name="you-market-version" content="3.7.0">
+<meta name="you-market-version" content="3.8.0">
 <title>you.market — честный поиск товаров</title>
 <style>
 /* ============================================================================
@@ -232,6 +232,12 @@ details#hidbox > summary{cursor:pointer;color:var(--ink2);font-size:14px}
   color:var(--ink2);background:rgba(255,255,255,.75);cursor:pointer}
 /* единственный найденный браузер — выбрать нечего, но видно каким */
 .appcur{flex:none;font-size:12.5px;color:var(--ink2);white-space:nowrap}
+/* прогресс скачивания встроенного браузера — строка в плашке приложения */
+.appdl{flex:none;max-width:40vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink);font-weight:500}
+/* настройка: обновлять встроенный браузер автоматически */
+.appupd{flex:none;display:flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;color:var(--ink2)}
+.appupd input{flex:none;margin:0;cursor:pointer;accent-color:var(--btn)}
+.appupd i{font-style:normal}
 /* кнопка «журнал» в плашке приложения (отладка — скопировать/скачать журнал) */
 .appj{flex:none;border:1px solid var(--line);cursor:pointer;border-radius:999px;padding:5px 12px;font-size:12.5px;
   color:var(--ink2);background:rgba(255,255,255,.75)}
@@ -272,7 +278,8 @@ details#hidbox > summary{cursor:pointer;color:var(--ink2);font-size:14px}
 .hr-step.err .hr-dot{color:#b3423a}
 .hr-state{color:var(--ink3);text-align:left}
 @keyframes hrpulse{50%{opacity:.3}}
-@media (max-width:640px){.appbar{top:auto;bottom:10px;right:10px;padding:5px 6px 5px 12px;gap:8px}}
+@media (max-width:640px){.appbar{top:auto;bottom:10px;right:10px;padding:5px 6px 5px 12px;gap:8px}
+  .appupd i{display:none}.appdl{max-width:34vw}}
 
 /* ---- окно-анимация (#fsWorker) ------------------------------------------- */
 body.worker-mode main{display:none}
@@ -564,13 +571,13 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
 
 <div id="relayDash" role="status" aria-live="polite" hidden></div>
 
-<script src="bridge-lib.js?v=3.7.0"></script>
-<script src="filter-core.js?v=3.7.0"></script>
-<script src="core.js?v=3.7.0"></script>
-<script src="planner.js?v=3.7.0"></script>
-<script src="shuttle.js?v=3.7.0"></script>
-<script src="channels.js?v=3.7.0"></script>
-<script src="app.js?v=3.7.0"></script>
+<script src="bridge-lib.js?v=3.8.0"></script>
+<script src="filter-core.js?v=3.8.0"></script>
+<script src="core.js?v=3.8.0"></script>
+<script src="planner.js?v=3.8.0"></script>
+<script src="shuttle.js?v=3.8.0"></script>
+<script src="channels.js?v=3.8.0"></script>
+<script src="app.js?v=3.8.0"></script>
 <script>
   // ссылки на скрипт-мост: абсолютные — чтобы работали и с file://
   (function(){
