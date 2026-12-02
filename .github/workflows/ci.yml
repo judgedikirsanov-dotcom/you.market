@@ -74,7 +74,11 @@ jobs:
       - name: Провалы тестов помощника — в аннотации
         if: failure()
         run: |
-          grep -E '✗|ПРОВАЛ|ОШИБКА' helper-tests.log | head -12 | while IFS= read -r line; do
+          {
+            grep -E '✗|ПРОВАЛ|ОШИБКА' helper-tests.log 2>/dev/null | head -8
+            echo '— хвост журнала:'
+            tail -n 10 helper-tests.log 2>/dev/null
+          } | head -20 | while IFS= read -r line; do
             printf '::error::%s\n' "${line:0:240}"
           done || true
       - run: node apps/helper/tests/build_tests.js
