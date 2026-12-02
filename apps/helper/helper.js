@@ -841,32 +841,50 @@ function extractPackage(pkgPath, tmpDir, osName, log){
   if (osName === "win32"){
     // MSI: штатная административная установка (msiexec /a) достаёт файлы без
     // установки в систему. Куда именно лягут файлы — решает таблица Directory
-    // конкретного MSI, поэтому chrome.exe ищем по дереву (с приоритетом
-    // привычного Google/Chrome/Application). При неудаче — 7z, если он есть
-    // на машине (7z понимает MSI напрямую); в ошибку попадает и хвост
-    // журнала msiexec (ключ /l*v), чтобы причина была видна без входа в систему
+    // конкретного MSI, поэтому chrome.exe ищем по всему дереву. Если msiexec
+    // не дал файла (бывает и с кодом 0) — пробуем 7z: он читает MSI напрямую
+    // и есть почти везде, включая машины сборки. В ошибку попадают хвост
+    // журнала msiexec (/l*v) и список распакованного — причина видна сразу
     const msiLog = path.join(path.dirname(tmpDir), ".msiexec.log");
     log("браузер приложения: распаковываю MSI (msiexec /a, без установки в систему)…");
-    const r = spawnSync("msiexec", ["/a", pkgPath, "/qn", "/l*v", msiLog, "TARGETDIR=" + tmpDir],
+    const r = spawnSync("msiexec", ["/a", pkgPath, "/qn", "/l*v", msiLog, "TARGETDIR=" + tmpDir + path.sep],
                         { encoding: "utf8", timeout: EXTRACT_MS });
     const msiTail = function(){
-      try { return String(fs.readFileSync(msiLog, "utf8")).slice(-600); } catch (e){ return ""; }
+      try { return String(fs.readFileSync(msiLog, "utf8")).split(/\r?\n/).filter(Boolean).slice(-3).join(" | "); }
+      catch (e){ return ""; }
+    };
+    const treeList = function(){
+      try {
+        const names = [];
+        (function walk(d, depth){
+          if (depth > 4 || names.length > 14) return;
+          for (const n of fs.readdirSync(d)){
+            const p = path.join(d, n);
+            names.push(n + (fs.statSync(p).isDirectory() ? "/" : ""));
+            if (fs.statSync(p).isDirectory()) walk(p, depth + 1);
+          }
+        })(tmpDir, 0);
+        return names.join(", ") || "(пусто)";
+      } catch (e){ return "(не прочиталось: " + e.message + ")"; }
     };
     let exe = findChromeExe(tmpDir);
-    if ((r.error || r.status !== 0) && !exe){
-      let said = "msiexec не распаковал MSI — код " + (r.error ? r.error.message : r.status);
-      const tail = msiTail().split(/\r?\n/).filter(Boolean).slice(-3).join(" | ");
-      if (tail) said += "; " + tail;
+    let said = "";
+    if (r.error || r.status !== 0) said = "msiexec не распаковал MSI — код " + (r.error ? r.error.message : r.status);
+    else if (!exe) said = "msiexec отработал (код 0), но chrome.exe не дал — в распаковке: " + treeList();
+    if (said){
+      const tail = msiTail();
+      if (tail) said += "; журнал msiexec: " + tail;
       log("браузер приложения: " + said + " — пробую 7z", "warn");
       const z = spawnSync("7z", ["x", "-y", "-o" + tmpDir, pkgPath], { encoding: "utf8", timeout: EXTRACT_MS });
       exe = findChromeExe(tmpDir);
-      if ((z.error || z.status !== 0) && !exe)
-        throw new Error(said + "; 7z тоже не смог — код " + (z.error ? z.error.message : z.status) +
-                        (z.stderr ? "; " + String(z.stderr).slice(-200) : ""));
-      if (!exe) throw new Error("msiexec/7z отработали, но chrome.exe в распакованном MSI не найден");
-    } else if (!exe)
-      throw new Error("msiexec отработал, но chrome.exe в распакованном MSI не найден" +
-                      (r.status !== 0 ? " (код " + r.status + ")" : ""));
+      if (!exe){
+        if (z.error || z.status !== 0)
+          throw new Error(said + "; 7z тоже не смог — код " + (z.error ? z.error.message : z.status) +
+                          (z.stderr ? "; " + String(z.stderr).slice(-200) : ""));
+        throw new Error(said + "; 7z отработал, но chrome.exe не найден — в распаковке: " + treeList());
+      }
+      log("браузер приложения: 7z вытащил chrome.exe там, где msiexec не смог", "warn");
+    }
     try { fs.unlinkSync(msiLog); } catch (x){}
     return exe;
   }
