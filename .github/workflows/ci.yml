@@ -127,10 +127,10 @@ jobs:
         shell: bash
         run: |
           {
+            echo '— хвост журнала сборки:'
+            tail -n 30 helper-build.log 2>/dev/null
             grep -E '^✗' helper-build.log 2>/dev/null | head -3
-            echo '— хвост журнала:'
-            tail -n 10 helper-build.log 2>/dev/null
-          } | head -10 | while IFS= read -r line; do
+          } | tail -n 10 | while IFS= read -r line; do
             printf '::error::%s\n' "${line:0:240}"
           done || true
       - name: Журнал сборки — в сводку

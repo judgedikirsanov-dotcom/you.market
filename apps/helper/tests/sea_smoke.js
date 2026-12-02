@@ -255,8 +255,16 @@ async function startExe(args, setup, env){
     h = await startExe(["--headless", "--pause", "0", "--no-browser-update"]
                        .concat(net.browserArgs.flatMap((a) => ["--browser-arg", a])).concat(extra),
                        (dir) => {
-                         fs.mkdirSync(path.dirname(path.join(dir, "browser", embVer, rel)), { recursive: true });
-                         fs.symlinkSync(browser.path, path.join(dir, "browser", embVer, rel));
+                         const verDir = path.join(dir, "browser", embVer);
+                         fs.mkdirSync(verDir, { recursive: true });
+                         // windows: симлинк на файл без прав администратора не
+                         // создать (EPERM валит весь смоук) — ставим соединение
+                         // (junction) на настоящую папку браузера: chrome.exe
+                         // внутри настоящий, со своими библиотеками
+                         if (process.platform === "win32")
+                           fs.symlinkSync(path.dirname(browser.path), path.join(verDir, "chrome-" + plat), "junction");
+                         else
+                           fs.symlinkSync(browser.path, path.join(verDir, rel));
                          fs.writeFileSync(path.join(dir, "browser", "installed.json"),
                            JSON.stringify({ current: embVer, previous: "", fails: 0, failedVersion: "",
                                             checkedAt: Date.now(), currentAt: Date.now(), autoUpdate: true }));
