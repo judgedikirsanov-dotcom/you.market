@@ -232,11 +232,26 @@ async function startExe(args, setup, env){
   }
 
   console.log("настоящий обход встроенным браузером");
+  // для фейковой установки нужен браузер, в папке которого лежит exe с именем
+  // Chrome for Testing (chrome.exe на windows, chrome на остальных): по
+  // умолчанию на windows может оказаться Edge — его папка содержит msedge.exe,
+  // и установленным встроенный тогда никто не признает
+  const exeName = process.platform === "win32" ? "chrome.exe" : "chrome";
+  const embSrc = browser
+    ? [browser.path].concat(H.browserCandidates({}).map((c) => c.path))
+        .find((p) => { try { return !!p && fs.existsSync(path.join(path.dirname(p), exeName)); } catch (e){ return false; } })
+    : null;
   if (!browser || !openssl){
     const why = !browser ? "нет браузера на Chromium" : "нет openssl";
     if (process.env.FS_HELPER_REQUIRE_BROWSER === "1"){
       failed++;
       console.log("  ✗ нужен браузер и openssl (FS_HELPER_REQUIRE_BROWSER=1) — " + why);
+    } else { skipped++; console.log("  · пропущено: " + why); }
+  } else if (!embSrc){
+    const why = "нет браузера, в папке которого лежит " + exeName + " (по умолчанию может оказаться Edge с msedge.exe)";
+    if (process.env.FS_HELPER_REQUIRE_BROWSER === "1"){
+      failed++;
+      console.log("  ✗ фейковая установка встроенного — " + why);
     } else { skipped++; console.log("  · пропущено: " + why); }
   } else {
     const net = await FN.startFakeNet();
@@ -247,7 +262,6 @@ async function startExe(args, setup, env){
     // приёмки. Без --browser: установленный встроенный — основной по умолчанию
     const embVer = "158.0.8127.88";
     const plat = H.cftPlatform();
-    const rel = path.join("chrome-" + plat, process.platform === "win32" ? "chrome.exe" : "chrome");
     // без FS_BROWSER в окружении: встроенный должен стать основным сам, без
     // ручного выбора — ручной выбор (--browser, FS_BROWSER) сильнее встроенного
     const envNoFs = Object.assign({}, process.env);
@@ -255,16 +269,16 @@ async function startExe(args, setup, env){
     h = await startExe(["--headless", "--pause", "0", "--no-browser-update"]
                        .concat(net.browserArgs.flatMap((a) => ["--browser-arg", a])).concat(extra),
                        (dir) => {
-                         const verDir = path.join(dir, "browser", embVer);
-                         fs.mkdirSync(verDir, { recursive: true });
+                         const embDir = path.join(dir, "browser", embVer, "chrome-" + plat);
+                         fs.mkdirSync(embDir, { recursive: true });
                          // windows: симлинк на файл без прав администратора не
                          // создать (EPERM валит весь смоук) — ставим соединение
                          // (junction) на настоящую папку браузера: chrome.exe
                          // внутри настоящий, со своими библиотеками
                          if (process.platform === "win32")
-                           fs.symlinkSync(path.dirname(browser.path), path.join(verDir, "chrome-" + plat), "junction");
+                           fs.symlinkSync(path.dirname(embSrc), embDir, "junction");
                          else
-                           fs.symlinkSync(browser.path, path.join(verDir, rel));
+                           fs.symlinkSync(embSrc, path.join(embDir, exeName));
                          fs.writeFileSync(path.join(dir, "browser", "installed.json"),
                            JSON.stringify({ current: embVer, previous: "", fails: 0, failedVersion: "",
                                             checkedAt: Date.now(), currentAt: Date.now(), autoUpdate: true }));
