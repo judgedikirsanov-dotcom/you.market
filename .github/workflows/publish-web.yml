@@ -22,6 +22,13 @@ jobs:
       - run: node apps/ext/tests/bg_tests.js
       - run: node tools/build_bookmarklet.js --check
       - run: node tools/check_versions.js
+      # сквозной проверке расширения нужен Chromium: помощник системные
+      # браузеры больше не подбирает (обход — только собственный Chrome),
+      # поэтому путь раннера передаём явно
+      - name: Браузер раннера — для сквозной проверки
+        run: |
+          b="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)"
+          if [ -n "$b" ]; then echo "FS_BROWSER=$b" >> "$GITHUB_ENV"; else echo "на раннере нет Chromium" >&2; fi
       - run: node apps/ext/tests/ext_e2e.js
         env:
           FS_EXT_REQUIRE_BROWSER: "1"
