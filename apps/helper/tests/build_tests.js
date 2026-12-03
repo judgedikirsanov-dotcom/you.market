@@ -200,7 +200,9 @@ function freePort(){
     eq(B.ZIP_FILES.slice().sort(), B.ZIP_FILES, "состав архива перечислен по алфавиту: " + B.ZIP_FILES.join(", "));
     const rd = B.readmeText(ver, "v24.0.0");
     ok(rd.indexOf("версия " + ver) > 0 && rd.indexOf("v" + ver) > 0, "README архива называет версию " + ver);
-    [ "you-market-helper", "127.0.0.1:8765", "окно приложения", "браузере", "по умолчанию", "SmartScreen", "com.apple.quarantine", "LICENSE.txt", "LICENSE-nodejs.txt", "v24.0.0", "--help" ].forEach(function(s){
+    [ "you-market-helper", "127.0.0.1:8765", "окно приложения", "браузере", "без всплывающих окон",
+      "you-market-helper-data", "7z.exe", "LICENSE-7zip.txt", "SmartScreen", "com.apple.quarantine",
+      "LICENSE.txt", "LICENSE-nodejs.txt", "v24.0.0", "--help" ].forEach(function(s){
       ok(rd.indexOf(s) >= 0, "в README архива есть: " + s);
     });
     ok(!/undefined|NaN|TODO|XXX/.test(rd), "в README архива нет undefined / NaN / TODO");
