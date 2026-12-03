@@ -839,11 +839,13 @@ function debDataTar(buf){
 function extractPackage(pkgPath, tmpDir, osName, log){
   fs.mkdirSync(tmpDir, { recursive: true });
   if (osName === "win32"){
-    // MSI: штатная административная установка (msiexec /a) достаёт файлы без
-    // установки в систему. Куда именно лягут файлы — решает таблица Directory
-    // конкретного MSI, поэтому chrome.exe ищем по всему дереву. Если msiexec
-    // не дал файла (бывает и с кодом 0) — пробуем 7z: он читает MSI напрямую
-    // и есть почти везде, включая машины сборки. В ошибку попадают хвост
+    // MSI Google Chrome (с 2025 года, WiX+updater) не отдаёт файлы через
+    // msiexec /a — административная установка просто копирует сам MSI
+    // (админ-образ) без файлов Chrome, проверено на MSI 158.0.8127.108.
+    // Всё, что внутри, — цепочка архивов: setup.exe (7z-SFX) → updater.7z →
+    // chrome_installer.exe (SFX) → chrome.7z → Chrome-bin/<версия>/chrome.exe.
+    // Поэтому после штатной попытки msiexec /a идёт 7z: вскрывает MSI и все
+    // вложенные архивы сам (подробности в цикле ниже). В ошибку попадают хвост
     // журнала msiexec (/l*v) и список распакованного — причина видна сразу
     const msiLog = path.join(path.dirname(tmpDir), ".msiexec.log");
     log("браузер приложения: распаковываю MSI (msiexec /a, без установки в систему)…");
@@ -877,31 +879,32 @@ function extractPackage(pkgPath, tmpDir, osName, log){
       log("браузер приложения: " + said + " — пробую 7z", "warn");
       const z = spawnSync("7z", ["x", "-y", "-o" + tmpDir, pkgPath], { encoding: "utf8", timeout: EXTRACT_MS });
       exe = findChromeExe(tmpDir);
-      // MSI хранит файлы во встроенных CAB: первый проход 7z достаёт сами
-      // кабинеты (на настоящем MSI Google Chrome это ровно так и происходит),
-      // chrome.exe появляется после второго прохода по ним. Кабинет может
-      // называться по-разному (.cab или имя потока без расширения) — пробуем
-      // сначала *.cab, затем большие файлы, 7z сам опознаёт формат
-      for (let round = 0; !exe && round < 2; round++){
-        const found = round === 0 ? cabCandidates(tmpDir) : bigCandidates(tmpDir);
-        if (!found.length) break;
-        log("браузер приложения: 7z вытащил кандидатов на cab (" + found.length +
-            " шт.) — распаковываю вторым проходом…");
-        for (const c of found){
-          const outDir = c + ".x";
-          const r2 = spawnSync("7z", ["x", "-y", "-o" + outDir, c], { encoding: "utf8", timeout: EXTRACT_MS });
+      // «Луковичный» цикл: каждый найденный архив (.cab/.7z/.zip, большие
+      // потоки без расширения, большие SFX-EXE) 7z вскрывает в свою короткую
+      // папку x0_0, x1_0… (глубина пути на windows ограничена 260 символами),
+      // и так до появления chrome.exe — до пяти кругов
+      const tried = [];
+      for (let round = 0; !exe && round < 5; round++){
+        const fresh = archiveCandidates(tmpDir).filter((p) => tried.indexOf(p) < 0);
+        if (!fresh.length) break;
+        log("браузер приложения: вскрываю вложенные архивы (" + fresh.length +
+            " шт., круг " + (round + 1) + ")…");
+        for (let i = 0; i < fresh.length; i++){
+          tried.push(fresh[i]);
+          const outDir = path.join(tmpDir, "x" + round + "_" + i);
+          const r2 = spawnSync("7z", ["x", "-y", "-o" + outDir, fresh[i]], { encoding: "utf8", timeout: EXTRACT_MS });
           if (r2.error || r2.status !== 0){ try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (x){} }
         }
         exe = findChromeExe(tmpDir);
       }
-      if (exe) exe = normalizeWinTree(tmpDir, exe) || exe;
+      if (exe) exe = normalizeWinTree(tmpDir, exe, tried) || exe;
       if (!exe){
         if (z.error && z.error.code === "ENOENT")
           throw new Error(said + "; 7z не найден — установи 7-Zip (7-zip.org) и нажми «обновить» ещё раз");
         if (z.error || z.status !== 0)
           throw new Error(said + "; 7z тоже не смог — код " + (z.error ? z.error.message : z.status) +
                           (z.stderr ? "; " + String(z.stderr).slice(-200) : ""));
-        throw new Error(said + "; 7z отработал (включая cab), но chrome.exe не найден — в распаковке: " + treeList());
+        throw new Error(said + "; 7z вскрыл " + tried.length + " архив(ов), но chrome.exe не найден — в распаковке: " + treeList());
       }
       log("браузер приложения: 7z вытащил chrome.exe там, где msiexec не смог", "warn");
     }
@@ -945,11 +948,13 @@ function findChromeExe(root){
   return good || found[0] || null;
 }
 
-// кандидаты на встроенный CAB MSI: файлы с расширением .cab в дереве
-function cabCandidates(root){
+// кандидаты на архив внутри распаковки: .cab/.7z/.zip, большие файлы без
+// расширения (потоки MSI) и большие .exe (SFX-инсталляторы). Настоящие файлы
+// Chrome (dll/pak и прочие мелкие exe) не трогаем
+function archiveCandidates(root){
   const out = [];
   (function walk(d, depth){
-    if (depth > 4 || out.length > 12) return;
+    if (depth > 6 || out.length > 12) return;
     let names = [];
     try { names = fs.readdirSync(d); } catch (e){ return; }
     for (const n of names){
@@ -957,35 +962,20 @@ function cabCandidates(root){
       let st = null;
       try { st = fs.statSync(p); } catch (e){ continue; }
       if (st.isDirectory()) walk(p, depth + 1);
-      else if (/\.cab$/i.test(n)) out.push(p);
-    }
-  })(root, 0);
-  return out;
-}
-
-// поток CAB внутри MSI может лежать без расширения — большие файлы тоже
-// пробуем, 7z опознаёт формат сам; не распознал — папка удаляется
-function bigCandidates(root){
-  const out = [];
-  (function walk(d, depth){
-    if (depth > 4 || out.length > 6) return;
-    let names = [];
-    try { names = fs.readdirSync(d); } catch (e){ return; }
-    for (const n of names){
-      const p = path.join(d, n);
-      let st = null;
-      try { st = fs.statSync(p); } catch (e){ continue; }
-      if (st.isDirectory()) walk(p, depth + 1);
-      else if (st.size > 20 * 1048576 && !/\.cab$/i.test(n)) out.push(p);
+      else {
+        const isArchive = /\.(cab|7z|zip)$/i.test(n);
+        const noExt = !/\.[a-z0-9]{1,5}$/i.test(n);
+        const bigSfx = st.size > 100 * 1048576 && /\.exe$/i.test(n);
+        if ((isArchive || noExt || bigSfx) && st.size > 8 * 1048576) out.push(p);
+      }
     }
   })(root, 0);
   return out;
 }
 
 // выравниваем дерево под то, что ждёт exeOf: Google/Chrome/Application/chrome.exe
-// прямо в корне распаковки. 7z кладёт содержимое кабина в свою папку (.x) —
-// поднимаем наверх и убираем мусор от распаковки, чтобы он не попал в папку версии
-function normalizeWinTree(root, exe){
+// прямо в корне распаковки, и убираем мусор от промежуточных распаковок
+function normalizeWinTree(root, exe, tried){
   const rel = path.relative(root, exe).split(path.sep);
   let gi = -1;
   for (let i = 0; i + 2 < rel.length; i++){
@@ -993,7 +983,8 @@ function normalizeWinTree(root, exe){
   }
   try {
     if (gi < 0){
-      // плоская распаковка: всё, что лежит рядом с chrome.exe, — это Application
+      // плоская распаковка (Chrome-bin/<версия>/…): всё, что рядом с chrome.exe,
+      // и есть Application
       const from = path.dirname(exe);
       if (path.relative(from, root) === "") return null;
       const appDir = path.join(root, "Google", "Chrome", "Application");
@@ -1005,9 +996,11 @@ function normalizeWinTree(root, exe){
       for (const n of fs.readdirSync(src)) fs.renameSync(path.join(src, n), path.join(root, n));
       fs.rmSync(src, { recursive: true, force: true });
     }
+    // распакованные архивы и их короткие папки x0_0… больше не нужны
     for (const n of fs.readdirSync(root)){
-      if (/\.cab(\.x)?$/i.test(n)) fs.rmSync(path.join(root, n), { recursive: true, force: true });
+      if (/^x\d+_\d+$/.test(n)) fs.rmSync(path.join(root, n), { recursive: true, force: true });
     }
+    for (const p of tried || []){ try { fs.rmSync(p, { force: true }); } catch (e){} }
   } catch (e){ return null; }
   return findChromeExe(root);
 }
@@ -2057,4 +2050,5 @@ module.exports = { createHelper: createHelper, parseArgs: parseArgs, parseOrigin
                    defaultBrowser: defaultBrowser, openAppWindow: openAppWindow, HELP: HELP,
                    createBrowserEnv: createBrowserEnv, probeBrowser: probeBrowser, downloadFile: downloadFile,
                    chromePlatform: chromePlatform, chromePackageUrl: chromePackageUrl, debDataTar: debDataTar,
+                   archiveCandidates: archiveCandidates, normalizeWinTree: normalizeWinTree, findChromeExe: findChromeExe,
                    CHROME_WIN_URL: CHROME_WIN_URL, CHROME_LINUX_URL: CHROME_LINUX_URL, BROWSER_DIR: BROWSER_DIR };
