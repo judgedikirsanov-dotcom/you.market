@@ -2585,17 +2585,21 @@ function renderBrowserUI(j2){
   var j = j2 || state.appInfo || {};
   var d = j.browserInstall || null;
   var installed = !!(j.browsers && j.browsers[0] && j.browsers[0].embedded);
+  // системный Chromium (Edge, Chrome, Brave) — обход уже идёт им, своего
+  // Chrome не навязываем: окно установки только когда обойти нечем
+  var hasSys = !!(j.browsers && j.browsers.some(function(b){ return !b.embedded; }));
   var supported = !!(j.browserEnv && j.browserEnv.supported);
   var busy = !!(d && d.phase && d.phase !== "done" && d.phase !== "error");
   // перерисовка только по изменению состояния — кнопки не дёргаются под курсором
-  var sig = [state.appMode ? 1 : 0, supported ? 1 : 0, installed ? 1 : 0, busy ? 1 : 0,
+  var sig = [state.appMode ? 1 : 0, supported ? 1 : 0, installed ? 1 : 0, hasSys ? 1 : 0, busy ? 1 : 0,
              d && d.phase, d && d.percent, installed ? j.browsers[0].version : ""].join("|");
   if (sig === state.browserSig) return;
   state.browserSig = sig;
-  // окно установки первого запуска: пока своего Chrome нет
+  // окно установки первого запуска: своего Chrome нет и ни один браузер
+  // на Chromium в системе не нашёлся — обходить нечем
   var card = $("appInstall");
   if (card){
-    var need = state.appMode && supported && !installed;
+    var need = state.appMode && supported && !installed && !hasSys;
     card.hidden = !need;
     var btn = $("appInstallBtn");
     var note = $("appInstallNote");
@@ -2606,7 +2610,11 @@ function renderBrowserUI(j2){
         btn.setAttribute("data-bound", "1");
         btn.addEventListener("click", function(){ if (!btn.disabled) browserInstallStart(); });
       }
-      if (note){ note.hidden = !busy; if (busy) note.textContent = browserInstallText(d); }
+      // ошибка установки видна в этом же окне, а не только в журнале
+      if (note){
+        note.hidden = !(busy || (d && d.phase === "error"));
+        if (!note.hidden) note.textContent = browserInstallText(d);
+      }
     }
   }
   // карточка в настройках

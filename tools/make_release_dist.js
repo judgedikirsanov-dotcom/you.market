@@ -69,9 +69,12 @@ const HELPER_APK_INFO = "build-info-android.json";
 const HELPER_ALL = HELPER_ZIPS.concat([HELPER_APK]);
 const HELPER_EXE = { "fs-helper-windows-x64.zip": "you-market-helper.exe",
                      "fs-helper-linux-x64.zip": "you-market-helper" };
-// состав архива помощника — тот же, что кладёт apps/helper/build.js (по алфавиту)
+// состав архива помощника — тот же, что кладёт apps/helper/build.js (по алфавиту).
+// Windows: ещё и свой распаковщик 7z (7z.dll, 7z.exe и его лицензия) — им
+// помощник вскрывает дистрибутив Chrome, не требуя установленного 7-Zip
 function helperFiles(name){
-  return ["LICENSE-nodejs.txt", "LICENSE.txt", "README.txt", "build-info.json", HELPER_EXE[name]];
+  const extra = name === "fs-helper-windows-x64.zip" ? ["7z.dll", "7z.exe", "LICENSE-7zip.txt"] : [];
+  return extra.concat(["LICENSE-nodejs.txt", "LICENSE.txt", "README.txt", "build-info.json", HELPER_EXE[name]]);
 }
 // строка, по которой в исполняемом файле помощника узнаётся номер версии
 // (совпадает с versionNeedle в apps/helper/build.js)

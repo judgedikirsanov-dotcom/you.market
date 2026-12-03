@@ -249,10 +249,20 @@ const HELP = [
 ].join("\n");
 
 // ---- где что лежит --------------------------------------------------------------
-// папка данных помощника в профиле пользователя; её можно удалить — тогда
-// помощник начнёт с чистым профилем браузера
+// папка данных помощника. Сборка (один исполняемый файл) — переносимая установка:
+// данные лежат рядом с самой программой, в папке, куда распаковали архив, —
+// вместе с ними и свой Chrome (browser/<версия>), как договаривались: увидели
+// папку приложения — увидели всё. Не пишется (только для чтения) — откатываемся
+// в профиль пользователя. Запуск из репозитория (node helper.js) — профиль
+// пользователя: рабочее дерево не засоряем
+let IS_SEA = false;
+try { IS_SEA = !!require("node:sea").isSea(); } catch (e){}
 function dataDir(env){
   env = env || process.env;
+  if (IS_SEA){
+    const beside = path.join(path.dirname(process.execPath), "you-market-helper-data");
+    try { fs.mkdirSync(beside, { recursive: true }); return beside; } catch (e){}
+  }
   if (process.platform === "win32")
     return path.join(env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "you-market-helper");
   if (process.platform === "darwin")
@@ -778,15 +788,19 @@ function warmupBrowser(H){
 // ---- окружение браузера приложения (свой Google Chrome) ----------------------------
 // Помощник владеет браузером целиком: скачивает официальный дистрибутив
 // Google Chrome (Windows — MSI, Linux — deb) с dl.google.com и распаковывает
-// его в свою папку данных — без установки в систему: без прав администратора,
+// его в папку приложения — без установки в систему: без прав администратора,
 // без реестра, ярлыков и аптов; системные браузеры пользователя не трогаем.
-// Обычный Chrome, без пометки «для тестирования». Версии живут в
-// ПАПКА_ДАННЫХ/browser/<версия>/, решение — в installed.json: текущая и
-// предыдущая (пока новая не доказала запуск, старая жива). Установка —
-// атомарная: распаковка в служебную папку, приёмочный запуск, один rename.
-// Обновление и удаление — только вручную, кнопками в настройках приложения:
-// автоматического режима нет. Никакого перераспространения: скачиваем сами,
-// по HTTPS, только с dl.google.com — дистрибутив и больше ничего
+// Обычный Chrome, без пометки «для тестирования». Чтобы вскрыть MSI-луковицу
+// (MSI → cab → setup.exe → updater.7z → chrome_installer.exe → chrome.7z),
+// рядом с помощником едет сам распаковщик — официальные 7z.exe и 7z.dll
+// ложатся в архив приложения при сборке: ставить на машину пользователя
+// не нужно ничего. Версии живут в ПАПКА_ДАННЫХ/browser/<версия>/, решение —
+// в installed.json: текущая и предыдущая (пока новая не доказала запуск,
+// старая жива). Установка — атомарная: распаковка в служебную папку,
+// приёмочный запуск, один rename. Обновление и удаление — только вручную,
+// кнопками в настройках приложения: автоматического режима нет. Никакого
+// перераспространения: скачиваем сами, по HTTPS, только с dl.google.com —
+// дистрибутив и больше ничего
 const CHROME_WIN_URL = "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi";
 const CHROME_LINUX_URL = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb";
 const BROWSER_DIR = "browser";                    // подпапка своего Chrome в папке данных
@@ -809,6 +823,19 @@ function chromePackageUrl(platform, base){
   if (platform === "win64") return base ? base + "/chrome.msi" : CHROME_WIN_URL;
   if (platform === "linux64") return base ? base + "/chrome.deb" : CHROME_LINUX_URL;
   throw new Error("для этой системы своего Chrome нет");
+}
+
+// свой распаковщик 7z: официальные 7z.exe и 7z.dll едут в архиве приложения
+// рядом с самой программой — для распаковки дистрибутива Chrome пользователю
+// не нужно ставить на машину ничего. Рядом нет (архив распаковали не целиком) —
+// пробуем PATH (в репозитории и на CI 7z есть системный); нет нигде — честная
+// ошибка: переустановить ничего не нужно, достаточно распаковать архив целиком
+function sevenZipExe(){
+  if (IS_SEA){
+    const p = path.join(path.dirname(process.execPath), "7z.exe");
+    try { if (fs.statSync(p).isFile()) return p; } catch (e){}
+  }
+  return whichSync("7z");
 }
 
 // ---- deb без зависимостей: ar-контейнер читаем сами -------------------------------
@@ -839,6 +866,20 @@ function debDataTar(buf){
 function extractPackage(pkgPath, tmpDir, osName, log){
   fs.mkdirSync(tmpDir, { recursive: true });
   if (osName === "win32"){
+    const treeList = function(){
+      try {
+        const names = [];
+        (function walk(d, depth){
+          if (depth > 4 || names.length > 14) return;
+          for (const n of fs.readdirSync(d)){
+            const p = path.join(d, n);
+            names.push(n + (fs.statSync(p).isDirectory() ? "/" : ""));
+            if (fs.statSync(p).isDirectory()) walk(p, depth + 1);
+          }
+        })(tmpDir, 0);
+        return names.join(", ") || "(пусто)";
+      } catch (e){ return "(не прочиталось: " + e.message + ")"; }
+    };
     // MSI Google Chrome (с 2025 года, WiX+updater) не отдаёт файлы через
     // msiexec /a — административная установка просто копирует сам MSI
     // (админ-образ) без файлов Chrome, проверено на MSI 158.0.8127.108.
@@ -855,20 +896,6 @@ function extractPackage(pkgPath, tmpDir, osName, log){
       try { return String(fs.readFileSync(msiLog, "utf8")).split(/\r?\n/).filter(Boolean).slice(-3).join(" | "); }
       catch (e){ return ""; }
     };
-    const treeList = function(){
-      try {
-        const names = [];
-        (function walk(d, depth){
-          if (depth > 4 || names.length > 14) return;
-          for (const n of fs.readdirSync(d)){
-            const p = path.join(d, n);
-            names.push(n + (fs.statSync(p).isDirectory() ? "/" : ""));
-            if (fs.statSync(p).isDirectory()) walk(p, depth + 1);
-          }
-        })(tmpDir, 0);
-        return names.join(", ") || "(пусто)";
-      } catch (e){ return "(не прочиталось: " + e.message + ")"; }
-    };
     let exe = findChromeExe(tmpDir);
     let said = "";
     if (r.error || r.status !== 0) said = "msiexec не распаковал MSI — код " + (r.error ? r.error.message : r.status);
@@ -876,8 +903,12 @@ function extractPackage(pkgPath, tmpDir, osName, log){
     if (said){
       const tail = msiTail();
       if (tail) said += "; журнал msiexec: " + tail;
-      log("браузер приложения: " + said + " — пробую 7z", "warn");
-      const z = spawnSync("7z", ["x", "-y", "-o" + tmpDir, pkgPath], { encoding: "utf8", timeout: EXTRACT_MS });
+      log("браузер приложения: " + said + " — пробую свой 7z", "warn");
+      const sz = sevenZipExe();
+      if (!sz)
+        throw new Error(said + "; распаковщика нет: 7z.exe и 7z.dll должны лежать рядом с программой — " +
+                        "распакуйте архив приложения целиком и попробуйте ещё раз (в PATH 7z тоже не найден)");
+      const z = spawnSync(sz, ["x", "-y", "-o" + tmpDir, pkgPath], { encoding: "utf8", timeout: EXTRACT_MS });
       exe = findChromeExe(tmpDir);
       // «Луковичный» цикл: каждый найденный архив (.cab/.7z/.zip, большие
       // потоки без расширения, большие SFX-EXE) 7z вскрывает в свою короткую
@@ -892,21 +923,20 @@ function extractPackage(pkgPath, tmpDir, osName, log){
         for (let i = 0; i < fresh.length; i++){
           tried.push(fresh[i]);
           const outDir = path.join(tmpDir, "x" + round + "_" + i);
-          const r2 = spawnSync("7z", ["x", "-y", "-o" + outDir, fresh[i]], { encoding: "utf8", timeout: EXTRACT_MS });
+          const r2 = spawnSync(sz, ["x", "-y", "-o" + outDir, fresh[i]], { encoding: "utf8", timeout: EXTRACT_MS });
           if (r2.error || r2.status !== 0){ try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (x){} }
         }
         exe = findChromeExe(tmpDir);
       }
       if (exe) exe = normalizeWinTree(tmpDir, exe, tried) || exe;
       if (!exe){
-        if (z.error && z.error.code === "ENOENT")
-          throw new Error(said + "; 7z не найден — установи 7-Zip (7-zip.org) и нажми «обновить» ещё раз");
         if (z.error || z.status !== 0)
-          throw new Error(said + "; 7z тоже не смог — код " + (z.error ? z.error.message : z.status) +
+          throw new Error(said + "; распаковщик не смог вскрыть дистрибутив — код " +
+                          (z.error ? z.error.message : z.status) +
                           (z.stderr ? "; " + String(z.stderr).slice(-200) : ""));
-        throw new Error(said + "; 7z вскрыл " + tried.length + " архив(ов), но chrome.exe не найден — в распаковке: " + treeList());
+        throw new Error(said + "; распаковщик вскрыл " + tried.length + " архив(ов), но chrome.exe не найден — в распаковке: " + treeList());
       }
-      log("браузер приложения: 7z вытащил chrome.exe там, где msiexec не смог", "warn");
+      log("браузер приложения: свой 7z вытащил chrome.exe там, где msiexec не смог", "warn");
     }
     try { fs.unlinkSync(msiLog); } catch (x){}
     return exe;
@@ -1563,8 +1593,11 @@ function createHelper(opts){
         // вкладками; между поисками ничего не перезапускается
         b = job.browser = await ensureApp();
       } else {
+        // обход системным браузером — без всплывающих окон: браузер поднимается
+        // невидимым и закрывается сам (окна «открылось-погасло» никому не нужны).
+        // Ключ --headed показывает окна — для отладки
         b = job.browser = await launchBrowser({ path: H.browser.path, name: H.browser.name, args: H.opts.browserArgs,
-                                                profile: H.profileDir, headless: H.headless, log: log });
+                                                profile: H.profileDir, headless: H.opts.headless !== false, log: log });
       }
       H.browser.version = b.version.replace(/^[^0-9]*/, "") || H.browser.version;
       if (job.cancelled) throw new Error("отменено");
@@ -1664,8 +1697,9 @@ function createHelper(opts){
     return { fsHelper: true, v: B.version, port: H.port, app: uiAvailable(),
              browser: H.browser ? { ok: true, name: H.browser.name, version: H.browser.version || null } :
                        { ok: false, error: "не найден браузер на Chromium (Chrome, Edge, Brave, Chromium)" },
-             // все найденные браузеры — приложение предлагает выбор, каким обходить
-             browsers: H.browsers.map((b) => ({ name: b.name, path: b.path })),
+             // все найденные браузеры — приложение предлагает выбор, каким обходить;
+             // embedded — свой Chrome (установлен в папку приложения), без него — системный
+             browsers: H.browsers.map((b) => ({ name: b.name, path: b.path, version: b.version || null, embedded: !!b.embedded })),
              running: !!(H.current && H.current.running), update: H.update,
              // свой Chrome: установлен (версия и папка) и ход установки (для
              // окна установки и настроек приложения)
@@ -2050,5 +2084,6 @@ module.exports = { createHelper: createHelper, parseArgs: parseArgs, parseOrigin
                    defaultBrowser: defaultBrowser, openAppWindow: openAppWindow, HELP: HELP,
                    createBrowserEnv: createBrowserEnv, probeBrowser: probeBrowser, downloadFile: downloadFile,
                    chromePlatform: chromePlatform, chromePackageUrl: chromePackageUrl, debDataTar: debDataTar,
+                   sevenZipExe: sevenZipExe,
                    archiveCandidates: archiveCandidates, normalizeWinTree: normalizeWinTree, findChromeExe: findChromeExe,
                    CHROME_WIN_URL: CHROME_WIN_URL, CHROME_LINUX_URL: CHROME_LINUX_URL, BROWSER_DIR: BROWSER_DIR };

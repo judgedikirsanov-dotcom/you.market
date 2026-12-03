@@ -201,13 +201,26 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       eq(Object.keys(dist.HELPER_EXE), dist.HELPER_ZIPS, "исполняемый файл задан для каждого архива");
       const mk = function(name, version, exeVersion){
         const platform = name.slice("fs-helper-".length, -".zip".length);
-        return B.zipDeflate([
-          { name: "LICENSE-nodejs.txt", data: Buffer.from("Node.js license\n"), mode: 0o100644 },
-          { name: "LICENSE.txt", data: Buffer.from("лицензия проекта\n"), mode: 0o100644 },
-          { name: "README.txt", data: Buffer.from("readme\n"), mode: 0o100644 },
-          { name: "build-info.json", data: Buffer.from(JSON.stringify({ name: "you-market-helper", version: version, platform: platform, node: "v24.0.0" }) + "\n"), mode: 0o100644 },
-          { name: dist.HELPER_EXE[name], data: Buffer.concat([Buffer.from("fake"), Buffer.from(dist.helperNeedle(exeVersion || version)), Buffer.alloc(5000)]), mode: 0o100755 }
-        ]);
+        // состав архива — ровно тот, что проверяет readHelpers (helperFiles):
+        // по алфавиту, исполняемый файл последним; в Windows-архиве — свой 7z
+        return B.zipDeflate(dist.helperFiles(name).map(function(n){
+          let data;
+          if (n === dist.HELPER_EXE[name])
+            data = Buffer.concat([Buffer.from("fake"), Buffer.from(dist.helperNeedle(exeVersion || version)), Buffer.alloc(5000)]);
+          else if (n === "build-info.json")
+            data = Buffer.from(JSON.stringify({ name: "you-market-helper", version: version, platform: platform, node: "v24.0.0" }) + "\n");
+          else if (n === "7z.exe" || n === "7z.dll")
+            data = Buffer.concat([Buffer.from("7z-фальшивка"), Buffer.alloc(2000)]);
+          else if (n === "LICENSE-7zip.txt")
+            data = Buffer.from("7-Zip license (LGPL)\n");
+          else if (n === "LICENSE-nodejs.txt")
+            data = Buffer.from("Node.js license\n");
+          else if (n === "LICENSE.txt")
+            data = Buffer.from("лицензия проекта\n");
+          else
+            data = Buffer.from("readme\n");
+          return { name: n, data: data, mode: n === dist.HELPER_EXE[name] ? 0o100755 : 0o100644 };
+        }));
       };
       const write = function(name, data){ fs.writeFileSync(path.join(dirH, name), data); };
       dist.HELPER_ZIPS.forEach(function(n){ write(n, mk(n, ver.version)); });

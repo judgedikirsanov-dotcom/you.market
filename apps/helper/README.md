@@ -70,7 +70,11 @@ dl.google.com, распакованный в папку помощника — �
 `localhost`, `::1`) — другой адрес не принимается.
 
 Папка данных (её можно удалить — тогда помощник начнёт с чистым профилем
-браузера): Windows `%LOCALAPPDATA%\you-market-helper`, macOS
+браузера): в собранном виде — переносная, `you-market-helper-data` рядом
+с исполняемым файлом (в той же папке, куда распаковали архив, — вместе
+с браузером и журналом; папку приложения удалили — удалили всё).
+Запуск из репозитория (`node helper.js`) — в профиле пользователя:
+Windows `%LOCALAPPDATA%\you-market-helper`, macOS
 `~/Library/Application Support/you-market-helper`, Linux
 `$XDG_DATA_HOME/you-market-helper` (по умолчанию `~/.local/share/`).
 

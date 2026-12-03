@@ -19,7 +19,9 @@
 //      stderr пуст (без предупреждения об экспериментальной функции); со --smoke —
 //      HTTP API и настоящий обход источников (tests/sea_smoke.js);
 //   5. архив fs-helper-<система>-<архитектура>.zip: you-market-helper[.exe],
-//      README.txt, LICENSE-nodejs.txt, build-info.json.
+//      README.txt, LICENSE-nodejs.txt, build-info.json; Windows — ещё и свой
+//      распаковщик 7z (7z.dll, 7z.exe, LICENSE-7zip.txt): им пользовательский
+//      помощник распаковывает дистрибутив Chrome, ничего не устанавливая.
 //
 // Замок (sentinel fuse) — строка, по которой postject находит место блоба в
 // исполняемом файле Node. В Node 24.22 это NODE_SEA_FUSE_…, в более ранних
@@ -58,8 +60,25 @@ const OS_NAME = { win32: "windows", darwin: "macos", linux: "linux" }[process.pl
 const ARCH_NAME = { x64: "x64", arm64: "arm64" }[process.arch] || null;
 const PLATFORM = OS_NAME && ARCH_NAME ? OS_NAME + "-" + ARCH_NAME : null;
 const ZIP_NAME = PLATFORM ? "fs-helper-" + PLATFORM + ".zip" : null;
-// по алфавиту; LICENSE.txt — лицензия проекта, LICENSE-nodejs.txt — Node.js внутри
-const ZIP_FILES = ["LICENSE-nodejs.txt", "LICENSE.txt", "README.txt", "build-info.json", EXE_NAME];
+// по алфавиту; LICENSE.txt — лицензия проекта, LICENSE-nodejs.txt — Node.js внутри.
+// Windows: ещё и свой распаковщик 7z (7z.dll, 7z.exe и его лицензия) — им
+// помощник вскрывает официальный дистрибутив Chrome; ставить 7-Zip на машину
+// пользователя мы не просим, распаковщик едет в архиве рядом с программой
+const ZIP_FILES = process.platform === "win32"
+  ? ["7z.dll", "7z.exe", "LICENSE-7zip.txt", "LICENSE-nodejs.txt", "LICENSE.txt", "README.txt", "build-info.json", EXE_NAME]
+  : ["LICENSE-nodejs.txt", "LICENSE.txt", "README.txt", "build-info.json", EXE_NAME];
+// официальный 7-Zip Игоря Павлова (7-zip.org, лицензия LGPL): установщик
+// качается при сборке, суммы проверяются, из него берутся 7z.exe и 7z.dll.
+// Суммы зафиксированы: файл на 7-zip.org обновился — сборка падает, а не едет
+// с непроверенным распаковщиком
+const SEVEN_ZIP = {
+  version: "26.06",
+  url: "https://www.7-zip.org/a/7z2606-x64.exe",   // страница загрузки — 7-zip.org/download.html
+  installer: "9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec",
+  exe: "dc0493429fe28136fcb177a0e77c9875cbb3b0bff5f2f8eeba4df302e98cef76",
+  dll: "500db9eb17f3c21b729ba41dd02ecfe1823da05028c7e4ba129084cc74cc364e",
+  license: "519ac0a4bded9c18ea02e0afb71f663d8c47373bd9facd3ac96a79f51d77765d"
+};
 const SMOKE_TEST = path.join(__dirname, "tests", "sea_smoke.js");
 
 class BuildError extends Error{}
@@ -131,6 +150,39 @@ function npxCommand(){
   const beside = path.join(path.dirname(process.execPath), process.platform === "win32" ? "npx.cmd" : "npx");
   if (fs.existsSync(beside)) return beside;
   return fail("нет npx — им запускается postject (" + POSTJECT + ")");
+}
+
+// ---- свой распаковщик 7z (только Windows) -------------------------------------------
+// качаем официальный установщик 7-Zip, проверяем сумму, распаковываем системным
+// 7z и забираем 7z.exe, 7z.dll и License.txt — они поедут в архив приложения.
+// Системный 7z — требование сборщика (на CI Windows он есть; локальная сборка
+// без него не соберётся); пользователю ничего ставить не нужно
+async function fetch7zip(work, log){
+  const setup = path.join(work, "7z-setup.exe");
+  const outDir = path.join(work, "7z");
+  fs.rmSync(outDir, { recursive: true, force: true });
+  fs.mkdirSync(outDir, { recursive: true });
+  log("качаю 7-Zip " + SEVEN_ZIP.version + " с 7-zip.org…");
+  const r = await fetch(SEVEN_ZIP.url, { redirect: "follow", signal: AbortSignal.timeout(120000) });
+  if (!r.ok) fail("7-zip.org ответил " + r.status + " на установщик 7-Zip " + SEVEN_ZIP.version);
+  const buf = Buffer.from(await r.arrayBuffer());
+  const sum = crypto.createHash("sha256").update(buf).digest("hex");
+  if (sum !== SEVEN_ZIP.installer)
+    fail("SHA256 установщика 7-Zip не совпал (" + sum + ") — файл на 7-zip.org обновился? проверьте и обновите суммы в build.js");
+  fs.writeFileSync(setup, buf);
+  const sevenZip = H.whichSync("7z");
+  if (!sevenZip)
+    fail("нет системного 7z — им распаковывается установщик 7-Zip при сборке (на CI Windows он есть; локально поставьте с 7-zip.org)");
+  run(sevenZip, ["x", "-y", "-o" + outDir, setup]);
+  const want = function(name, sha){
+    const p = path.join(outDir, name);
+    if (!fs.existsSync(p)) fail("в установщике 7-Zip нет файла " + name);
+    const got = crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+    if (got !== sha) fail("SHA256 " + name + " из установщика 7-Zip не совпал (" + got + ")");
+    return p;
+  };
+  return { exe: want("7z.exe", SEVEN_ZIP.exe), dll: want("7z.dll", SEVEN_ZIP.dll),
+           license: want("License.txt", SEVEN_ZIP.license) };
 }
 
 // запуск внешней программы; код не 0 или ошибка запуска — ошибка сборки с хвостом вывода.
@@ -276,14 +328,25 @@ function readmeText(version, nodeVersion){
     "Что это. Программа запускается двойным щелчком и сама открывает окно",
     "приложения — тот же поиск и карточки, что на сайте, только целиком на",
     "этом устройстве: строка поиска, карточки товаров, источники с ценами.",
-    "Поисковики и магазины обходит она сама — по одному, с паузами, в браузере,",
-    "установленном в системе по умолчанию (если он на Chromium: Chrome, Edge,",
-    "Brave), с отдельным профилем. Ничего нажимать не нужно.",
+    "Поисковики и магазины обходит она сама — по одному, с паузами, в браузере",
+    "на Chromium (Edge, Chrome, Brave — любой из установленных в системе),",
+    "с отдельным профилем, без всплывающих окон: ничего нажимать не нужно.",
+    "",
+    "Программа самодостаточна: ставить на компьютер ничего не нужно.",
+    "Внутри исполняемого файла — среда Node.js " + nodeVersion + " (лицензия — в",
+    "LICENSE-nodejs.txt), рядом с ним — распаковщик 7z (7z.exe, 7z.dll;",
+    "лицензия — в LICENSE-7zip.txt): им программа распаковывает свой Chrome",
+    "в папку приложения, если в системе не нашлось браузера на Chromium.",
+    "Все данные — в папке you-market-helper-data рядом с программой:",
+    "профиль обхода, свой Chrome (you-market-helper-data/browser), журнал.",
+    "Удалить программу и всё, что она создала, — удалить папку приложения.",
     "",
     "Как запустить.",
-    "  Windows. Распакуйте архив и запустите you-market-helper.exe двойным",
-    "          щелчком — откроется окно приложения. Второй щелчок, если помощник",
-    "          уже запущен, просто откроет окно ещё раз.",
+    "  Windows. Распакуйте архив ЦЕЛИКОМ (не один exe-файл: 7z.exe и 7z.dll",
+    "          должны лежать рядом с you-market-helper.exe) и запустите",
+    "          you-market-helper.exe двойным щелчком — откроется окно",
+    "          приложения. Второй щелчок, если помощник уже запущен, просто",
+    "          откроет окно ещё раз.",
     "  macOS.   Распакуйте, затем в Терминале один раз:",
     "             chmod +x you-market-helper && ./you-market-helper",
     "  Linux.   Распакуйте, затем:",
@@ -307,8 +370,6 @@ function readmeText(version, nodeVersion){
     "по метке v" + version + ". Сумма файла — в SHA256SUMS.txt того же выпуска,",
     "аттестат сборки — на странице релиза. Лицензия — в LICENSE.txt",
     "(использование и изменение без согласия правообладателя запрещены).",
-    "Внутри исполняемого файла — Node.js " + nodeVersion + " (лицензия — в",
-    "LICENSE-nodejs.txt).",
     "",
     "Ключи командной строки: you-market-helper --help",
     ""
@@ -321,7 +382,7 @@ function platformLabel(){
 
 // ---- сборка целиком ---------------------------------------------------------------------
 // opts: { out, smoke, bundleOnly, keep, license, log } → { version, platform, zip, exe, size }
-function build(opts){
+async function build(opts){
   opts = opts || {};
   const log = opts.log || console.log;
   if (!PLATFORM) fail("сборка на " + process.platform + "/" + process.arch + " не предусмотрена (windows, macos, linux; x64, arm64)");
@@ -376,10 +437,16 @@ function build(opts){
     }
   }
 
+  // свой распаковщик: качается при сборке и едет в архив рядом с программой —
+  // распаковка дистрибутива Chrome не требует от пользователя установленного 7-Zip
+  let sz = null;
+  if (process.platform === "win32") sz = await fetch7zip(work, log);
+
   const license = findLicense(opts.license);
   const projectLicense = path.join(ROOT, "LICENSE");
   if (!fs.existsSync(projectLicense)) fail("нет лицензии проекта " + projectLicense);
-  const info = { name: "you-market-helper", version: ver.version, platform: PLATFORM, node: process.version, built: new Date().toISOString() };
+  const info = { name: "you-market-helper", version: ver.version, platform: PLATFORM, node: process.version, built: new Date().toISOString(),
+                 sevenzip: sz ? SEVEN_ZIP.version : undefined };
   const files = [
     { name: EXE_NAME, data: fs.readFileSync(exe), mode: 0o100755 },
     { name: "LICENSE-nodejs.txt", data: fs.readFileSync(license), mode: 0o100644 },
@@ -387,6 +454,11 @@ function build(opts){
     { name: "README.txt", data: Buffer.from(readmeText(ver.version, process.version), "utf8"), mode: 0o100644 },
     { name: "build-info.json", data: Buffer.from(JSON.stringify(info, null, 2) + "\n", "utf8"), mode: 0o100644 }
   ];
+  if (sz){
+    files.push({ name: "7z.dll", data: fs.readFileSync(sz.dll), mode: 0o100755 });
+    files.push({ name: "7z.exe", data: fs.readFileSync(sz.exe), mode: 0o100755 });
+    files.push({ name: "LICENSE-7zip.txt", data: fs.readFileSync(sz.license), mode: 0o100644 });
+  }
   // порядок записей — по алфавиту (ZIP_FILES); сборка выше идёт по ролям
   const order = (x, y) => ZIP_FILES.indexOf(x.name) - ZIP_FILES.indexOf(y.name);
   files.sort(order);
@@ -399,7 +471,7 @@ function build(opts){
            sha256: crypto.createHash("sha256").update(zip).digest("hex"), node: process.version };
 }
 
-function main(argv){
+async function main(argv){
   const o = { out: null, smoke: false, bundleOnly: false, keep: false, license: null, logFile: null };
   for (let i = 0; i < argv.length; i++){
     const a = argv[i];
@@ -418,7 +490,7 @@ function main(argv){
   if (o.logFile) o.log = function(s){ console.log(s); logLine(s); };
   let res;
   let code = 0;
-  try { res = build(o); }
+  try { res = await build(o); }
   catch (e){
     console.error("✗ " + (e instanceof BuildError ? e.message : (e && e.stack || e)));
     code = 1;
@@ -440,8 +512,8 @@ function main(argv){
 }
 
 if (require.main === module){
-  try { process.exit(main(process.argv.slice(2))); }
-  catch (e){ console.error("✗ " + (e && e.message || e)); process.exit(1); }
+  main(process.argv.slice(2)).then(function(code){ process.exit(code); },
+    function(e){ console.error("✗ " + (e && e.message || e)); process.exit(1); });
 }
 
 module.exports = { build: build, bundle: bundle, versionNeedle: versionNeedle, findFuse: findFuse, findLicense: findLicense,
