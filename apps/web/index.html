@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="you.market — честный поиск товаров: строка поиска и карточки. Выдачу приносят ваши собственные вкладки, всё считается в браузере.">
-<meta name="you-market-version" content="3.9.1">
+<meta name="you-market-version" content="3.10.0">
 <title>you.market — честный поиск товаров</title>
 <style>
 /* ============================================================================
@@ -378,18 +378,21 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
     </div>
   </header>
 
-  <!-- окно установки своего Chrome (режим приложения, первого запуска):
-       приложение показывает его, только когда в системе нет ни одного браузера
-       на Chromium и обойти источники нечем, — кнопка скачивает официальный
-       Chrome в папку приложения, система не трогается -->
+  <!-- окно установки собственного Chrome (режим приложения, первого запуска):
+       обход источников идёт исключительно в собственном Chrome помощника, и пока
+       его нет, предложение стоит всегда — какие браузеры ни стояли бы в системе
+       пользователя. Кнопка скачивает официальный Chrome в папку приложения,
+       система не трогается -->
   <div class="installcard" id="appInstall" hidden>
-    <div class="ic-title">нужно установить браузер для поиска</div>
-    <p>В системе не нашлось браузера на Chromium, а приложение обходит источники
-       поиска только в таком. Скачаем <b>собственный Chrome</b> — он живёт в папке
-       приложения, не устанавливается в систему и не трогает браузеры компьютера.
-       После установки поиск пойдёт в нём.</p>
+    <div class="ic-title">для поиска нужен собственный Chrome</div>
+    <p>Приложение обходит поисковики и магазины <b>только в собственном Chrome</b>:
+       он живёт в папке приложения, не устанавливается в систему, не трогает ваши
+       браузеры, профили и настройки — и не открывает окон сам. Один доверенный
+       браузер известной версии: никаких сюрпризов чужих установок и всплывающих
+       окон. Поиск заработает сразу после установки.</p>
     <p class="small">Официальный дистрибутив Google Chrome, скачивается с dl.google.com и распаковывается
-       в папку приложения. Обновление и удаление — кнопками в настройках, ничего автоматического.</p>
+       в папку приложения (you-market-helper-data/browser). Обновление и удаление — кнопками
+       в настройках, ничего автоматического.</p>
     <div class="ic-actions">
       <button type="button" class="ic-btn" id="appInstallBtn">установить Chrome</button>
       <span class="ic-note" id="appInstallNote" hidden></span>
@@ -613,13 +616,13 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
 
 <div id="relayDash" role="status" aria-live="polite" hidden></div>
 
-<script src="bridge-lib.js?v=3.9.1"></script>
-<script src="filter-core.js?v=3.9.1"></script>
-<script src="core.js?v=3.9.1"></script>
-<script src="planner.js?v=3.9.1"></script>
-<script src="shuttle.js?v=3.9.1"></script>
-<script src="channels.js?v=3.9.1"></script>
-<script src="app.js?v=3.9.1"></script>
+<script src="bridge-lib.js?v=3.10.0"></script>
+<script src="filter-core.js?v=3.10.0"></script>
+<script src="core.js?v=3.10.0"></script>
+<script src="planner.js?v=3.10.0"></script>
+<script src="shuttle.js?v=3.10.0"></script>
+<script src="channels.js?v=3.10.0"></script>
+<script src="app.js?v=3.10.0"></script>
 <script>
   // ссылки на скрипт-мост: абсолютные — чтобы работали и с file://
   (function(){

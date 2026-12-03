@@ -2006,6 +2006,19 @@ function startSearch(){
     $("q").focus();
     return;
   }
+  // в режиме приложения поиск идёт только из собственного Chrome помощника.
+  // Его ещё нет — не гоняем заведомо пустой поиск, а показываем кнопку установки
+  var ai = state.appInfo;
+  if (state.appMode && ai && ai.browserEnv && ai.browserEnv.supported &&
+      !(ai.browsers && ai.browsers.length)){
+    var bi = ai.browserInstall || null;
+    var installing = !!(bi && bi.phase && bi.phase !== "done" && bi.phase !== "error");
+    addLog(installing ? "свой Chrome устанавливается — поиск заработает сразу после установки" :
+                        "поиск пойдёт сразу после установки собственного Chrome — кнопка выше", "warn");
+    var icard = $("appInstall");
+    if (icard && icard.scrollIntoView) icard.scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
   // подсказки больше не нужны: поиск пошёл — плашка уходит, чтобы не мешать анимации
   clearTimeout(suggestTimer);
   var sg = $("sugg");
@@ -2585,21 +2598,23 @@ function renderBrowserUI(j2){
   var j = j2 || state.appInfo || {};
   var d = j.browserInstall || null;
   var installed = !!(j.browsers && j.browsers[0] && j.browsers[0].embedded);
-  // системный Chromium (Edge, Chrome, Brave) — обход уже идёт им, своего
-  // Chrome не навязываем: окно установки только когда обойти нечем
-  var hasSys = !!(j.browsers && j.browsers.some(function(b){ return !b.embedded; }));
   var supported = !!(j.browserEnv && j.browserEnv.supported);
   var busy = !!(d && d.phase && d.phase !== "done" && d.phase !== "error");
   // перерисовка только по изменению состояния — кнопки не дёргаются под курсором
-  var sig = [state.appMode ? 1 : 0, supported ? 1 : 0, installed ? 1 : 0, hasSys ? 1 : 0, busy ? 1 : 0,
+  var sig = [state.appMode ? 1 : 0, supported ? 1 : 0, installed ? 1 : 0, busy ? 1 : 0,
              d && d.phase, d && d.percent, installed ? j.browsers[0].version : ""].join("|");
   if (sig === state.browserSig) return;
   state.browserSig = sig;
-  // окно установки первого запуска: своего Chrome нет и ни один браузер
-  // на Chromium в системе не нашёлся — обходить нечем
+  // окно установки первого запуска: обход идёт только в собственном Chrome
+  // помощника — без него поиска нет, поэтому предложение стоит всегда,
+  // какие браузеры ни стояли бы у пользователя в системе
+  if (installed && !state.browserWasInstalled){
+    state.browserWasInstalled = true;
+    addLog("свой Chrome готов — приложение открылось в его окне; эту вкладку можно закрыть");
+  }
   var card = $("appInstall");
   if (card){
-    var need = state.appMode && supported && !installed && !hasSys;
+    var need = state.appMode && supported && !installed;
     card.hidden = !need;
     var btn = $("appInstallBtn");
     var note = $("appInstallNote");
@@ -2635,7 +2650,7 @@ function renderBrowserUI(j2){
            "<button type='button' class='brow-btn' id='browUpd'" + (busy ? " disabled" : "") + ">обновить</button>" +
            "<button type='button' class='brow-btn danger' id='browDel'" + (busy ? " disabled" : "") + ">удалить</button>";
   } else {
-    html = "<span class='k'>пока источники обходит системный браузер — поставьте свой Chrome в папку помощника</span>" +
+    html = "<span class='k'>поиск идёт только в собственном Chrome — поставьте его в папку приложения, и поиск заработает сразу</span>" +
            "<button type='button' class='brow-btn' id='browUpd'" + (busy ? " disabled" : "") + ">установить Chrome</button>";
   }
   if (busy) html += "<span class='k'>" + esc(browserInstallText(d)) + "</span>";

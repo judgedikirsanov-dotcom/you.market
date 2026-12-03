@@ -230,12 +230,12 @@ function parseArgs(argv){
 }
 
 const HELP = [
-  "локальный помощник you.market — приложение: страница поиска работает от него, обход источников — в браузере с отдельным профилем",
+  "локальный помощник you.market — приложение: страница поиска работает от него, обход источников — только в собственном Chrome помощника (ставится кнопкой в окно приложения)",
   "  node helper.js                        слушать http://127.0.0.1:" + DEFAULT_PORT + " и открыть окно приложения",
   "  --port N                              другой порт (по умолчанию " + DEFAULT_PORT + ")",
   "  --origin АДРЕС                        дополнительный origin страницы, которому разрешён доступ",
   "                                        (например http://127.0.0.1:8000 — для локальной страницы)",
-  "  --browser ПУТЬ                        браузер на Chromium (иначе свой Chrome, затем браузер по умолчанию, Chrome, Edge, Brave, Chromium)",
+  "  --browser ПУТЬ                        свой Chromium для обхода вместо собственного Chrome (отладка и тесты; на пользовательские браузеры помощник не садится)",
   "  --browser-arg ФЛАГ                    дополнительный флаг запуска браузера (для диагностики и тестов)",
   "  --data-dir ПАПКА                       папка данных (профиль браузера живёт в ПАПКА/profile)",
   "  --pause МС                            пауза между источниками (по умолчанию 1500)",
@@ -288,42 +288,16 @@ function whichSync(name){
   return null;
 }
 
-// браузер на Chromium: --browser / FS_BROWSER → браузер по умолчанию (если он
-// на Chromium) → стандартные пути → PATH. Обход идёт «лицом» пользователя —
-// из его браузера, поэтому браузер по умолчанию имеет преимущество
-// все кандидаты браузера на Chromium в системе (для выбора в приложении):
-// браузер по умолчанию (если на Chromium) первым, дальше стандартные пути
+// какие браузеры помощник вообще согласен обходить: только явно указанный
+// (--browser / FS_BROWSER — отладка и тесты) и свой Chrome (добавляется в
+// списке отдельно). Системные браузеры пользователя не ищем и не трогаем
+// вовсе: обход идёт исключительно в собственном Chrome помощника — один
+// доверенный бинарник знакомой сборки, никаких сюрпризов чужих установок
 function browserCandidates(opts){
   opts = opts || {};
   const cands = [];
   const want = opts.browser || process.env.FS_BROWSER;
   if (want) cands.push({ name: "браузер из " + (opts.browser ? "--browser" : "FS_BROWSER"), path: want });
-  const def = defaultBrowser();
-  // Firefox не водится по CDP — кандидатом на обход не годится (только окно
-  // приложения, см. openAppWindow); обход идёт в первом найденном Chromium
-  if (def && !def.ff) cands.push({ name: def.name + " (по умолчанию)", path: def.path });
-  if (process.platform === "win32"){
-    const pf = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean);
-    pf.forEach((d) => {
-      cands.push({ name: "Google Chrome", path: path.join(d, "Google", "Chrome", "Application", "chrome.exe") });
-      cands.push({ name: "Microsoft Edge", path: path.join(d, "Microsoft", "Edge", "Application", "msedge.exe") });
-    });
-    const la = process.env.LOCALAPPDATA;
-    if (la){
-      cands.push({ name: "Google Chrome", path: path.join(la, "Google", "Chrome", "Application", "chrome.exe") });
-      cands.push({ name: "Brave", path: path.join(la, "BraveSoftware", "Brave-Browser", "Application", "brave.exe") });
-    }
-  } else if (process.platform === "darwin"){
-    cands.push({ name: "Google Chrome", path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
-               { name: "Microsoft Edge", path: "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" },
-               { name: "Chromium", path: "/Applications/Chromium.app/Contents/MacOS/Chromium" },
-               { name: "Brave", path: "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" });
-  } else {
-    cands.push({ name: "Google Chrome", path: "/opt/google/chrome/google-chrome" },
-               { name: "Google Chrome", path: "/usr/bin/google-chrome" },
-               { name: "Chromium", path: "/usr/bin/chromium" },
-               { name: "Chromium", path: "/usr/bin/chromium-browser" });
-  }
   const found = [];
   for (const c of cands){
     try {
@@ -331,27 +305,22 @@ function browserCandidates(opts){
       if (!found.some((x) => x.path === c.path)) found.push(c);
     } catch (e){}
   }
-  for (const n of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
-                   "microsoft-edge", "microsoft-edge-stable", "brave-browser"]){
-    const p = whichSync(n);
-    if (p && !found.some((x) => x.path === p)) found.push({ name: n, path: p });
-  }
   return found;
 }
 
-// браузер, которым помощник обходит источники: первый из кандидатов
-// (браузер по умолчанию имеет преимущество — обход идёт «лицом» пользователя)
+// браузер, которым помощник обходит источники: первый из кандидатов —
+// в приложении это свой Chrome (единственный кандидат), иначе отладочный
 function findBrowser(opts){
   const found = browserCandidates(opts);
   return found.length ? found[0] : null;
 }
 
-// браузер по умолчанию в системе, если он на Chromium и его удалось найти.
-// Windows — ProgId из реестра (UserChoice http/https), macOS — LSHandlers
-// LaunchServices, Linux — xdg-settings; имя маппится на известные пути.
-// Firefox по CDP водить нельзя — обход источников всегда идёт в первом
-// найденном Chromium, но окно приложения открывается и в Firefox, если он
-// стоит браузером по умолчанию (запись с ff: true; журнал честно разделяет)
+// браузер по умолчанию в системе, если его удалось найти. Windows — ProgId
+// из реестра (UserChoice http/https), macOS — LSHandlers LaunchServices,
+// Linux — xdg-settings; имя маппится на известные пути. Нужен только для
+// одного: открыть окно с предложением установить собственный Chrome (и
+// запасной путь «открой адрес сам»). Обход в браузере пользователя не идёт
+// никогда — ни в Firefox (ff: true), ни в его Chromium
 function defaultBrowser(){
   const map = function(name, path, ff){
     if (!path) return null;
@@ -417,42 +386,21 @@ function defaultBrowser(){
   } catch (e){ return null; }
 }
 
-// открыть страницу приложения: в браузере по умолчанию (если он на Chromium —
-// окном приложения --app, без вкладок и адресной строки). Firefox — обычным
-// окном в нём же: приложение — это просто страница, ей CDP не нужен. Обход
-// источников при этом всё равно идёт в отдельном профиле первого найденного
-// Chromium — журнал честно разделяет, где окно, а где обход
+// открыть страницу приложения в браузере по умолчанию — окно с предложением
+// установить собственный Chrome (сам помощник обходит источники только в нём).
+// Это просто страница: браузер пользователя используется только чтобы её
+// показать; после установки окно приложения переезжает в собственный Chrome
+// помощника (--app, без вкладок и адресной строки), а эта вкладка не нужна
 function openAppWindow(url, log){
   const say = log || function(){};
-  const chromium = findBrowser();
   const def = defaultBrowser();
   try {
-    if (def && def.ff){
-      // браузер по умолчанию — Firefox: приложение открываем нативно в нём,
-      // а источники обойдём в Chromium (если он есть)
-      say("браузер по умолчанию — Firefox: открываю приложение в нём" +
-          (chromium ? "; источники обойду в " + chromium.name + " с отдельным профилем" : ""));
+    if (def){
+      say("открываю окно приложения в " + def.name + " (браузер по умолчанию)" +
+          (def.ff ? " — только чтобы показать страницу: обход в нём не идёт" : ""));
       const p = spawn(def.path, ["--new-window", url],
                      { detached: true, stdio: "ignore", windowsHide: false });
       p.on("error", () => {});   // не запустился — ниже откроем адресом
-      p.unref();
-      return true;
-    }
-    if (def){
-      say("открываю приложение: " + def.name + " (браузер по умолчанию)");
-      const p = spawn(def.path, ["--app=" + url, "--no-first-run", "--no-default-browser-check"],
-                     { detached: true, stdio: "ignore", windowsHide: false });
-      p.on("error", () => {});   // не запустился — ниже откроем адресом
-      p.unref();
-      return true;
-    }
-    if (chromium){
-      // по умолчанию стоит не-Chromium и не Firefox (Safari и прочие):
-      // приложение откроем окном в найденном Chromium — там его можно водить по CDP
-      say("браузер по умолчанию не на Chromium — открываю приложение в " + chromium.name);
-      const p = spawn(chromium.path, ["--app=" + url, "--no-first-run", "--no-default-browser-check"],
-                     { detached: true, stdio: "ignore", windowsHide: false });
-      p.on("error", () => {});
       p.unref();
       return true;
     }
@@ -1379,8 +1327,9 @@ function createHelper(opts){
     if (lines.length > 200) lines.shift();   // недавние события — для /status и /log
   };
   const headless = resolveHeadless(opts);
-  // все найденные системные браузеры (первый — рабочий; список уезжает в /ping
-  // для выбора в приложении), без браузера (тесты) — пустой список
+  // браузер обхода «вручную указанный» — только для отладки и тестов
+  // (--browser / FS_BROWSER); список уезжает в /ping для настроек приложения.
+  // Системные браузеры пользователя не ищем вовсе: обход — только свой Chrome
   const browsers = opts.noBrowser ? [] : browserCandidates(opts);
   // свой Chrome: установлен и не выбран вручную —
   // он основной: помощник владеет бинарником и профилем целиком, один браузер
@@ -1582,7 +1531,7 @@ function createHelper(opts){
     const t0 = Date.now();
     let b = null, targetId = null, restarts = 0;
     try {
-      if (!H.browser) throw new Error("не найден браузер на Chromium (Chrome, Edge, Brave, Chromium)");
+      if (!H.browser) throw new Error("не найден браузер на Chromium — установите свой Chrome кнопкой на этой странице: обход идёт только в нём");
       if (H.warm){                       // идёт прогрев / открывается окно — дождёмся
         const w = H.warm;
         H.warm = null;
@@ -1696,7 +1645,7 @@ function createHelper(opts){
   function ping(){
     return { fsHelper: true, v: B.version, port: H.port, app: uiAvailable(),
              browser: H.browser ? { ok: true, name: H.browser.name, version: H.browser.version || null } :
-                       { ok: false, error: "не найден браузер на Chromium (Chrome, Edge, Brave, Chromium)" },
+                       { ok: false, error: "не найден браузер на Chromium — нажмите «установить Chrome» на этой странице: обход идёт только в собственном Chrome помощника" },
              // все найденные браузеры — приложение предлагает выбор, каким обходить;
              // embedded — свой Chrome (установлен в папку приложения), без него — системный
              browsers: H.browsers.map((b) => ({ name: b.name, path: b.path, version: b.version || null, embedded: !!b.embedded })),
@@ -2032,13 +1981,14 @@ async function main(){
                         (uiAvailable() ? " — поиск и окно приложения" : "")) +
                        " · профиль: " + H.profileDir);
   // прогрев первого запуска: создаём профиль обхода до первого «искать»,
-  // чтобы поиск срабатывал и в первый раз — только системному браузеру;
-  // встроенный живёт сессией (окно при старте или первый поиск) и в прогреве
-  // не нуждается: между поисками ничего не перезапускается
+  // чтобы поиск срабатывал и в первый раз — только вручную указанному
+  // браузеру (--browser, отладка и тесты); собственный Chrome живёт сессией
+  // (окно при старте или первый поиск) и в прогреве не нуждается
   if (!opts.noBrowser && H.browser && !H.browser.embedded) H.warm = warmupBrowser(H);
   // окно приложения: с этого момента жизненный цикл помощника — у окна.
-  // Встроенный браузер сам и есть окно (--app, живёт сессию и дышит сердцем);
-  // системный — открываем чужой браузер, как раньше
+  // Собственный Chrome сам и есть окно (--app, живёт сессию и дышит сердцем);
+  // его нет — окно с предложением установки открываем в браузере по
+  // умолчанию: это просто страница, никакого обхода в ней не идёт
   let opened = false;
   if (!opts.noWindow && !opts.noBrowser && uiAvailable()){
     if (H.browser && H.browser.embedded && !H.headless){
