@@ -123,12 +123,13 @@ jobs:
         shell: bash
         run: |
           {
-            echo '— установка своего Chrome:'
-            tail -n 8 install_test.log 2>/dev/null
             echo '— хвост журнала сборки:'
-            tail -n 12 helper-build.log 2>/dev/null
-            grep -E '^✗' helper-build.log install_test.log 2>/dev/null | head -3
-          } | tail -n 10 | while IFS= read -r line; do
+            tail -n 4 helper-build.log 2>/dev/null | tr -d '\000'
+            echo '— установка своего Chrome, ошибки:'
+            grep -aE '^✗' install_test.log 2>/dev/null | head -4 | tr -d '\000'
+            echo '— установка своего Chrome, хвост:'
+            tail -n 8 install_test.log 2>/dev/null | tr -d '\000'
+          } | tail -n 15 | while IFS= read -r line; do
             printf '::error::%s\n' "${line:0:240}"
           done || true
       - name: Архив носит ожидаемое имя
@@ -195,9 +196,9 @@ jobs:
         if: failure()
         run: |
           {
-            grep -E '^✗' helper-android-build.log 2>/dev/null | head -3
+            grep -aE '^✗' helper-android-build.log 2>/dev/null | head -3 | tr -d '\000'
             echo '— хвост журнала:'
-            tail -n 10 helper-android-build.log 2>/dev/null
+            tail -n 10 helper-android-build.log 2>/dev/null | tr -d '\000'
           } | head -10 | while IFS= read -r line; do
             printf '::error::%s\n' "${line:0:240}"
           done || true

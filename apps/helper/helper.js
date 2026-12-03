@@ -879,30 +879,22 @@ function extractPackage(pkgPath, tmpDir, osName, log){
       exe = findChromeExe(tmpDir);
       // MSI хранит файлы во встроенных CAB: первый проход 7z достаёт сами
       // кабинеты (на настоящем MSI Google Chrome это ровно так и происходит),
-      // chrome.exe появляется после второго прохода по каждому .cab
+      // chrome.exe появляется после второго прохода по ним. Кабинет может
+      // называться по-разному (.cab или имя потока без расширения) — пробуем
+      // сначала *.cab, затем большие файлы, 7z сам опознаёт формат
       for (let round = 0; !exe && round < 2; round++){
-        const cabs = [];
-        (function walk(d, depth){
-          if (depth > 4) return;
-          let names = [];
-          try { names = fs.readdirSync(d); } catch (e){ return; }
-          for (const n of names){
-            const p = path.join(d, n);
-            let st = null;
-            try { st = fs.statSync(p); } catch (e){ continue; }
-            if (st.isDirectory()) walk(p, depth + 1);
-            else if (/\.cab$/i.test(n)) cabs.push(p);
-          }
-        })(tmpDir, 0);
-        if (!cabs.length) break;
-        log("браузер приложения: 7z вытащил cab (" + cabs.length + " шт.) — распаковываю их…");
-        for (const c of cabs){
+        const found = round === 0 ? cabCandidates(tmpDir) : bigCandidates(tmpDir);
+        if (!found.length) break;
+        log("браузер приложения: 7z вытащил кандидатов на cab (" + found.length +
+            " шт.) — распаковываю вторым проходом…");
+        for (const c of found){
           const outDir = c + ".x";
           const r2 = spawnSync("7z", ["x", "-y", "-o" + outDir, c], { encoding: "utf8", timeout: EXTRACT_MS });
           if (r2.error || r2.status !== 0){ try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (x){} }
         }
         exe = findChromeExe(tmpDir);
       }
+      if (exe) exe = normalizeWinTree(tmpDir, exe) || exe;
       if (!exe){
         if (z.error && z.error.code === "ENOENT")
           throw new Error(said + "; 7z не найден — установи 7-Zip (7-zip.org) и нажми «обновить» ещё раз");
@@ -938,7 +930,7 @@ function extractPackage(pkgPath, tmpDir, osName, log){
 function findChromeExe(root){
   const found = [];
   (function walk(dir, depth){
-    if (depth > 6 || found.length > 3) return;
+    if (depth > 8 || found.length > 3) return;
     let names = [];
     try { names = fs.readdirSync(dir); } catch (e){ return; }
     for (const n of names){
@@ -951,6 +943,73 @@ function findChromeExe(root){
   })(root, 0);
   const good = found.find((p) => /Application/i.test(p));
   return good || found[0] || null;
+}
+
+// кандидаты на встроенный CAB MSI: файлы с расширением .cab в дереве
+function cabCandidates(root){
+  const out = [];
+  (function walk(d, depth){
+    if (depth > 4 || out.length > 12) return;
+    let names = [];
+    try { names = fs.readdirSync(d); } catch (e){ return; }
+    for (const n of names){
+      const p = path.join(d, n);
+      let st = null;
+      try { st = fs.statSync(p); } catch (e){ continue; }
+      if (st.isDirectory()) walk(p, depth + 1);
+      else if (/\.cab$/i.test(n)) out.push(p);
+    }
+  })(root, 0);
+  return out;
+}
+
+// поток CAB внутри MSI может лежать без расширения — большие файлы тоже
+// пробуем, 7z опознаёт формат сам; не распознал — папка удаляется
+function bigCandidates(root){
+  const out = [];
+  (function walk(d, depth){
+    if (depth > 4 || out.length > 6) return;
+    let names = [];
+    try { names = fs.readdirSync(d); } catch (e){ return; }
+    for (const n of names){
+      const p = path.join(d, n);
+      let st = null;
+      try { st = fs.statSync(p); } catch (e){ continue; }
+      if (st.isDirectory()) walk(p, depth + 1);
+      else if (st.size > 20 * 1048576 && !/\.cab$/i.test(n)) out.push(p);
+    }
+  })(root, 0);
+  return out;
+}
+
+// выравниваем дерево под то, что ждёт exeOf: Google/Chrome/Application/chrome.exe
+// прямо в корне распаковки. 7z кладёт содержимое кабина в свою папку (.x) —
+// поднимаем наверх и убираем мусор от распаковки, чтобы он не попал в папку версии
+function normalizeWinTree(root, exe){
+  const rel = path.relative(root, exe).split(path.sep);
+  let gi = -1;
+  for (let i = 0; i + 2 < rel.length; i++){
+    if (/^google$/i.test(rel[i]) && /^chrome$/i.test(rel[i + 1]) && /^application$/i.test(rel[i + 2])){ gi = i; break; }
+  }
+  try {
+    if (gi < 0){
+      // плоская распаковка: всё, что лежит рядом с chrome.exe, — это Application
+      const from = path.dirname(exe);
+      if (path.relative(from, root) === "") return null;
+      const appDir = path.join(root, "Google", "Chrome", "Application");
+      fs.mkdirSync(appDir, { recursive: true });
+      for (const n of fs.readdirSync(from)) fs.renameSync(path.join(from, n), path.join(appDir, n));
+    } else if (gi > 0){
+      // хвост Google/Chrome/Application уже есть — поднимаем содержимое корня-обёртки
+      const src = path.resolve(root, ...rel.slice(0, gi));
+      for (const n of fs.readdirSync(src)) fs.renameSync(path.join(src, n), path.join(root, n));
+      fs.rmSync(src, { recursive: true, force: true });
+    }
+    for (const n of fs.readdirSync(root)){
+      if (/\.cab(\.x)?$/i.test(n)) fs.rmSync(path.join(root, n), { recursive: true, force: true });
+    }
+  } catch (e){ return null; }
+  return findChromeExe(root);
 }
 
 // скачивание файла на диск потоком — большие архивы не собираются в память.
