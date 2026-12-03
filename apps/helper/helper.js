@@ -877,11 +877,39 @@ function extractPackage(pkgPath, tmpDir, osName, log){
       log("браузер приложения: " + said + " — пробую 7z", "warn");
       const z = spawnSync("7z", ["x", "-y", "-o" + tmpDir, pkgPath], { encoding: "utf8", timeout: EXTRACT_MS });
       exe = findChromeExe(tmpDir);
+      // MSI хранит файлы во встроенных CAB: первый проход 7z достаёт сами
+      // кабинеты (на настоящем MSI Google Chrome это ровно так и происходит),
+      // chrome.exe появляется после второго прохода по каждому .cab
+      for (let round = 0; !exe && round < 2; round++){
+        const cabs = [];
+        (function walk(d, depth){
+          if (depth > 4) return;
+          let names = [];
+          try { names = fs.readdirSync(d); } catch (e){ return; }
+          for (const n of names){
+            const p = path.join(d, n);
+            let st = null;
+            try { st = fs.statSync(p); } catch (e){ continue; }
+            if (st.isDirectory()) walk(p, depth + 1);
+            else if (/\.cab$/i.test(n)) cabs.push(p);
+          }
+        })(tmpDir, 0);
+        if (!cabs.length) break;
+        log("браузер приложения: 7z вытащил cab (" + cabs.length + " шт.) — распаковываю их…");
+        for (const c of cabs){
+          const outDir = c + ".x";
+          const r2 = spawnSync("7z", ["x", "-y", "-o" + outDir, c], { encoding: "utf8", timeout: EXTRACT_MS });
+          if (r2.error || r2.status !== 0){ try { fs.rmSync(outDir, { recursive: true, force: true }); } catch (x){} }
+        }
+        exe = findChromeExe(tmpDir);
+      }
       if (!exe){
+        if (z.error && z.error.code === "ENOENT")
+          throw new Error(said + "; 7z не найден — установи 7-Zip (7-zip.org) и нажми «обновить» ещё раз");
         if (z.error || z.status !== 0)
           throw new Error(said + "; 7z тоже не смог — код " + (z.error ? z.error.message : z.status) +
                           (z.stderr ? "; " + String(z.stderr).slice(-200) : ""));
-        throw new Error(said + "; 7z отработал, но chrome.exe не найден — в распаковке: " + treeList());
+        throw new Error(said + "; 7z отработал (включая cab), но chrome.exe не найден — в распаковке: " + treeList());
       }
       log("браузер приложения: 7z вытащил chrome.exe там, где msiexec не смог", "warn");
     }

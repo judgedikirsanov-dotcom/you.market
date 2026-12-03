@@ -262,7 +262,9 @@ jobs:
           node tools/release_notes.js --tag "$TAG" > body.md
           node tools/release_notes.js --tag "$TAG" --title > title.txt
       - name: Релиз с файлами
+        shell: bash
         run: |
+          exec > >(tee release-publish.log) 2>&1
           if gh release view "$TAG" >/dev/null 2>&1; then
             # повторный запуск сценария: файлы заменяются, заметки обновляются
             gh release upload "$TAG" dist/* --clobber
@@ -270,6 +272,18 @@ jobs:
           else
             gh release create "$TAG" dist/* --verify-tag --title "$(cat title.txt)" --notes-file body.md --latest
           fi
+      - name: Причина сбоя публикации — в аннотации
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo '— публикация релиза:'
+            tail -n 10 release-publish.log 2>/dev/null
+            echo '— папка выпуска:'
+            ls -la dist 2>/dev/null | head -10
+          } | tail -n 10 | while IFS= read -r line; do
+            printf '::error::%s\n' "${line:0:240}"
+          done || true
       - name: Итог
         run: |
           gh release view "$TAG" --json url,isDraft,isPrerelease,assets \
