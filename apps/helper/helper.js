@@ -81,7 +81,7 @@ const WEB_DIR = path.join(HERE, "..", "web");
 const LIB_FILES = ["filter-core.js", "core.js", "bridge-lib.js"];
 // раздаются как страница приложения (по адресам с теми же именами)
 const UI_FILES = ["index.html", "app.js", "bridge-lib.js", "filter-core.js", "core.js",
-                  "planner.js", "shuttle.js", "channels.js", "version.json"];
+                  "planner.js", "registry.js", "shuttle.js", "channels.js", "version.json"];
 
 // сайт-агрегатор: только его origin (плюс --origin) может обращаться к помощнику
 const SITE_ORIGIN = "https://judgedikirsanov-dotcom.github.io";
@@ -100,19 +100,31 @@ const SOURCE_NAMES = { google: "Google", yandex: "Яндекс", bing: "Bing", d
 const DEFAULT_PORT = 8765;
 const SID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_BODY = 64 * 1024;
-const MAX_SOURCES = 16;
+// витрины: карточки подгружаются по мере прокрутки — помощник листает ленту
+const FEED_IDS = ["ozon", "avito", "ali", "wb", "yamarket", "citilink", "dns", "mvideo",
+                  "megamarket", "ebay", "amazon"];
+// источники и витрины: поисковики — по 2 страницы, магазины — 3 напрямую, всего
+// до MAX_SOURCES адресов в одном поиске
+const MAX_SOURCES = 28;
 const JOBS_KEEP = 4;                 // сколько последних поисков помнит помощник
 const JOB_TTL_MS = 10 * 60 * 1000;   // и как долго страницу ещё ждут отчёты
 const START_MS = 20000;              // браузер должен открыть порт отладки
 const NAV_MS = 20000;                // предельное время на один источник
-const CLICK_MS = 15000;              // …и на одну страницу товара (кликовый проход)
-const CLICKS_PER_SOURCE = 2;          // сколько ссылок выдачи кликаем за ценами
+const VERIFY_PAGE_MS = 12000;        // …и на одну страницу товара
+const VERIFY_TABS = 3;               // сколько страниц товара проверяем одновременно
+const VERIFY_PER_SOURCE = 6;         // сколько ссылок одного источника открываем за ценами
+const VERIFY_BUDGET_MS = 40000;      // и не дольше этого на один источник
+const VERIFY_HUMAN_MS = 45000;       // антибот на странице товара: столько ждём человека (один раз за поиск)
 const VERIFY_MS = 120000;            // сколько ждать, пока пользователь пройдёт капчу
 const AFTER_LOAD_MS = 5000;          // после загрузки ждём появления результатов
 const STILL_MS = 1200;               // …но не дольше, чем страница стоит на месте без результатов
 const SETTLE_MS = 600;               // результатов достаточно — даём договориться странице
 const POLL_MS = 350;
 const GOOD_ITEMS = 3;                // «достаточно» результатов у источника
+const SCROLLS = 3;                   // шагов прокрутки у витрин и скудной выдачи
+const SCROLL_STEP_MS = 900;          // пауза между шагами — страница подгружает карточки
+const RETRY_MS = 1500;               // пауза перед повтором пустой выдачи
+const PAGE2_MIN_ITEMS = 8;           // вторая страница выдачи — если на первой столько же или больше
 const CLOSE_MS = 5000;
 const UPDATE_MS = 4000;
 const UPDATE_EVERY_MS = 6 * 60 * 60 * 1000;
@@ -188,7 +200,7 @@ function parseOrigin(s){
 function parseArgs(argv){
   const o = { port: DEFAULT_PORT, host: "127.0.0.1", origins: [], browser: null, browserArgs: [],
               headless: null, dataDir: null, pause: 1500, quiet: false, noBrowser: false,
-              noUpdate: false, noWindow: false, version: false, help: false };
+              noUpdate: false, noWindow: false, noRegistry: false, version: false, help: false };
   for (let i = 0; i < argv.length; i++){
     const a = argv[i];
     const val = function(what){
@@ -219,6 +231,7 @@ function parseArgs(argv){
       case "--headed": o.headless = false; break;
       case "--no-browser": o.noBrowser = true; break;
       case "--no-update": o.noUpdate = true; break;
+      case "--no-registry": o.noRegistry = true; break;
       case "--no-window": o.noWindow = true; break;
       case "--quiet": o.quiet = true; break;
       case "--version": o.version = true; break;
@@ -250,6 +263,7 @@ const HELP = [
   "  --no-window                           не открывать окно приложения (только сервер)",
   "  --no-browser                          только HTTP, браузер не запускать (тесты)",
   "  --no-update                           не проверять обновление при старте",
+  "  --no-registry                         не обновлять реестр магазинов при запуске (сам реестр работает)",
   "  --quiet                               не писать журнал в консоль",
   "  --version | --help",
   "Переменные окружения: FS_BROWSER (как --browser), FS_BROWSER_ARGS (флаги через «|»)."
@@ -1173,22 +1187,31 @@ async function probeBrowser(exe, o){
 // ---- сбор на странице ------------------------------------------------------------
 // та же функция, что в закладке: FSBridge.collect() → buildPayload(); в JSON,
 // потому что CDP возвращает значение как примитив
-const COLLECT_EXPR = "(function(){ try { return JSON.stringify({ ok: 1, url: location.href, wd: navigator.webdriver, " +
-                     "p: window.FSBridge.buildPayload(window.FSBridge.collect()) }); } " +
+const COLLECT_EXPR = "(function(){ try { var p = window.FSBridge.buildPayload(window.FSBridge.collect()); " +
+                     "return JSON.stringify({ ok: 1, url: location.href, wd: navigator.webdriver, p: p, " +
+                     "d: p.items.length ? null : window.FSBridge.pageDiag(document) }); } " +
                      "catch (e) { return JSON.stringify({ ok: 0, error: String(e && e.message || e) }); } })()";
 
-// кликовый проход (3.11) — «как человек»: какие ссылки выдачи кликнуть за
-// ценами (pickProductTargets), сам клик (clickByRealUrl) и цена со страницы
-// товара (productCollect: JSON-LD / микро-разметка / OG / текст — стандарты)
+// проверка цен (3.12) — «как человек»: какие ссылки выдачи открыть за ценами
+// (pickProductTargets), цена со страницы товара (productCollect: JSON-LD /
+// микро-разметка / OG / текст — стандарты, вёрстку не разбираем). Страницы
+// товаров открываются в отдельных фоновых вкладках, по несколько сразу
 const PICK_EXPR_PREFIX = "(function(){ try { return JSON.stringify({ ok: 1, t: window.FSBridge.pickProductTargets(";
-const PICK_EXPR_SUFFIX = ", document, " + CLICKS_PER_SOURCE + ") }); } catch (e) { return JSON.stringify({ ok: 0, error: String(e && e.message || e) }); } })()";
-const CLICK_EXPR = "(function(){ try { return JSON.stringify({ ok: 1, clicked: window.FSBridge.clickByRealUrl(";
-const CLICK_EXPR_SUFFIX = ", document) }); } catch (e) { return JSON.stringify({ ok: 0, error: String(e && e.message || e) }); } })()";
+const PICK_EXPR_SUFFIX = ") }); } catch (e) { return JSON.stringify({ ok: 0, error: String(e && e.message || e) }); } })()";
+function pickExpr(items, limit, q){
+  return PICK_EXPR_PREFIX + JSON.stringify(items) + ", document, " + limit + ", " + JSON.stringify(String(q || "")) + PICK_EXPR_SUFFIX;
+}
+const SCROLL_EXPR = "(function(){ try { var h = Math.max(document.body ? document.body.scrollHeight : 0, " +
+                    "document.documentElement ? document.documentElement.scrollHeight : 0); window.scrollTo(0, h); return '1'; } " +
+                    "catch (e) { return '0'; } })()";
 const PRODUCT_EXPR = "(function(){ try { return JSON.stringify({ ok: 1, url: location.href, p: window.FSBridge.productCollect() }); } " +
                      "catch (e) { return JSON.stringify({ ok: 0, error: String(e && e.message || e) }); } })()";
-const BLOCK_EXPR = "(function(){ try { return JSON.stringify({ ok: 1, why: (window.FSCore && window.FSCore.detectBlock) ? " +
-                   "(window.FSCore.detectBlock(document.documentElement.outerHTML) || \"\") : \"\" }); } " +
-                   "catch (e) { return JSON.stringify({ ok: 0, error: String(e && e.message || e) }); } })()";
+// страница товара без цены: почему (антибот — та же таблица, что на странице,
+// core.js detectBlock) и есть ли на ней форма поиска магазина (реестр)
+const PAGE_MARK_EXPR = "(function(){ try { var d = document; return JSON.stringify({ ok: 1, " +
+                       "why: (window.FSCore && window.FSCore.detectBlock) ? (window.FSCore.detectBlock(d.documentElement.outerHTML) || \"\") : \"\", " +
+                       "f: window.FSBridge.detectSearchForm(d) }); } " +
+                       "catch (e) { return JSON.stringify({ ok: 0 }); } })()";
 
 async function evaluate(cdp, sessionId){
   const r = await cdp.send("Runtime.evaluate", { expression: COLLECT_EXPR, returnByValue: true }, sessionId, 15000);
@@ -1225,10 +1248,42 @@ function blockReason(html){
   const why = coreLib().detectBlock(html || "");
   return why ? why.split(" — ")[0] : null;   // «капча (антибот)» — без второй части
 }
+// реестр магазинов на стороне Node: тот же registry.js, что подключает страница
+let RG = null;
+function registryLib(){
+  if (!RG){
+    const ctx = vm.createContext({});
+    vm.runInContext(libSource("registry.js"), ctx, { filename: "registry.js" });
+    RG = ctx.FSRegistry;
+    if (!RG || typeof RG.learn !== "function") throw new Error("registry.js не собрался в FSRegistry");
+  }
+  return RG;
+}
+// планировщик на стороне Node (обновлению реестра при запуске нужно знать,
+// какой запрос считать покупкой и какой текст нести в магазины); библиотеки —
+// те же файлы, что подключает страница, в пустом контексте
+let PL = null;
+function plannerLib(){
+  if (!PL){
+    const ctx = vm.createContext({});
+    ["filter-core.js", "core.js", "registry.js"].forEach((n) => vm.runInContext(libSource(n), ctx, { filename: n }));
+    ctx.window = ctx;                 // planner.js ждёт window.FilterCore и window.FSRegistry
+    vm.runInContext(libSource("planner.js"), ctx, { filename: "planner.js" });
+    PL = ctx.FSPlanner;
+    if (!PL || typeof PL.buildPlan !== "function") throw new Error("planner.js не собрался в FSPlanner");
+  }
+  return PL;
+}
+function plannerPlan(q){
+  try { return plannerLib().buildPlan(String(q || "")); } catch (e){ return null; }
+}
 
 // один источник: навигация → ожидание загрузки → опрос collect() → лучший отчёт.
 // Опрос начинается сразу: результаты могут появиться раньше события load, а
-// после load страница может дорисовывать выдачу ещё секунду-две
+// после load страница может дорисовывать выдачу ещё секунду-две. Витрины
+// помощник пролистывает (лента подгружает карточки к низу страницы); пустая
+// выдача без причины (ни капчи, ни «ничего не найдено») загружается повторно —
+// как это делает человек, — а в отчёте остаётся диагностика страницы
 async function visitSource(b, sessionId, src, job){
   const t0 = Date.now(), cdp = b.cdp;
   let loadedAt = 0;
@@ -1242,14 +1297,18 @@ async function visitSource(b, sessionId, src, job){
   }
   if (job.cancelled) return { state: "err", error: "отменено", ms: Date.now() - t0 };
   if (nav.errorText) return { state: "err", error: "сеть: " + nav.errorText, ms: Date.now() - t0 };
-  let best = null, bestUrl = "", goodSince = 0, lastErr = "";
-  let prevLen = -1, stillSince = 0, wd = null;
+  let best = null, bestUrl = "", goodSince = 0, lastErr = "", diag = null;
+  let prevLen = -1, stillSince = 0, wd = null, scrolls = 0, scrollAt = 0;
+  // листаем витрину или выдачу, где мало результатов: остальные строки выдачи
+  // ведёт отдельная страница (src.page2), её не скроллируем
+  const scrolling = function(){ return !!src.feed || score(best) < GOOD_ITEMS; };
   while (Date.now() - t0 < NAV_MS && !job.cancelled && !b.dead){
     let j = null;
     try { j = await evaluate(cdp, sessionId); lastErr = ""; }
     catch (e){ lastErr = e.message; }
     if (j){
       wd = j.wd;
+      if (j.d) diag = j.d;
       const hLen = String(j.p.html || "").length;
       // страница может дозревать: парсер стоял на скрипте в голове (медленная
       // сеть, капча), первый опрос взял огрызок — при том же счёте берём более
@@ -1257,17 +1316,22 @@ async function visitSource(b, sessionId, src, job){
       if (!best || score(j.p) > score(best) ||
           (score(j.p) === score(best) && hLen > String(best.html || "").length)){ best = j.p; bestUrl = j.url; }
       goodSince = (score(best) >= GOOD_ITEMS) ? (goodSince || Date.now()) : 0;
+      if (loadedAt && scrolls < SCROLLS && scrolling() && Date.now() - (scrollAt || loadedAt) >= SCROLL_STEP_MS){
+        scrolls++; scrollAt = Date.now();
+        try { await cdp.send("Runtime.evaluate", { expression: SCROLL_EXPR }, sessionId, 5000); } catch (e){}
+      }
       // после загрузки страница без результатов, которая не меняется (капча,
       // согласие, пустая выдача), — ждать нечего; но выдачу, которую страница
-      // дорисовывает чуть позже (изменилась длина html — счётчик заново),
+      // дорисовывает чуть позже (изменилась длина html — счёттер заново),
       // ещё успеваем подобрать
       const len = j.p.items.length ? -1 : hLen;
       if (loadedAt && score(best) === 0 && len === prevLen){ stillSince = stillSince || Date.now(); }
       else stillSince = 0;
       prevLen = len;
-      if (stillSince && Date.now() - stillSince >= STILL_MS) break;
+      const more = loadedAt && scrolls < SCROLLS && scrolling();   // листание не закончено
+      if (stillSince && Date.now() - stillSince >= STILL_MS && !more) break;
     }
-    if (goodSince && Date.now() - goodSince >= SETTLE_MS) break;
+    if (goodSince && Date.now() - goodSince >= SETTLE_MS && !(loadedAt && scrolls < SCROLLS && scrolling())) break;
     if (loadedAt && Date.now() - loadedAt > AFTER_LOAD_MS) break;
     await sleep(POLL_MS);
   }
@@ -1285,19 +1349,47 @@ async function visitSource(b, sessionId, src, job){
     const why = blockReason(best.html || "");
     if (why) return { state: "blocked", error: why, ms: ms, payload: best };
   }
-  return { state: "ok", payload: best, url: bestUrl, items: best.items.length, ms: ms, loaded: !!loadedAt, webdriver: wd };
+  const empty = !score(best) ? (coreLib().detectEmpty(best.html || "") || "") : "";
+  // выдача пуста, а причины на странице нет: одна повторная загрузка — так
+  // человек обновляет зависшую страницу; после повтора отчёт честный
+  if (!score(best) && !empty && loadedAt && !src.retried && !job.cancelled && !b.dead){
+    await sleep(RETRY_MS);
+    return visitSource(b, sessionId, Object.assign({}, src, { retried: true }), job);
+  }
+  const r = { state: "ok", payload: best, url: bestUrl, items: best.items.length, ms: ms, loaded: !!loadedAt, webdriver: wd };
+  if (!score(best)){
+    // что помощник увидел на странице: заголовок, число ссылок и заголовков,
+    // статус ответа — по ним понятно, изменилась вёрстка или страница пуста
+    r.empty = empty;
+    r.diag = diag || null;
+    r.note = empty || (diag ? "страница «" + (diag.t || "без заголовка") + "»: ссылок " + diag.a +
+      ", заголовков " + diag.h3 + (diag.st ? ", статус " + diag.st : "") : "");
+  }
+  return r;
 }
 
 function describeResult(r){
-  if (r.state === "ok") return r.items + " результатов за " + (r.ms / 1000).toFixed(1) + " с";
+  if (r.state === "ok") return r.items + " результатов за " + (r.ms / 1000).toFixed(1) + " с" +
+    (r.items ? "" : " — " + (r.empty || "вёрстка выдачи не распознана (" + (r.note || "страница без результатов") + ")"));
   if (r.state === "blocked") return "антибот (" + (r.error || "капча") + ")";
   if (r.state === "product") return "цена со страницы товара";
+  if (r.state === "checked") return "страница товара без цены";
   return "не вышло (" + (r.ms / 1000).toFixed(1) + " с) — " + r.error;
 }
 
 // ---- проверка запроса /search ------------------------------------------------------
-//.sources: [{ id, url }] — адрес обязан принадлежать источнику с этим id
-//(та же таблица хостов, что в bridge-lib.js); не более MAX_SOURCES
+//.sources: [{ id, url, page?, page2? }] или [{ id: "shop", host, url, name }]
+//(магазин из реестра). Адрес источника обязан принадлежать источнику с этим id
+//(та же таблица хостов, что в bridge-lib.js); адрес магазина — тому же хосту;
+//не более MAX_SOURCES
+function urlOk(u, what){
+  if (u.protocol !== "http:" && u.protocol !== "https:") return what + ": адрес не http(s)";
+  if (u.username || u.password) return what + ": адрес с логином и паролем не принимается";
+  return "";
+}
+function parseUrl(s){
+  try { return new URL(String(s)); } catch (e){ return null; }
+}
 function validateSearch(body){
   if (!body || typeof body !== "object" || Array.isArray(body)) return { error: "тело запроса — объект JSON" };
   const sid = String(body.sid == null ? "" : body.sid);
@@ -1305,22 +1397,56 @@ function validateSearch(body){
   const q = String(body.q == null ? "" : body.q).slice(0, 500);
   if (!Array.isArray(body.sources) || !body.sources.length) return { error: "sources — непустой массив" };
   if (body.sources.length > MAX_SOURCES) return { error: "источников не больше " + MAX_SOURCES };
+  const R = registryLib(), FB2 = bridge();
   const sources = [], seen = {};
   for (const s of body.sources){
     const id = String((s && s.id) || ""), url = String((s && s.url) || "");
+    if (id === "shop"){
+      // магазин из реестра: ищем по его собственному адресу поиска. Хост —
+      // только магазин (не поисковик, не локальная сеть), адрес — на нём же
+      const host = R.normHost(s && s.host);
+      const label = "магазин " + (host || String((s && s.host) || "").slice(0, 60));
+      if (!R.isShopHost(host)) return { error: label + ": хост не подходит" };
+      const u = parseUrl(url);
+      if (!u) return { error: label + ": адрес не разбирается" };
+      const bad = urlOk(u, label);
+      if (bad) return { error: bad };
+      if (R.normHost(u.hostname) !== host) return { error: label + ": адрес не на этом хосте (" + u.hostname + ")" };
+      if (seen["shop:" + host]) continue;
+      seen["shop:" + host] = 1;
+      // метка страницы магазина: по ней сбор на странице (bridge-lib collect)
+      // разбирает витрину как каталог, а не как выдачу поисковика
+      u.searchParams.set("fsx", "1");
+      sources.push({ id: "shop", host: host, name: String((s && s.name) || "").replace(/\s+/g, " ").trim().slice(0, 80) || host,
+                     url: u.href.slice(0, 4000), page: 1, page2: "", feed: true });
+      continue;
+    }
     if (!SOURCE_IDS.includes(id)) return { error: "источник «" + id + "» помощнику не известен" };
-    if (seen[id]) continue;                       // тот же источник дважды — один раз
-    seen[id] = 1;
-    let u;
-    try { u = new URL(url); } catch (e){ return { error: id + ": адрес не разбирается" }; }
-    if (u.protocol !== "http:" && u.protocol !== "https:") return { error: id + ": адрес не http(s)" };
-    if (u.username || u.password) return { error: id + ": адрес с логином и паролем не принимается" };
-    if (bridge().detectSrcFromHost(u.hostname) !== id)
+    const page = Math.max(1, Math.min(2, parseInt(s && s.page, 10) || 1));
+    if (seen[id + "|" + page]) continue;         // тот же источник и страница дважды — один раз
+    const u = parseUrl(url);
+    if (!u) return { error: id + ": адрес не разбирается" };
+    const bad = urlOk(u, id);
+    if (bad) return { error: bad };
+    if (FB2.detectSrcFromHost(u.hostname) !== id)
       return { error: id + ": адрес не принадлежит этому источнику (" + u.hostname + ")" };
-    sources.push({ id: id, url: u.href.slice(0, 4000) });
+    // вторая страница выдачи — по тому же источнику; помощник зайдёт на неё,
+    // когда на первой достаточно результатов
+    let page2 = "";
+    if (s && s.page2){
+      const u2 = parseUrl(s.page2);
+      if (!u2 || urlOk(u2, id) || FB2.detectSrcFromHost(u2.hostname) !== id)
+        return { error: id + ": адрес второй страницы не принадлежит этому источнику" };
+      page2 = u2.href.slice(0, 4000);
+    }
+    seen[id + "|" + page] = 1;
+    sources.push({ id: id, url: u.href.slice(0, 4000), page: page, page2: page2, feed: FEED_IDS.includes(id) });
   }
   if (!sources.length) return { error: "sources — непустой массив" };
-  return { sid: sid, q: q, sources: sources };
+  // регион пользователя («город, область») — реестр обновляется по нему:
+  // поисковики показывают магазины, которые продают рядом
+  const region = String(body.region == null ? "" : body.region).replace(/\s+/g, " ").trim().slice(0, 60);
+  return { sid: sid, q: q, region: region, sources: sources };
 }
 
 // ---- помощник: HTTP API + очередь поисков ------------------------------------------
@@ -1328,6 +1454,9 @@ function createHelper(opts){
   opts = Object.assign({ port: DEFAULT_PORT, host: "127.0.0.1", origins: [], browser: null, browserArgs: [],
                          headless: null, dataDir: null, pause: 1500, quiet: false, noBrowser: false,
                          noUpdate: false, latestUrl: null,
+                         // обновление реестра магазинов при запуске (main включает;
+                         // в тестах выключено) и адрес архива для истории цен
+                         registryRefresh: false, archiveBase: null,
                          // внутренние ручки для тестов (как latestUrl): подменить
                          // адрес дистрибутива Chrome, минимальный размер пакета
                          // и приёмочный запуск
@@ -1412,7 +1541,8 @@ function createHelper(opts){
     // окно приложения: открыли сами / страница приложения дышит / когда дышала последний раз
     ui: { opened: false, seen: false, last: 0 },
     start: start, stop: stop, startJob: startJob, cancelJob: cancelJob, ping: ping, jobView: jobView,
-    startAppWindow: startAppWindow
+    startAppWindow: startAppWindow, refreshRegistry: refreshRegistry, historyView: historyView, registryFull: registryFull,
+    appendPrice: appendPrice, learnStore: learnStore
   };
 
   // ---- сессия своего Chrome (режим embedded) ---------------------------------
@@ -1546,21 +1676,29 @@ function createHelper(opts){
   function failRest(job){
     const why = job.cancelled ? "отменено" : (job.error ? "помощник: " + job.error : "источник не обработан");
     for (const s of job.sources){
-      if (!job.results.some((r) => r.id === s.id)){
+      if (!job.results.some((r) => r.id === s.id && (r.page || 1) === (s.page || 1) && (!s.host || r.host === s.host))){
         job.seq++;
-        job.results.push({ seq: job.seq, id: s.id, state: "err", error: why, ms: 0 });
+        job.results.push({ seq: job.seq, id: s.id, page: s.page || 1, host: s.host || "", name: s.name || "", state: "err", error: why, ms: 0 });
         job.failed++;
       }
     }
   }
-  function pushResult(job, id, r){
+  // src — запись источника из job.sources: отчёт помнит источник, страницу
+  // выдачи и (для магазина из реестра) его хост и название
+  function pushResult(job, src, r){
     job.seq++;
-    r.seq = job.seq; r.id = id;
+    r.seq = job.seq; r.id = src.id; r.page = src.page || 1;
+    if (src.host){ r.host = src.host; r.name = src.name || ""; }
     job.results.push(r);
     if (r.state === "ok") job.done++;
     else if (r.state === "product") job.products = (job.products || 0) + 1;  // цена со страницы товара
+    else if (r.state === "checked") job.checked = (job.checked || 0) + 1;    // страница без цены — не сбой источника
     else if (r.state === "verify"){ /* просьба пройти проверку — событие, не отчёт */ }
     else job.failed++;
+  }
+  function srcLabel(src){
+    return src.id === "shop" ? (src.name || src.host) :
+           sourceName(src.id) + ((src.page || 1) > 1 ? " (страница " + src.page + ")" : "");
   }
   // пауза между источниками — с небольшой непостоянной добавкой, чтобы заходы
   // не шли строго по расписанию; отмена прерывает паузу
@@ -1571,6 +1709,7 @@ function createHelper(opts){
   function summarize(job){
     let s = "отчётов " + job.done + ", ошибок " + job.failed + " из " + job.sources.length;
     if (job.products) s += ", цен с товаров " + job.products;
+    if (job.checked) s += ", страниц без цены " + job.checked;
     return s;
   }
 
@@ -1617,14 +1756,14 @@ function createHelper(opts){
     } catch (e){}
   }
 
-  // антибот: показать вкладку человеку и ждать проверки (до VERIFY_MS).
-  // pollFn возвращает готовые данные, как только страница их отдаёт — она
-  // сама перезагрузится в выдачу после проверки. null — не дождались
-  async function waitHuman(b, tab, job, pollFn){
-    const t0 = Date.now();
+  // антибот: показать вкладку человеку и ждать проверки (до maxMs, по умолчанию
+  // VERIFY_MS). pollFn возвращает готовые данные, как только страница их отдаёт —
+  // она сама перезагрузится в выдачу после проверки. null — не дождались
+  async function waitHuman(b, tab, job, pollFn, maxMs){
+    const t0 = Date.now(), limit = maxMs || VERIFY_MS;
     await showCrawlWindow(b, tab);
     let out = null;
-    while (Date.now() - t0 < VERIFY_MS && !job.cancelled && !b.dead){
+    while (Date.now() - t0 < limit && !job.cancelled && !b.dead){
       try { out = await pollFn(); if (out) break; } catch (e){}
       await sleep(1000);
     }
@@ -1632,115 +1771,144 @@ function createHelper(opts){
     return out;
   }
 
-  // маркер антибота на открытой странице (текст причины) — той же таблицей,
-  // что и страница (FSCore.detectBlock внедрён в каждую вкладку)
-  async function blockMark(b, sessionId){
+  // ---- проверка цен: страницы товаров (3.12) -----------------------------------
+  // Цена в карточке обязана быть ценой той страницы, на которую карточка
+  // ссылается. С выдачи помощник берёт только ссылки; сами цены читает на
+  // страницах товаров — в отдельных фоновых вкладках, по несколько сразу,
+  // не уходя со страницы выдачи (выдача не перезагружается и не теряется).
+  // Каждый товар — отдельный отчёт: state:"product" (цена найдена) или
+  // state:"checked" (страница открыта, цены не дала; block — почему).
+  // Страница товара: навигация → опрос productCollect → лучший срез; заодно
+  // причина «без цены» (антибот) и форма поиска магазина (для реестра)
+  async function readProduct(b, tab, url, job){
+    const t0 = Date.now(), cdp = b.cdp;
+    let loadedAt = 0;
+    cdp.once("Page.loadEventFired", tab.sessionId, VERIFY_PAGE_MS + 3000).then((p) => { if (p) loadedAt = Date.now(); });
+    let nav;
+    try { nav = await cdp.send("Page.navigate", { url: url }, tab.sessionId, 15000); }
+    catch (e){ return { error: "навигация: " + e.message, ms: Date.now() - t0 }; }
+    if (nav.errorText) return { error: "сеть: " + nav.errorText, ms: Date.now() - t0 };
+    let best = null, since = 0, last = "";
+    while (Date.now() - t0 < VERIFY_PAGE_MS && !job.cancelled && !b.dead){
+      try {
+        const r = await evalJson(cdp, tab.sessionId, PRODUCT_EXPR);
+        // пока идёт переход, вкладка ещё показывает прошлый товар (tab.lastUrl) —
+        // его срез не берём; иначе чужая цена попадёт в чужую карточку
+        if (r.ok && r.p && String(r.url || "") !== tab.lastUrl && (r.p.price != null || r.p.title)){
+          // название появляется раньше цены (страница дорисовывает) — берём срез с ценой
+          if (!best || (r.p.price != null && best.price == null)){ best = r.p; best.pageUrl = r.url; }
+          last = r.url;
+          if (best.price != null) since = since || Date.now();
+        }
+      } catch (e){}
+      if (since && Date.now() - since >= 500) break;          // цена есть — даём договориться вариантам
+      if (loadedAt && Date.now() - loadedAt > 3000) break;     // загрузилась, цены нет — хватит
+      await sleep(POLL_MS);
+    }
+    if (last) tab.lastUrl = last;
+    const out = { prod: best, ms: Date.now() - t0 };
+    if (job.cancelled || b.dead) return out;
     try {
-      const j = await evalJson(b.cdp, sessionId, BLOCK_EXPR);
-      return (j.ok && j.why) ? j.why : null;
-    } catch (e){ return null; }
+      const j = await evalJson(cdp, tab.sessionId, PAGE_MARK_EXPR);
+      if (j.ok){ out.why = j.why || ""; out.form = j.f || null; }
+    } catch (e){}
+    return out;
   }
 
-  // кликовый проход (3.11) — «как человек»: на ЖИВОЙ странице выдачи выбираем
-  // ссылки карточек товаров и КЛИКАЕМ по ним; на странице товара берём цену
-  // (productCollect — стандарты JSON-LD / микро-разметка / OG / текст, вёрстку
-  // не разбираем), затем «назад» к выдаче — к следующей ссылке. Каждый товар —
-  // отдельный отчёт state:"product"; страница целиком не передаётся
-  async function clickPass(b, tab, src, payload, job){
+  // отчёт о странице товара: цена — state:"product" (и запись в историю цен),
+  // без цены — state:"checked"; форма поиска магазина — в реестр (один раз на
+  // магазин за поиск)
+  function reportProduct(job, src, t, r){
+    const p = r.prod || {};
+    const url = p.pageUrl || t.url;
+    const label = srcLabel(src);
+    if (p.price != null && p.price > 0){
+      log("  " + label + ": страница товара → «" + String(p.title || t.title || "").slice(0, 50) + "» — " +
+          p.price + " " + (p.currency || "") + " (" + (p.via || "") + ", " + (r.ms / 1000).toFixed(1) + " с)");
+      appendPrice(url, p.title || t.title || "", p.price, p.currency || "", src.id);
+      pushResult(job, src, { state: "product", of: t.url, url: url, title: p.title || t.title || "", price: p.price,
+                             currency: p.currency || null, img: p.img || null, via: p.via || "", ts: Date.now(), ms: r.ms });
+    } else {
+      log("  " + label + ": страница товара без цены" + (p.title ? " («" + String(p.title).slice(0, 40) + "»)" : "") +
+          (r.error ? " — " + r.error : "") + (r.why ? " — " + r.why : ""), "warn");
+      pushResult(job, src, { state: "checked", of: t.url, url: url, title: p.title || t.title || "",
+                             block: r.why || r.error || "", ms: r.ms });
+    }
+    if (r.form && r.form.host){
+      const host = registryLib().normHost(r.form.host);
+      if (!job.learned[host]){ job.learned[host] = 1; learnStore(r.form, job.q, job.region); }
+    }
+  }
+
+  // какие ссылки выдачи открыть за ценами: до VERIFY_PER_SOURCE ссылок на
+  // источник, VERIFY_TABS вкладок одновременно, не дольше VERIFY_BUDGET_MS.
+  // pool — вкладки проверки: живут весь поиск и закрываются в его конце
+  async function verifyPrices(b, pool, src, payload, job){
     if (job.cancelled || b.dead || !payload || !Array.isArray(payload.items) || !payload.items.length) return;
     let targets = [];
     try {
-      const res = await evalJson(b.cdp, tab.sessionId,
-        PICK_EXPR_PREFIX + JSON.stringify(payload.items) + PICK_EXPR_SUFFIX);
-      if (res.ok) targets = (res.t || []).slice(0, CLICKS_PER_SOURCE);
+      const res = await evalJson(b.cdp, job.sessionId, pickExpr(payload.items, VERIFY_PER_SOURCE, job.q));
+      if (res.ok) targets = res.t || [];
     } catch (e){ return; }
-    for (const t of targets){
-      if (job.cancelled || b.dead) break;
-      const t0 = Date.now();
-      // настоящий клик по ссылке выдачи (в этой же вкладке, без новой).
-      // Ответ evaluate может потеряться — переход убивает контекст вкладки,
-      // и это норма: факт клика видим по смене адреса вкладки ниже
-      let clickOk = false;
+    if (!targets.length) return;
+    const queue = targets.slice(), t0 = Date.now(), label = srcLabel(src);
+    const worker = async function(i){
       try {
-        const c = await evalJson(b.cdp, tab.sessionId, CLICK_EXPR + JSON.stringify(t.url) + CLICK_EXPR_SUFFIX);
-        clickOk = !!(c && c.ok && c.clicked);
-      } catch (e){
-        clickOk = true;   // контекст умер — переход, скорее всего, начался
-      }
-      if (!clickOk) break;             // ссылки на странице нет — хватит
-      // страница товара: ждём, когда вкладка УЙДЁТ с выдачи (клик перешёл),
-      // и на странице появится товар (SPA дозарисовывается — опрашиваем)
-      let prod = null, goneFromSerp = false;
-      while (Date.now() - t0 < CLICK_MS && !job.cancelled && !b.dead){
-        try {
-          const r = await evalJson(b.cdp, tab.sessionId, PRODUCT_EXPR);
-          if (r.ok && r.p){
-            const gone = String(r.url || "").split("#")[0] !== String(src.url).split("#")[0];
-            if (!gone){
-              // ещё на выдаче: клик не перешёл (или переход только идёт) — ждём
-              if (Date.now() - t0 > 5000) break;
-            } else {
-              goneFromSerp = true;
-              if (r.p.price != null || r.p.title){ prod = r.p; break; }
-            }
+        while (queue.length && !job.cancelled && !b.dead && Date.now() - t0 < VERIFY_BUDGET_MS){
+          const t = queue.shift();
+          const tab = pool[i] || (pool[i] = await openTab(b));
+          if (job.cancelled || b.dead) break;
+          const r = await readProduct(b, tab, t.url, job);
+          // страница товара просит проверку: один раз за поиск показываем её
+          // человеку и ждём — остальные вкладки проверки продолжают работать
+          if (r.prod && r.prod.price == null && r.why && !job.humanWaited && H.browser && H.browser.embedded &&
+              !job.cancelled && !b.dead){
+            job.humanWaited = true;
+            log("  " + label + ": страница товара просит проверку (" + r.why + ") — открыл вкладку, пройдите её", "warn");
+            pushResult(job, src, { state: "verify", error: r.why + " — страница товара",
+                                   of: t.url, url: r.prod.pageUrl || t.url, ms: r.ms });
+            const again = await waitHuman(b, tab, job, async function(){
+              try {
+                const x = await evalJson(b.cdp, tab.sessionId, PRODUCT_EXPR);
+                return (x.ok && x.p && x.p.price != null) ? x.p : null;
+              } catch (e){ return null; }
+            }, VERIFY_HUMAN_MS);
+            if (again){ again.pageUrl = r.prod.pageUrl || again.url; r.prod = again; }
           }
-        } catch (e){}   // контекст умирает при переходе — это сам переход, ждём
-        await sleep(POLL_MS);
-      }
-      // страница не дала цену: если это антибот — просим человека и ждём
-      if (!prod || prod.price == null){
-        const why = await blockMark(b, tab.sessionId);
-        if (why && H.browser && H.browser.embedded && !job.cancelled && !b.dead){
-          log("  " + sourceName(src.id) + ": страница товара просит проверку (" + why + ") — открыл вкладку, пройдите её", "warn");
-          pushResult(job, src.id, { state: "verify", error: why + " — страница товара", ms: Date.now() - t0 });
-          prod = await waitHuman(b, tab, job, async function(){
-            try {
-              const r = await evalJson(b.cdp, tab.sessionId, PRODUCT_EXPR);
-              return (r.ok && r.p && r.p.price != null) ? r.p : null;
-            } catch (e){ return null; }
-          });
+          if (job.cancelled || b.dead) break;
+          reportProduct(job, src, t, r);
         }
-      }
-      const ms = Date.now() - t0;
-      if (prod && prod.price != null){
-        log("  " + sourceName(src.id) + ": клик → «" + String(prod.title || "").slice(0, 50) +
-            "» — " + prod.price + " " + (prod.currency || "") + " (" + (prod.via || "") + ", " + (ms / 1000).toFixed(1) + " с)");
-        pushResult(job, src.id, { state: "product", url: prod.url || t.url, title: prod.title || t.title || "",
-                                  price: prod.price, currency: prod.currency || null,
-                                  img: prod.img || null, via: prod.via || "", ms: ms });
-      } else {
-        log("  " + sourceName(src.id) + ": страница товара без цены" +
-            (prod && prod.title ? " («" + String(prod.title).slice(0, 40) + "»)" : "") + " — пропускаю", "warn");
-      }
-      // «назад» к выдаче: как человек, историей; не вышло — заново по адресу
-      if (job.cancelled || b.dead) break;
-      let back = false;
-      try {
-        const hist = await b.cdp.send("Page.getNavigationHistory", {}, tab.sessionId, 5000);
-        const cur = hist.currentIndex, entries = hist.entries || [];
-        for (let ei = cur - 1; ei >= 0; ei--){
-          if (entries[ei] && String(entries[ei].url || "").split("#")[0] === String(src.url).split("#")[0]){
-            await b.cdp.send("Page.navigateToHistoryEntry", { entryId: entries[ei].id }, tab.sessionId, 5000);
-            back = true; break;
-          }
-        }
-      } catch (e){}
-      if (!back){
-        try { await b.cdp.send("Page.navigate", { url: src.url }, tab.sessionId, 10000); back = true; } catch (e){}
-      }
-      if (!back) break;
-      // дождаться, пока выдача снова на месте (bfcache отдаёт мгновенно)
-      const tb = Date.now();
-      while (Date.now() - tb < 8000 && !job.cancelled && !b.dead){
-        try { const j = await evaluate(b.cdp, tab.sessionId); if (score(j.p) > 0) break; } catch (e){}
-        await sleep(POLL_MS);
-      }
-    }
+      } catch (e){ /* вкладка не открылась — браузер закрылся; runJob это увидит */ }
+    };
+    await Promise.all(Array.from({ length: Math.min(VERIFY_TABS, queue.length) }, (_, i) => worker(i)));
+  }
+
+  // капча на странице источника: свой Chrome показывает вкладку человеку и
+  // ждёт — после проверки страница сама перезагрузится в выдачу (до VERIFY_MS);
+  // без своего Chrome (безголовый обход) проверку некому пройти — честно
+  // говорим причину, источник обходится своим ходом или кнопкой
+  async function unblock(job, b, tab, src, r){
+    if (!(H.browser && H.browser.embedded) || job.cancelled || b.dead)
+      return { state: "err", ms: r.ms, error: r.error + " — выдайте выдачу руками (кнопкой в чипах) или пройдите проверку в браузере" };
+    log("  " + srcLabel(src) + ": " + r.error +
+        " — открыл вкладку, пройдите проверку (жду до " + Math.round(VERIFY_MS / 1000) + " с)", "warn");
+    pushResult(job, src, { state: "verify", error: r.error, ms: r.ms });
+    const t1 = Date.now();
+    const payload = await waitHuman(b, tab, job, async function(){
+      const j = await evaluate(b.cdp, tab.sessionId);
+      return score(j.p) > 0 ? j.p : null;
+    });
+    return payload
+      ? { state: "ok", payload: payload, url: src.url, items: payload.items.length, loaded: true,
+          ms: r.ms + (Date.now() - t1), note: "после вашей проверки" }
+      : { state: "err", ms: Date.now() - t1,
+          error: r.error + " — проверка не пройдена за " + Math.round(VERIFY_MS / 1000) + " с" };
   }
 
   async function runJob(job){
     const t0 = Date.now();
     let b = null, targetId = null, restarts = 0;
+    const pool = job.pool = [];        // вкладки проверки цен (до VERIFY_TABS)
     try {
       if (!H.browser) throw new Error("не найден браузер на Chromium — установите свой Chrome кнопкой на этой странице: обход идёт только в нём");
       if (H.warm){                       // идёт прогрев / открывается окно — дождёмся
@@ -1764,59 +1932,51 @@ function createHelper(opts){
       let tab = await openTab(b);
       targetId = job.targetId = tab.targetId;
       job.sessionId = tab.sessionId;
-      log("поиск " + job.sid + ": обхожу " + job.sources.map((s) => sourceName(s.id)).join(" → "));
+      log("поиск " + job.sid + ": обхожу " + job.sources.map(srcLabel).join(" → "));
       for (let i = 0; i < job.sources.length; i++){
         const src = job.sources[i];
         if (job.cancelled) break;
-        job.current = src.id;
+        job.current = src.id === "shop" ? "shop:" + src.host : src.id;
         let r = await visitSource(b, tab.sessionId, src, job);
         // сессия умерла на источнике (закрыли окно): свой Chrome
         // перезапускается без головы, источник проходится заново — не более
         // двух рестартов за поиск; системный — поиск честно падает, как раньше
         if (b.dead && H.browser.embedded && !job.cancelled && restarts < 2){
           restarts++;
-          log("  " + sourceName(src.id) + ": свой Chrome закрылся — перезапускаю без головы, дохожу источники", "warn");
+          log("  " + srcLabel(src) + ": свой Chrome закрылся — перезапускаю без головы, дохожу источники", "warn");
           b = job.browser = await ensureApp();
           tab = await openTab(b);
           targetId = job.targetId = tab.targetId;
           job.sessionId = tab.sessionId;
+          pool.length = 0;      // вкладки проверки умерли вместе с браузером
           i--;       // источник, на котором закрылись, — заново
           continue;
         }
-        // капча на выдаче: свой Chrome показывает вкладку человеку и ждёт —
-        // после проверки страница сама перезагрузится в выдачу (до VERIFY_MS);
-        // без своего Chrome (безголовый обход) проверку некому пройти — честно
-        // говорим причину, источник обходится своим ходом или кнопкой
-        if (r.state === "blocked"){
-          if (H.browser && H.browser.embedded && !job.cancelled && !b.dead){
-            log("  " + sourceName(src.id) + ": " + r.error +
-                " — открыл вкладку, пройдите проверку (жду до " + Math.round(VERIFY_MS / 1000) + " с)", "warn");
-            pushResult(job, src.id, { state: "verify", error: r.error, ms: r.ms });
-            const t0 = Date.now();
-            const payload = await waitHuman(b, tab, job, async function(){
-              const j = await evaluate(b.cdp, tab.sessionId);
-              return score(j.p) > 0 ? j.p : null;
-            });
-            r = payload
-              ? { state: "ok", payload: payload, url: src.url, items: payload.items.length, loaded: true,
-                  ms: r.ms + (Date.now() - t0), note: "после вашей проверки" }
-              : { state: "err", ms: Date.now() - t0,
-                  error: r.error + " — проверка не пройдена за " + Math.round(VERIFY_MS / 1000) + " с" };
-          } else {
-            r = { state: "err", ms: r.ms, error: r.error + " — выдайте выдачу руками (кнопкой в чипах) или пройдите проверку в браузере" };
-          }
-        }
-        log("  " + sourceName(src.id) + ": " + describeResult(r) + (r.note ? " (" + r.note + ")" : ""));
+        if (r.state === "blocked") r = await unblock(job, b, tab, src, r);
+        log("  " + srcLabel(src) + ": " + describeResult(r) + (r.note ? " (" + r.note + ")" : ""));
         // самопроверка: поисковики не должны видеть в помощнике автоматику
         if (i === 0 && typeof r.webdriver === "boolean")
           log(r.webdriver ? "браузер для сайтов выглядит как автоматизация (navigator.webdriver = true)" :
                             "браузер для сайтов выглядит как обычный (navigator.webdriver = false)", r.webdriver ? "warn" : "");
         if (r.state === "err") r.error = r.error.slice(0, 200);
-        pushResult(job, src.id, r);
-        // кликовый проход: по ссылкам выдачи заходим на страницы товаров и
-        // берём цены (JSON-LD/OG на месте) — как человек, теми же вкладками
-        if (r.state === "ok" && !job.cancelled && !b.dead)
-          await clickPass(b, tab, src, r.payload, job);
+        pushResult(job, src, r);
+        if (r.state === "ok" && !job.cancelled && !b.dead){
+          // проверка цен: по ссылкам выдачи открываем страницы товаров (в
+          // фоновых вкладках) и берём цены с самих страниц — карточка получает
+          // цену той страницы, на которую ссылается
+          await verifyPrices(b, pool, src, r.payload, job);
+          // вторая страница выдачи: на первой достаточно результатов — идём глубже
+          if (src.page2 && r.items >= PAGE2_MIN_ITEMS && !job.cancelled && !b.dead){
+            await pause(job);
+            const two = Object.assign({}, src, { url: src.page2, page: 2, page2: "", retried: false });
+            let r2 = await visitSource(b, tab.sessionId, two, job);
+            if (r2.state === "blocked") r2 = await unblock(job, b, tab, two, r2);
+            log("  " + srcLabel(two) + ": " + describeResult(r2) + (r2.note ? " (" + r2.note + ")" : ""));
+            if (r2.state === "err") r2.error = r2.error.slice(0, 200);
+            pushResult(job, two, r2);
+            if (r2.state === "ok" && !job.cancelled && !b.dead) await verifyPrices(b, pool, two, r2.payload, job);
+          }
+        }
         // браузер закрыли снаружи (пользователь, система) — остальные источники не обойти
         if (b.dead) throw new Error("браузер закрылся во время поиска — нажмите «искать» ещё раз");
         if (i < job.sources.length - 1 && !job.cancelled) await pause(job);
@@ -1826,12 +1986,14 @@ function createHelper(opts){
       log("поиск " + job.sid + ": остановлен — " + job.error, "warn");
     } finally {
       // сессию своего Chrome (окно) не трогаем: закрываем только вкладку
-      // обхода; системный браузер закрываем целиком, как раньше
-      if (targetId && b && !b.cdp.closed && b.session){
-        try { await b.cdp.send("Target.closeTarget", { targetId: targetId }, null, 2000); } catch (e){}
+      // обхода и вкладки проверки; системный браузер закрываем целиком, как раньше
+      if (b && !b.cdp.closed && b.session){
+        const tabs = [targetId].concat(pool.filter(Boolean).map((t) => t.targetId));
+        for (const id of tabs){ try { await b.cdp.send("Target.closeTarget", { targetId: id }, null, 2000); } catch (e){} }
       }
       if (b && !b.session) await b.close();
       job.browser = null; job.sessionId = ""; job.targetId = ""; job.current = "";
+      pool.length = 0;
       failRest(job);
       job.running = false; job.finished = Date.now();
       recordHistory(job);   // запрос и ответы источников — в историю (между запусками)
@@ -1844,11 +2006,14 @@ function createHelper(opts){
     if (!job || job.cancelled) return;
     job.cancelled = true; job.why = why || "";
     // браузер закрываем сразу: страница текущего источника больше не нужна.
-    // Сессию своего Chrome не трогаем — закрываем вкладку обхода, окно живёт
+    // Сессию своего Chrome не трогаем — закрываем вкладку обхода и вкладки
+    // проверки цен, окно живёт
     const b = job.browser;
     if (b){
-      if (b.session && job.targetId){
-        try { b.cdp.send("Target.closeTarget", { targetId: job.targetId }, null, 2000).catch(() => {}); } catch (e){}
+      if (b.session){
+        for (const id of [job.targetId].concat((job.pool || []).filter(Boolean).map((t) => t.targetId))){
+          try { b.cdp.send("Target.closeTarget", { targetId: id }, null, 2000).catch(() => {}); } catch (e){}
+        }
       } else killProc(b.proc);
     }
   }
@@ -1856,9 +2021,12 @@ function createHelper(opts){
     sweep();
     const old = H.jobs.get(body.sid);
     if (old) return old;                        // тот же поиск прислали повторно — не перезапускаем
+    // обновление реестра при запуске не должно задерживать поиск пользователя
+    cancelRegistry();
     const job = { sid: body.sid, q: body.q, sources: body.sources, seq: 0, results: [], done: 0, failed: 0,
                   running: true, finished: 0, current: "", cancelled: false, why: "", error: "",
-                  created: Date.now(), browser: null, sessionId: "", targetId: "", done_promise: null };
+                  created: Date.now(), browser: null, sessionId: "", targetId: "", done_promise: null,
+                  region: body.region || "", pool: [], learned: {}, humanWaited: false };
     H.jobs.set(job.sid, job); H.order.push(job.sid);
     if (H.current && H.current.running) cancelJob(H.current, "заменён новым поиском");
     H.current = job;
@@ -1878,7 +2046,7 @@ function createHelper(opts){
     sweep();
     if (!H.jobs.has(job.sid)) return null;
     return { sid: job.sid, running: job.running, total: job.sources.length, done: job.done, failed: job.failed,
-             products: job.products || 0,
+             products: job.products || 0, checked: job.checked || 0,
              finished: !!job.finished, current: job.current,
              results: job.results.filter((r) => r.seq > (after || 0)) };
   }
@@ -1902,9 +2070,10 @@ function createHelper(opts){
       .concat(h.q || [])
       .filter((x) => { if (!x || !x.text || seen[x.text]) return false; seen[x.text] = 1; return true; })
       .slice(0, 30);
-    // источники: как ответили (verify = встретилась капча)
+    // источники: как ответили (verify = встретилась капча). Цены со страниц
+    // товаров и витрины магазинов из реестра — не про поисковики
     for (const r of job.results){
-      if (r.state === "product") continue;                 // цены — не про источник
+      if (r.state === "product" || r.state === "checked" || r.id === "shop") continue;
       const e = h.eng[r.id] || (h.eng[r.id] = { ok: 0, err: 0, block: 0 });
       if (r.state === "ok") e.ok++;
       else if (r.state === "verify") e.block++;
@@ -1916,12 +2085,296 @@ function createHelper(opts){
     } catch (e){}
     return h;
   }
+  // ---- реестр магазинов (3.12) ----------------------------------------------------
+  // Поисковики показывают не все магазины. Помощник заходит на страницы
+  // товаров и, найдя на них форму поиска, запоминает адрес поиска магазина
+  // (bridge-lib detectSearchForm) — следующий поиск обходит этот магазин
+  // напрямую, помимо выдачи. При запуске (раз в REFRESH_DAYS) реестр
+  // обновляется: по последней теме поисков и региону помощник спрашивает
+  // поисковики, кто продаёт, заходит на главные страницы новых магазинов и
+  // ищет там форму поиска. В реестре только адреса магазинов, ничего личного
+  const REGISTRY_FILE = path.join(opts.dataDir || dataDir(), "registry.json");
+  const REFRESH_HOSTS = 12;            // сколько новых магазинов проверяем за одно обновление
+  let registry = null, registryJob = null;
+  function loadRegistry(){
+    if (!registry){
+      let text = "";
+      try { text = fs.readFileSync(REGISTRY_FILE, "utf8"); } catch (e){}
+      registry = registryLib().load(text);
+    }
+    return registry;
+  }
+  function saveJson(file, obj){
+    try {
+      try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch (e){}
+      fs.writeFileSync(file, JSON.stringify(obj));
+    } catch (e){}
+  }
+  function saveRegistry(){ saveJson(REGISTRY_FILE, registry); }
+  // находка со страницы товара: магазин с формой поиска → в реестр (категорию
+  // магазин получает по запросу, при котором его встретили)
+  function learnStore(form, q, region){
+    try {
+      const R = registryLib(), reg = loadRegistry();
+      if (!form || !form.url || !R.isShopHost(form.host)) return false;
+      if (region && reg.region !== region) reg.region = region;
+      const plan = plannerPlan(q);
+      const cat = plan && plan.entities && plan.entities.category ? [plan.entities.category] : [];
+      const hit = R.learn(reg, { host: form.host, name: "", search: form.url, cats: cat, kind: "online", src: "search",
+                                foundWith: String(q || "").slice(0, 80) }, Date.now());
+      if (hit) saveRegistry();
+      return !!hit;
+    } catch (e){ return false; }
+  }
+  function registryView(){
+    const reg = loadRegistry(), s = registryLib().summary(reg);
+    return { total: s.total, builtin: s.builtin, discovered: s.discovered, updatedAt: s.updatedAt,
+             refreshedAt: s.refreshedAt, refreshing: !!(registryJob && registryJob.running), region: reg.region || "" };
+  }
+  function registryFull(){
+    const reg = loadRegistry(), R = registryLib();
+    return Object.assign(registryView(), { stores: reg.stores.map((s) => ({ host: s.host, name: s.name || R.keyOf(s), search: s.search,
+                                      cats: s.cats || [], kind: s.kind, src: s.src, region: s.region || "" })) });
+  }
+  // главная страница магазина: есть ли на ней форма поиска. Форма есть уже в
+  // исходном html — ждать полной загрузки не нужно, но не дольше 10 с
+  async function readForm(b, tab, url, job){
+    const cdp = b.cdp;
+    let loadedAt = 0;
+    cdp.once("Page.loadEventFired", tab.sessionId, NAV_MS + 5000).then((p) => { if (p) loadedAt = Date.now(); });
+    try { await cdp.send("Page.navigate", { url: url }, tab.sessionId, 20000); } catch (e){ return null; }
+    const t0 = Date.now();
+    while (Date.now() - t0 < 10000 && !loadedAt && !job.cancelled && !b.dead){
+      try {
+        const j = await evalJson(cdp, tab.sessionId, PAGE_MARK_EXPR);
+        if (j.ok && j.f) return j.f;
+      } catch (e){}
+      await sleep(500);
+    }
+    if (job.cancelled || b.dead) return null;
+    try {
+      const j = await evalJson(cdp, tab.sessionId, PAGE_MARK_EXPR);
+      return (j.ok && j.f) ? j.f : null;
+    } catch (e){ return null; }
+  }
+  function cancelRegistry(){
+    if (registryJob) registryJob.cancelled = true;
+  }
+  // обновление реестра при запуске: по последней теме поисков пользователя
+  // (плюс регион) поисковики показывают, кто продаёт; новые магазины помощник
+  // заносит в реестр, найдя форму поиска на их главной странице. Поиск
+  // пользователя прерывает обновление — ждать он никого не заставляет
+  function refreshRegistry(){
+    const R = registryLib();
+    if (registryJob || !H.browser || !opts.registryRefresh) return Promise.resolve();
+    const reg = loadRegistry();
+    if (!R.stale(reg)) return Promise.resolve();
+    // время отметили сразу: неудачная попытка не повторяется при каждом запуске
+    reg.refreshedAt = Date.now();
+    saveRegistry();
+    const last = (loadHistory().q || [])[0];
+    const plan = last ? plannerPlan(last.text) : null;
+    const theme = (plan && plan.intent === "buy" && plan.queries && plan.queries.market ? plan.queries.market :
+                   (last && last.text ? last.text : "купить смартфон"));
+    const query = String(theme + " купить" + (reg.region ? " " + reg.region : "")).replace(/\s+/g, " ").trim().slice(0, 200);
+    const job = registryJob = { sid: "registry", q: query, sources: [], seq: 0, results: [], done: 0, failed: 0, running: true,
+                                finished: 0, current: "", cancelled: false, error: "", created: Date.now(), browser: null,
+                                humanWaited: true, learned: {} };
+    job.done = refreshRegistryRun(job, reg, R).catch(() => {});
+    return job.done;
+  }
+  async function refreshRegistryRun(job, reg, R){
+    const query = job.q;
+    const t0 = Date.now();
+    log("реестр магазинов: обновляю при запуске — «" + query + "»" + (reg.region ? ", регион: " + reg.region : ""));
+    let b = null;
+    const pool = [];
+    try {
+      if (H.warm){ const w = H.warm; H.warm = null; await w; }
+      b = H.browser.embedded ? await ensureApp()
+        : await launchBrowser({ path: H.browser.path, name: H.browser.name, args: H.opts.browserArgs,
+                                profile: H.profileDir, headless: H.opts.headless !== false, log: log });
+      const tab = await openTab(b);
+      pool.push(tab);
+      const C = coreLib(), FB2 = bridge(), found = {};
+      for (const id of ["yandex", "bing"]){
+        if (job.cancelled) break;
+        const r = await visitSource(b, tab.sessionId, { id: id, url: C.buildEngineUrl(id, query), page: 1 }, job);
+        if (r.state !== "ok" || !r.payload) continue;
+        (r.payload.items || []).forEach((it) => {
+          const host = R.normHost(FB2.hostOf(it.url));
+          if (host && R.isShopHost(host)) found[host] = (found[host] || 0) + 1;
+        });
+      }
+      // свежие магазины: чей хост ещё не в реестре — на главную за формой поиска
+      const known = {};
+      reg.stores.forEach((s) => { known[R.keyOf(s)] = 1; });
+      const fresh = Object.keys(found).filter((h) => !known[h]).sort((x, y) => found[y] - found[x]).slice(0, REFRESH_HOSTS);
+      log("реестр магазинов: поисковики показали " + Object.keys(found).length + " магазинов, новых — " + fresh.length);
+      let next = 0, added = 0;
+      const look = async function(){
+        while (next < fresh.length && !job.cancelled && !b.dead){
+          const host = fresh[next++];
+          const t2 = await openTab(b);
+          pool.push(t2);
+          const form = await readForm(b, t2, "https://" + host + "/", job);
+          if (form && R.normHost(form.host) === host && learnStore(form, query, reg.region)) added++;
+        }
+      };
+      await Promise.all([look(), look()]);
+      log("реестр магазинов: добавлено магазинов — " + added + (job.cancelled ? " (обновление прервано поиском)" : ""));
+    } catch (e){
+      log("реестр магазинов: обновить не вышло (" + String(e && e.message || e).slice(0, 120) + ") — попробую через неделю", "warn");
+    } finally {
+      if (b && !b.cdp.closed){
+        for (const t of pool){ try { await b.cdp.send("Target.closeTarget", { targetId: t.targetId }, null, 2000); } catch (e){} }
+      }
+      if (b && !b.session) await b.close();
+      job.running = false; job.finished = Date.now();
+      registryJob = null;
+      log("реестр магазинов: всего " + reg.stores.length + " магазинов (" + ((Date.now() - t0) / 1000).toFixed(1) + " с)");
+    }
+  }
+
+  // ---- история цен (3.12) ----------------------------------------------------------
+  // Каждая цена, прочитанная на странице товара, запоминается с датой: при
+  // следующих поисках того же товара (тот же адрес) страница строит график
+  // изменения. Дополнение — снимки той же страницы в Internet Archive за
+  // прошлые месяцы; архив спрашивается один раз и кэшируется
+  const PRICES_FILE = path.join(opts.dataDir || dataDir(), "prices.json");
+  const ARCHIVE_FILE = path.join(opts.dataDir || dataDir(), "archive.json");
+  const ARCHIVE_BASE = "https://web.archive.org";
+  const ARCHIVE_MS = 20000;            // предельное время одного ответа архива
+  const ARCHIVE_LIMIT = 24;            // снимков: по одному за месяц, до двух лет
+  const ARCHIVE_TTL_MS = 7 * 86400000;
+  const ARCHIVE_RETRY_MS = 12 * 3600000;
+  const PRICE_KEEP = 40;               // сколько цен помним на один товар
+  const PRICE_URLS = 4000;             // и на сколько товаров
+  let prices = null, archive = null;
+  const archiveJobs = {};
+  function priceKey(url){
+    // тот же ключ, что у страницы (bridge-lib urlKey в «свободном» режиме):
+    // хост без «www.» и путь без косой черты в конце, без параметров-меток.
+    // В пустом контексте vm нет глобали URL — считаем здесь, на стороне Node
+    try {
+      const u = new URL(String(url || ""));
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      return u.hostname.toLowerCase().replace(/^www\./, "") + u.pathname.replace(/\/+$/, "");
+    } catch (e){ return ""; }
+  }
+  function loadPrices(){
+    if (!prices){
+      let j = null;
+      try { j = JSON.parse(fs.readFileSync(PRICES_FILE, "utf8")); } catch (e){}
+      prices = (j && j.items && typeof j.items === "object") ? { v: 1, items: j.items } : { v: 1, items: {} };
+    }
+    return prices;
+  }
+  function loadArchive(){
+    if (!archive){
+      let j = null;
+      try { j = JSON.parse(fs.readFileSync(ARCHIVE_FILE, "utf8")); } catch (e){}
+      archive = (j && j.items && typeof j.items === "object") ? { v: 1, items: j.items } : { v: 1, items: {} };
+    }
+    return archive;
+  }
+  // цена со страницы товара → в историю (ключ — хост и путь адреса, без меток)
+  function appendPrice(url, title, price, currency, srcId){
+    try {
+      const key = priceKey(url);
+      if (!key || !(price > 0)) return;
+      const h = loadPrices(), list = h.items[key] || (h.items[key] = []);
+      const now = Date.now(), last = list[list.length - 1];
+      if (last && last.price === price && now - last.ts < 10 * 60 * 1000) return;   // тот же поиск — без дублей
+      list.push({ ts: now, price: price, cur: String(currency || "").slice(0, 8),
+                  title: String(title || "").slice(0, 160), src: String(srcId || "").slice(0, 20) });
+      if (list.length > PRICE_KEEP) list.splice(0, list.length - PRICE_KEEP);
+      const keys = Object.keys(h.items);
+      if (keys.length > PRICE_URLS){
+        // переполнение: уступают товары, которые давно не встречались
+        const lastTs = (k) => { const l = h.items[k]; return l && l.length ? l[l.length - 1].ts : 0; };
+        keys.sort((x, y) => lastTs(x) - lastTs(y)).slice(0, keys.length - PRICE_URLS).forEach((k) => { delete h.items[k]; });
+      }
+      saveJson(PRICES_FILE, h);
+    } catch (e){}
+  }
+  async function fetchText(url, ms){
+    const r = await fetch(url, { signal: AbortSignal.timeout(ms), redirect: "follow",
+                                 headers: { "User-Agent": "you.market-helper/" + (B.version || "dev"), "Accept": "application/json,text/html" } });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.text();
+  }
+  // снимки страницы за прошлые месяцы: архив отдаёт список (CDX) — по одному
+  // снимку в месяц; каждый снимок открывается как исходная страница (id_) и
+  // разбирается той же разметкой JSON-LD / OG, что и живая страница товара
+  async function fetchArchive(key, url){
+    const ctl = new AbortController();
+    archiveJobs[key] = ctl;
+    const points = [];
+    let state = "ready", error = "";
+    const base = String(opts.archiveBase || ARCHIVE_BASE).replace(/\/+$/, "");
+    try {
+      const from = new Date(Date.now() - ARCHIVE_LIMIT * 30.5 * 86400000).toISOString().slice(0, 8);
+      const list = base + "/cdx/search/cdx?url=" + encodeURIComponent(key) + "&matchType=prefix&output=json" +
+                   "&from=" + from + "&filter=statuscode:200&fl=timestamp,original&collapse=timestamp:6&limit=" + ARCHIVE_LIMIT;
+      const rows = JSON.parse(await fetchText(list, ARCHIVE_MS));
+      for (const row of (Array.isArray(rows) ? rows.slice(1) : [])){
+        if (ctl.signal.aborted) break;
+        const ts = String(row && row[0] || ""), original = String(row && row[1] || "");
+        if (!/^\d{14}$/.test(ts) || !/^https?:/i.test(original)) continue;
+        const html = await fetchText(base + "/web/" + ts + "id_/" + original, ARCHIVE_MS);
+        const off = coreLib().productHtmlToOffer(original, html, []);
+        const price = off ? Number(off.price) : 0;
+        if (price > 0)
+          points.push({ ts: Date.UTC(+ts.slice(0, 4), +ts.slice(4, 6) - 1, +ts.slice(6, 8)), price: price,
+                        cur: String(off.currency || "").slice(0, 8) });
+        await sleep(300);                 // архив не любит частых запросов
+      }
+      points.sort((a, b) => a.ts - b.ts);            // слева на графике — старые
+    } catch (e){
+      state = ctl.signal.aborted ? "pending" : "error";
+      error = ctl.signal.aborted ? "" : String(e && e.message || e).slice(0, 160);
+    }
+    delete archiveJobs[key];
+    if (state === "pending"){ delete loadArchive().items[key]; return; }   // помощник останавливался — спросим в другой раз
+    const a = loadArchive();
+    a.items[key] = { state: state, at: Date.now(), points: points, error: error };
+    saveJson(ARCHIVE_FILE, a);
+  }
+  function startArchive(key, url){
+    loadArchive().items[key] = { state: "pending", at: Date.now() };
+    fetchArchive(key, url).catch(() => {});
+  }
+  function stopArchive(){
+    for (const k of Object.keys(archiveJobs)) archiveJobs[k].abort();
+  }
+  // история одного товара: локальные цены (сразу) и архив (готовится в фоне;
+  // страница переспросит, пока archiveState = "pending")
+  function historyView(url){
+    const out = { url: String(url || "").slice(0, 4000), key: "", local: [], archive: [], archiveState: "none", error: "" };
+    out.key = priceKey(out.url);
+    if (!out.key){ out.error = "адрес товара не разбирается"; return out; }
+    out.local = (loadPrices().items[out.key] || []).map((p) => ({ ts: p.ts, price: p.price, cur: p.cur }));
+    const all = loadArchive(), a = all.items[out.key], now = Date.now();
+    const again = function(){ delete all.items[out.key]; startArchive(out.key, out.url); out.archiveState = "pending"; };
+    if (!a) again();
+    else if (a.state === "pending") out.archiveState = (!archiveJobs[out.key] && now - a.at > 3 * 60 * 1000) ? (again(), "pending") : "pending";
+    else if (a.state === "ready"){ if (now - a.at < ARCHIVE_TTL_MS){ out.archiveState = "ready"; out.archive = a.points || []; } else again(); }
+    else if (now - a.at < ARCHIVE_RETRY_MS){ out.archiveState = "error"; out.error = a.error || "архив не ответил"; }
+    else again();
+    return out;
+  }
+
   function ping(){
     const h = loadHistory();
     return { fsHelper: true, v: B.version, port: H.port, app: uiAvailable(),
+             // что умеет этот помощник: страница включает то, что он поддерживает
+             features: ["verify", "pages", "registry", "history"],
              // последние запросы (подсказки на странице) и статистика источников
              history: (h.q || []).slice(0, 8).map((x) => ({ ts: x.ts, text: x.text })),
              engines: h.eng || {},
+             // реестр магазинов: сводка (весь список — в /registry)
+             registry: registryView(),
              browser: H.browser ? { ok: true, name: H.browser.name, version: H.browser.version || null } :
                        { ok: false, error: "не найден браузер на Chromium — нажмите «установить Chrome» на этой странице: обход идёт только в собственном Chrome помощника" },
              // все найденные браузеры — приложение предлагает выбор, каким обходить;
@@ -2023,6 +2476,11 @@ function createHelper(opts){
         const out = (fromFile && fromFile.length ? fromFile : lines.map((l) => l.s)).slice(-want);
         return reply(200, { v: B.version, lines: out, file: fileLog.file() });
       }
+      // реестр магазинов: страница берёт список, чтобы обойти магазины напрямую
+      if (u.pathname === "/registry") return reply(200, registryFull());
+      // история цен одного товара: локальные цены и снимки из архива (архив
+      // готовится в фоне — страница переспрашивает, пока archiveState = pending)
+      if (u.pathname === "/history") return reply(200, historyView(u.searchParams.get("url") || ""));
       // «/» — страница приложения (тот же интерфейс, что на сайте, — целиком
       // на устройстве); страница состояния переехала на «/status»
       if (u.pathname === "/") return uiAvailable() ? sendUiFile("index.html") : reply(200, humanPage());
@@ -2171,8 +2629,11 @@ function createHelper(opts){
   }
   async function stop(){
     if (H.current && H.current.running) cancelJob(H.current, "помощник останавливается");
+    cancelRegistry();
+    stopArchive();
     if (updater){ clearInterval(updater); updater = null; }
     await H.chain.catch(() => {});
+    if (registryJob && registryJob.running) await registryJob.done.catch(() => {});
     await closeApp();     // свой Chrome — наш: окно и сессию закрываем сами
     await new Promise((resolve) => { if (H.listening) server.close(() => resolve()); else resolve(); });
     H.listening = false;
@@ -2277,6 +2738,10 @@ async function main(){
       else H.log("не удалось открыть окно приложения сам — открой http://127.0.0.1:" + H.port + "/ в браузере", "warn");
     }
   }
+  // реестр магазинов: обновление при запуске (раз в неделю, в фоне; окно
+  // приложения уже поднимается — обновление дождётся его и не помешает поиску)
+  opts.registryRefresh = !opts.noRegistry;
+  H.refreshRegistry();
   let byeDone = false;
   const bye = () => {
     if (byeDone) return;
@@ -2307,6 +2772,8 @@ module.exports = { createHelper: createHelper, parseArgs: parseArgs, parseOrigin
                    resolveHeadless: resolveHeadless, validateSearch: validateSearch, cmpVersion: cmpVersion,
                    launchBrowser: launchBrowser, visitSource: visitSource, evaluate: evaluate, score: score,
                    injectSource: injectSource, Cdp: Cdp, BUILD_INFO: BUILD_INFO, SOURCE_IDS: SOURCE_IDS,
+                   FEED_IDS: FEED_IDS, registryLib: registryLib, plannerLib: plannerLib, pickExpr: pickExpr,
+                   VERIFY_TABS: VERIFY_TABS, VERIFY_PER_SOURCE: VERIFY_PER_SOURCE, PAGE2_MIN_ITEMS: PAGE2_MIN_ITEMS,
                    SOURCE_NAMES: SOURCE_NAMES, SITE_ORIGIN: SITE_ORIGIN, LATEST_URL: LATEST_URL, RELEASES_URL: RELEASES_URL,
                    LIB_FILES: LIB_FILES, UI_FILES: UI_FILES, uiAvailable: uiAvailable, uiFile: uiFile,
                    defaultBrowser: defaultBrowser, openAppWindow: openAppWindow, HELP: HELP,

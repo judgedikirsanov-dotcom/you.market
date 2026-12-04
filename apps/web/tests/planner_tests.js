@@ -33,7 +33,7 @@ console.log("== план по примерам предложения ==");
   ok(p.queries.en === 'SAVA "al pro" bike buy' + MINUS_EN, "Google: " + p.queries.en);
   ok(p.queries.market === "SAVA al pro велосипед", "площадки: " + p.queries.market);
   ok(p.ladder.ru.length === 5 && p.ladder.en.length === 5, "лестница: 5 шагов (" + p.ladder.ru.length + ")");
-  ok(p.sources.join(",") === "yandex,google,ozon,bing,ddg", "источники: " + p.sources.join(", "));
+  ok(p.sources.join(",") === "yandex,google,ozon,wb,yamarket,bing,ddg", "источники: " + p.sources.join(", "));
   ok(p.shoppingUrl === null, "без бюджета адреса Google Shopping нет");
 
   var p2 = FP.buildPlan("sava al pro");
@@ -46,7 +46,7 @@ console.log("== план по примерам предложения ==");
   ok(p3.queries.en === "bike kids buy" + MINUS_EN, "Google: " + p3.queries.en);
   ok(p3.queries.market === "велосипед детский", "площадки: " + p3.queries.market);
   ok(p3.ladder.ru.length === 3, "лестница: 3 шага (" + p3.ladder.ru.length + ")");
-  ok(p3.sources.join(",") === "yandex,google,ozon,bing,ddg", "источники: " + p3.sources.join(", "));
+  ok(p3.sources.join(",") === "yandex,google,ozon,wb,yamarket,bing,ddg", "источники: " + p3.sources.join(", "));
   ok(p3.shoppingUrl === "https://www.google.com/search?q=" + enc("велосипед детский") +
      "&tbm=shop&tbs=mr:1,price:1,ppr_min:0,ppr_max:20000", "Google Shopping с фильтром цены: " + p3.shoppingUrl);
 
@@ -234,10 +234,58 @@ console.log("== голый бренд — это покупка (3.11) ==");
 (function(){
   var p = FP.buildPlan("iphone");
   ok(p.intent === "buy", "«iphone» без модели → купить: " + p.intent);
-  ok(p.sources.join(",") === "yandex,google,ozon,bing,ddg", "источники: " + p.sources.join(", "));
+  ok(p.sources.join(",") === "yandex,google,ozon,wb,yamarket,bing,ddg", "источники: " + p.sources.join(", "));
   ok(/iphone ozon wildberries/i.test(p.queries.serpRu), "Яндексу: «" + p.queries.serpRu + "»");
   var p2 = FP.buildPlan("sava");
   ok(p2.intent === "buy", "«sava» без модели → купить");
+})();
+
+console.log("== реестр магазинов и глубина обхода (3.12) ==");
+(function(){
+  var FR = require("../registry.js");
+  // без реестра магазины плана пусты, а глубина — две страницы выдачи
+  var p0 = FP.buildPlan("велосипед sava al pro");
+  ok(Array.isArray(p0.stores) && p0.stores.length === 0 && p0.pages === 2, "без реестра: магазинов 0, страниц 2");
+  var reg = FR.load("");
+  reg.stores.push({ host: "shop-bike.example", name: "Веломир", search: "https://shop-bike.example/search/?q={q}",
+                    cats: ["bike"], kind: "online", src: "search", hits: 4, seen: 1 });
+  reg.stores.push({ host: "www.ozon.ru", name: "дубль площадки", search: "https://www.ozon.ru/search/?text={q}", src: "search" });
+  var p = FP.buildPlan("велосипед sava al pro", { registry: reg });
+  ok(p.stores.length === 3 && p.stores.some(function(s){ return s.host === "shop-bike.example"; }),
+     "магазин категории велосипедов + встроенные: " + p.stores.map(function(s){ return s.host; }).join(", "), JSON.stringify(p.stores.map(function(s){ return s.host; })));
+  ok(!p.stores.some(function(s){ return /ozon\.ru/.test(s.host); }), "площадка из источников плана в реестре не повторяется");
+  ok(p.stores.every(function(s){ return /^https?:\/\//.test(s.url) && s.url.indexOf(encodeURIComponent("SAVA al pro велосипед")) > 0; }),
+     "адрес поиска магазина — с рыночным текстом запроса: " + p.stores[0].url);
+  ok(p.pages === 2, "страниц выдачи на поисковик: 2");
+  var d = FP.describePlan(p).map(function(x){ return x[0] + ": " + x[1]; }).join(" | ");
+  ok(/магазины из реестра: Веломир/.test(d) && /глубина обхода: страниц выдачи: 2/.test(d), "журнал: " + d);
+  // «выбрать» и «изучить» магазины напрямую не обходят: цены не цель
+  var pc = FP.buildPlan("какой детский велосипед выбрать", { registry: reg });
+  ok(pc.stores.length === 0, "«выбрать» → магазинов напрямую нет");
+  // линия модели: бренд + поколение + слова модели + ступени (pro/max/mini…)
+  var pi = FP.buildPlan("iphone");
+  var l1 = FP.modelLine(pi, "Смартфон Apple iPhone 15 Pro Max 256GB, черный");
+  ok(l1.gen === "15" && l1.tiers === "pro max" && l1.label === "iPhone 15 Pro Max",
+     "«iphone» → линия: поколение «" + l1.gen + "», ступени «" + l1.tiers + "», подпись «" + l1.label + "»");
+  var l2 = FP.modelLine(pi, "Apple iPhone 16e 128GB");
+  ok(l2.gen === "16e" && l2.key !== l1.key && l2.label === "iPhone 16e", "«iPhone 16e» — отдельная модель: «" + l2.label + "»");
+  var l3 = FP.modelLine(pi, "iPhone SE 2022 64GB");
+  ok(l3.gen === "" && l3.tiers === "se" && l3.label === "iPhone SE", "год и память поколением не считаются: «" + l3.label + "»");
+  var p15 = FP.buildPlan("iphone 15 pro");
+  var a = FP.modelLine(p15, "Смартфон Apple iPhone 15 Pro 256GB"), b = FP.modelLine(p15, "Смартфон Apple iPhone 14 Pro 128GB"),
+      c = FP.modelLine(p15, "Смартфон Apple iPhone 15 Pro Max 256GB");
+  ok(a.gen === "15" && b.gen === "14" && a.key !== b.key, "«iphone 15 pro»: 15-я и 14-я — разные карточки");
+  ok(a.key !== c.key && c.tiers === "pro max" && a.tiers === "pro", "«iphone 15 pro»: Pro и Pro Max — разные карточки («" + a.tiers + "» / «" + c.tiers + "»)");
+  var d = FP.modelLine(p15, "Смартфон Apple iPhone 15 Pro 128GB");
+  ok(d.key === a.key, "память (128/256 GB) модель не меняет — одна карточка");
+  var plain = FP.modelLine(p15, "Смартфон Apple iPhone 15 128GB");
+  ok(plain.key !== a.key && plain.tiers === "", "«iphone 15 pro»: простой iPhone 15 — другая модель, не та же карточка («" + plain.tiers + "»)");
+  ok(FP.modelLine(p15, "Смартфон Apple iPhone 15e 128GB").key !== a.key, "«iphone 15 pro»: 15e — другая модель");
+  var pv = FP.buildPlan("велосипед sava al pro");
+  var v1 = FP.modelLine(pv, "Велосипед SAVA AL Pro 27,5"), v2 = FP.modelLine(pv, "SAVA AL Pro 29");
+  ok(v1.gen === "" && v1.key === v2.key && v1.label === "SAVA AL Pro", "велосипед: размер колеса — одна модель («" + v1.label + "»)");
+  var pa = FP.buildPlan("sava a7l carbon");
+  ok(FP.modelLine(pa, "Велосипед SAVA A7L Carbon 27.5").gen === "a7l", "«a7l» — поколение в слове с цифрой");
 })();
 
 console.log("== журнал и обучение ==");

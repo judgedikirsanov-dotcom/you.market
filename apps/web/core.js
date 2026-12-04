@@ -101,15 +101,20 @@ function parseGoogle(html, doc){
   var skip = /(^|\.)(google\.[a-z.]+|gstatic\.com|youtube\.com|blogger\.com|googleads|consent\.google|accounts\.google|support\.google|policies\.google)$/i;
   function hostOf(u){ return (String(u).match(/^https?:\/\/([^\/"']+)/) || [])[1] || ""; }
   function unwrapGoogle(u){
-    var m = /^https?:\/\/(www\.)?google\.[a-z.]+\/url\?[^\s"']*[?&]q=(https?[^&"']+)/i.exec(String(u));
-    if (!m) return u;
-    try { return decodeURIComponent(m[2]); } catch(e){ return m[2]; }
+    var s = String(u), m;
+    m = /^https?:\/\/(www\.)?google\.[a-z.]+\/url\?[^\s"']*[?&]q=(https?[^&"']+)/i.exec(s);
+    if (m){ try { return decodeURIComponent(m[1]); } catch(e){ return m[1]; } }
+    // реклама и товары: /url?esrc=…&url=https%3A%2F%2F… (адрес закодирован целиком)
+    m = /^(?:https?:\/\/(?:www\.)?google\.[a-z.]+)?\/url\?[^\s"']*[?&]url=(https?[^&"']+)/i.exec(s);
+    if (m){ try { return decodeURIComponent(m[1]); } catch(e){ return m[1]; } }
+    return s;
   }
   function push(url, title, snippet){
     var u = unwrapGoogle(decodeEntities(String(url || "")));
+    if (u.indexOf("//") === 0) u = "https:" + u;   // протокол-относительная ссылка
     var t = decodeEntities(stripTags(String(title || ""))).replace(/[\s\u00a0\u202f]+/g, " ").trim();
     if (!u || !t || seen[u]) return;
-    if (skip.test(hostOf(u))) return;
+    if (!/^https?:\/\//i.test(u) || skip.test(hostOf(u))) return;
     seen[u] = 1;
     out.push({ title: t, url: u, snippet: String(snippet || "").slice(0, 220) });
   }
@@ -132,6 +137,9 @@ function parseGoogle(html, doc){
   // собираем все виды сразу, дедуп — по адресу (seen)
   var re = /<a[^>]*href="\/url\?q=(https?:\/\/[^&"]+)[^"]*"[^>]*>([\s\S]*?)<\/a>/g, m;
   while ((m = re.exec(html))) push(m[1], headingIn(m[2]) || m[2], snippetAfter(html, m.index + m[0].length));
+  // реклама и товары: /url?…&url=https%3A%2F%2F… (адрес закодирован целиком)
+  re = /<a[^>]*href="\/url\?[^"]*[?&]url=(https?[^&"]+)[^"]*"[^>]*>([\s\S]*?)<\/a>/g;
+  while ((m = re.exec(html))) push("/url?url=" + m[1], headingIn(m[2]) || m[2], snippetAfter(html, m.index + m[0].length));
   // 2) отрендеренная выдача: якорь-блок с заголовком (или без него — берём
   // первый смысловый текст). Google кладёт описание и цену ВНУТРЬ якоря-блока,
   // поэтому сниппет — весь текст якоря плюс текст после него
@@ -283,14 +291,26 @@ function detectBlock(html){
   var s = String(html || "");
   if (/unusual traffic|g-recaptcha|\/recaptcha\//i.test(s))
     return "капча (антибот) — выдача с этой сети недоступна";
-  if (/SmartCaptcha|checkcaptcha|Подтвердите, что запросы отправлял человек/i.test(s))
+  if (/SmartCaptcha|checkcaptcha|showcaptcha|Подтвердите, что запросы отправлял человек/i.test(s))
     return "капча (антибот) — выдача с этой сети недоступна";
   if (/bots use DuckDuckGo|complete the following challenge|Select all squares/i.test(s))
     return "капча (антибот DuckDuckGo) — решите её во вкладке и нажмите закладку снова";
   if (/consent\.google\.|Before you continue/i.test(s))
     return "страница согласия cookies — выдайте выдачу без согласия";
+  // единые антибот-экраны магазинов и площадок (Cloudflare, DDoS-Guard и т. п.)
+  if (/Just a moment|Verify you are human|Verify that you are (?:a )?human|cf_chl_opt|cf-chl|challenge-platform|Attention Required!?\s*\|?\s*Cloudflare|DDoS-Guard|Проверьте, что вы человек|Подтвердите, что вы не робот/i.test(s))
+    return "проверка «человек или робот» (антибот сайта) — пройдите её на странице";
   if (/Включите JavaScript|enable\s+JavaScript|JavaScript is required/i.test(s))
     return "страница требует браузер с JavaScript — сохрани страницу после полной загрузки";
+  return null;
+}
+
+// «по этому запросу ничего нет» — не ошибка разбора, а пустой ответ поисковика:
+// слишком строгий запрос (кавычки, минус-слова). Отличаем от смены вёрстки
+function detectEmpty(html){
+  var s = String(html || "");
+  if (/did not match any documents|no results found for|не нашлось ни одного результата|ничего не найдено по запросу|по вашему запросу ничего не найдено|К сожалению, по вашему запросу/i.test(s))
+    return "поисковик ничего не нашёл по такому запросу (слишком строгий) — смягчите запрос";
   return null;
 }
 
@@ -680,7 +700,9 @@ function compareHits(hits, query){
       currency: best.currency || null, sourceType: best.sourceType || "serp",
       img: g.img || null,
       priceVia: best.priceVia ||
-        (best.sourceType === "market" && best.price != null ? "market" : null)
+        (best.sourceType === "market" && best.price != null ? "market" : null),
+      // пометка дополнительного прохода (поправка запроса, вариант модели)
+      variant: best.variant || ""
     });
   });
   candidates.sort(function(a, b){
@@ -753,8 +775,10 @@ function productHtmlToOffer(url, html, flags){
 }
 
 // отчёт кликового прохода (JSON-LD/OG/текст со СТРАНИЦЫ ТОВАРА, собран
-// помощником по клику на ссылку выдачи) → проверенная карточка-предложение.
-// Цена здесь точная, не «≈ из сниппета»: shopName с хоста, via — источник цены
+// помощником по ссылке выдачи) → проверенная карточка-предложение.
+// Цена здесь точная, не «≈ из сниппета»: shopName с хоста, via — источник цены.
+// of — адрес ссылки выдачи, по которой открыли страницу (страница приложения
+// сверяет по нему цену выдачи с ценой страницы), ts — когда цену видели
 function productReportToOffer(po, flags){
   if (!po || !po.url || !(po.price > 0)) return null;
   var VIA_RU = { jsonld: "цена из разметки страницы (JSON-LD)", micro: "цена из микро-разметки страницы",
@@ -764,8 +788,10 @@ function productReportToOffer(po, flags){
     shop: h, shopName: h, platform: "web", priceVia: "page",
     title: String(po.title || "").slice(0, 300),
     price: po.price, currency: po.currency || null,
-    url: po.url, image: po.img || null,
+    url: po.url, of: po.of || "", image: po.img || null,
     available: true, vendor: null, tags: [], verified: true,
+    priceViaDetail: po.via || "",
+    seenAt: po.ts || 0,
     flags: (flags || []).concat([VIA_RU[po.via] || "цена со страницы товара"]),
     checkedAt: new Date().toISOString()
   };
@@ -959,9 +985,28 @@ var ENGINE_DEFS = [
     url: function(q){ return "https://www.amazon.com/s?k=" + encodeURIComponent(q); } }
 ];
 
-function buildEngineUrl(id, q){
+// страница N выдачи поисковика (глубокий обход: 2–3 страницы вместо одной).
+// Параметры пагинации — публичные адреса поисковиков, новые страницы
+// получают отдельный номер в отчёте (bridge-lib detectPage), поэтому отчёт
+// второй страницы не считается дублем первой. Площадки вместо страниц
+// прокручивают ленту (ленивая подгрузка карточек) — это делает помощник
+var ENGINE_PAGE = {
+  google: function(u, n){ return u + "&start=" + ((n - 1) * 10); },
+  yandex: function(u, n){ return u + "&p=" + (n - 1); },
+  bing:   function(u, n){ return u + "&first=" + ((n - 1) * 10 + 1); },
+  ddg:    function(u, n){ return u + "&s=" + ((n - 1) * 30); },
+  brave:  function(u, n){ return u + "&offset=" + (n - 1); },
+  mojeek: function(u, n){ return u + "&page=" + n; },
+  marginalia: function(u, n){ return u + "&page=" + n; }
+};
+function enginePageUrl(id, url, page){
+  var f = ENGINE_PAGE[id];
+  return (f && page > 1) ? f(url, page) : url;
+}
+function buildEngineUrl(id, q, page){
   for (var i = 0; i < ENGINE_DEFS.length; i++)
-    if (ENGINE_DEFS[i].id === id) return ENGINE_DEFS[i].url(String(q || ""));
+    if (ENGINE_DEFS[i].id === id)
+      return enginePageUrl(id, ENGINE_DEFS[i].url(String(q || "")), page || 1);
   return null;
 }
 
@@ -996,7 +1041,7 @@ var FSCore = {
   parseDdgHtml: parseDdgHtml, parseDdgLite: parseDdgLite, parseMojeek: parseMojeek,
   parseGenericHtml: parseGenericHtml, parseAvitoSearch: parseAvitoSearch,
   parseAliRuSearch: parseAliRuSearch, parseOzonSearch: parseOzonSearch,
-  detectBlock: detectBlock, unwrapYandex: unwrapYandex, decodeDdgHref: decodeDdgHref, b64ToUtf8: b64ToUtf8,
+  detectBlock: detectBlock, detectEmpty: detectEmpty, unwrapYandex: unwrapYandex, decodeDdgHref: decodeDdgHref, b64ToUtf8: b64ToUtf8,
   // JSON-LD / OG
   extractJsonLd: extractJsonLd, extractOg: extractOg, priceFromLd: priceFromLd,
   availabilityFromLd: availabilityFromLd,
@@ -1006,7 +1051,7 @@ var FSCore = {
   serpCandidateToOffer: serpCandidateToOffer, marketCardToOffer: marketCardToOffer,
   productHtmlToOffer: productHtmlToOffer, productReportToOffer: productReportToOffer,
   // конвейер вкладок + очереди источников + фрейм-панель
-  ENGINE_DEFS: ENGINE_DEFS, buildEngineUrl: buildEngineUrl, nextEngine: nextEngine,
+  ENGINE_DEFS: ENGINE_DEFS, buildEngineUrl: buildEngineUrl, enginePageUrl: enginePageUrl, nextEngine: nextEngine,
   frameFirstQueue: frameFirstQueue, bridgeQueue: bridgeQueue,
   // каналы
   SHOPS: SHOPS, shopifyChannel: shopifyChannel, shopifySearch: shopifySearch,

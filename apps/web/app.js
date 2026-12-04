@@ -46,6 +46,7 @@
 "use strict";
 (function(){
 var FC = window.FilterCore, FS = window.FSCore, FB = window.FSBridge, FP = window.FSPlanner;
+var FR = window.FSRegistry || null;   // реестр магазинов (3.12)
 var Sh = window.FSShuttle || null, Ch = window.FSChannels || null;
 var $ = function(id){ return document.getElementById(id); };
 
@@ -77,9 +78,22 @@ function freshState(keep){
     lastFilter: null,     // последний итог: { main, similar, hidden, step }
     note: "",             // заметка для пользователя в строке статуса
     pages: [],            // источники: {id, name, query, items, via, block, isProductPage, html}
-    pageOffers: [],       // цены со страниц товаров: кликовый проход помощника (3.11)
+    pageOffers: [],       // цены со страниц товаров: проверка цен помощником (3.11–3.12)
     pageOffersBy: {},     // их же по источникам: сколько цен принёс каждый (для ленты)
+    pageChecked: {},      // адреса страниц, открытых помощником, где цены в разметке не нашлось
     verifyNotes: 0,       // сколько раз просили пройти антибот-проверку
+    stores: {},           // магазины реестра текущего поиска: «shop:<хост>» → {host, name, url, kind}
+    registry: null,       // реестр магазинов: из помощника (/registry), без него — встроенный список
+    registryAt: "",       // отметка реестра, по которому построен план (изменился — план перестроится)
+    region: keep.region || "",     // город пользователя: для магазинов рядом и уточнения запроса
+    corrected: "",        // поправка запроса от поисковика («показаны результаты для …»)
+    variants: [],         // варианты моделей из подсказок поисковика — дополнительный проход
+    followups: [],        // очереди помощника после основного поиска: поправка, варианты, отзывы
+    followQueued: false,  // дополнительные проходы после основного поиска уже поставлены в очередь
+    reviewQueued: false,  // проходы за отзывами уже поставлены
+    histCache: {},        // история цен по ключу страницы: {view, at} — перерисовка не спрашивает помощника заново
+    reviews: {},          // отзывы: ключ товара → [{title, url, kind}]
+    histSig: "",
     aiAnswers: [],        // ИИ-ответы поисковиков: {src, text, guess, ts, key}
     shopReports: [], shopOffers: [], shopsPromise: null,
     offers: [], usedFallback: false, looseMatch: false,
@@ -143,10 +157,15 @@ function addLog(msg, cls){
   box.hidden = false;
   box.scrollTop = box.scrollHeight;
 }
-// имя источника по id — из таблицы ENGINE_DEFS, словарь строится один раз
+// имя источника по id — из таблицы ENGINE_DEFS, словарь строится один раз;
+// магазин из реестра («shop:<хост>») зовётся именем из реестра
 var ENGINE_NAMES = {};
 (FS.ENGINE_DEFS || []).forEach(function(e){ ENGINE_NAMES[e.id] = e.name; });
-function engineName(id){ return ENGINE_NAMES[id] || id || "?"; }
+function engineName(id){
+  var s = state.stores && state.stores[id];
+  if (s) return s.name || s.host;
+  return ENGINE_NAMES[id] || id || "?";
+}
 
 // ---- приём данных со вкладок (букмарклет / пользовательский скрипт) -----------
 // Два слушателя postMessage — с разными правилами доверия.
@@ -250,20 +269,23 @@ window.addEventListener("message", function(ev){
   acceptBridgePayload(m, ev.origin || "?");
 });
 
-function acceptBridgePayload(p, origin){
-  var src = (SERP_IDS.concat(MARKET_IDS)).indexOf(p.src) >= 0 ? p.src : null;
+function acceptBridgePayload(p, origin, page, meta){
+  var src = (SERP_IDS.concat(MARKET_IDS)).indexOf(p.src) >= 0 ? p.src : (p.src === "shop" ? "shop" : null);
   if (!src) return;
+  var pg = page || p.page || 1;
+  var sk = src === "shop" ? String(p.host || "") + "|" : "";   // у магазинов ключ — ещё и хост
   // тот же отчёт не вливаем дважды. Ключ — источник И метка времени: вкладки
   // расширения открываются одновременно, и их отчёты получают одну и ту же
   // миллисекунду — по одной ts такие отчёты считались дублями и терялись
-  var pk = src + "|" + p.ts;
+  var pk = src + "|" + sk + p.ts;
   if (state.seenPayloads[pk]) return;
   state.seenPayloads[pk] = 1;
   var seenKeys = Object.keys(state.seenPayloads);
   if (seenKeys.length > 60) seenKeys.slice(0, 30).forEach(function(k){ delete state.seenPayloads[k]; });
-  // дедуп по источнику+запросу: скрипт-мост и расширение могут отчитаться
-  // об одном окне одновременно (ts у них разные — по ts дубль не ловится)
-  var dk = src + "|" + (normQ(p.q || "") || "-");
+  // дедуп по источнику+запросу+странице: скрипт-мост и расширение могут
+  // отчитаться об одном окне одновременно (ts у них разные — по ts дубль не
+  // ловится); вторая страница выдачи — другой отчёт, не дубль первой
+  var dk = src + "|" + sk + (normQ(p.q || "") || "-") + "|" + pg;
   if (state.dedupTs[dk] && Date.now() - state.dedupTs[dk] < 15000){
     addLog("дубль отчёта от " + esc(engineName(src)) + " — пропущен (уже влит)");
     return;
@@ -274,38 +296,93 @@ function acceptBridgePayload(p, origin){
     if (state.query){ $("q").value = state.query; ensureQuery(false); }
   }
   // вкладка отчитывается запросом КАК ОН ВВЕДЁН в поисковик: оригинал, перевод
-  // или любой текст из плана (строгий запрос, шаг лестницы, рыночный текст)
+  // или любой текст из плана (строгий запрос, шаг лестницы, рыночный текст),
+  // а также текстом поправки или варианта модели (дополнительные проходы)
   var qOk = !state.query || !p.q ||
             normQ(p.q) === normQ(state.query) ||
             (state.translated && normQ(p.q) === normQ(state.translated.query)) ||
-            (state.plan && FP && FP.isKnownQuery(state.plan, p.q));
+            (state.plan && FP && FP.isKnownQuery(state.plan, p.q)) ||
+            (meta && meta.q && normQ(p.q) === normQ(meta.q)) ||
+            (meta && meta.aux);   // дополнительный проход страница запросила сама — отчёт его
   if (!qOk){
     addLog("вкладка " + esc(engineName(src)) + " пришла с другим запросом («" +
       esc(String(p.q).slice(0, 40)) + "») — игнорирую", "warn");
     return;
   }
-  addLog("принято от " + esc(engineName(src)) + " (origin " + esc(origin) + ")");
+  // поправка запроса и похожие запросы (варианты моделей) — от поисковика
+  takeSuggest(p, src);
+  addLog("принято от " + esc(src === "shop" ? (p.host || "магазин") : engineName(src)) + " (origin " + esc(origin) + ")" +
+         (pg > 1 ? ", страница " + pg : "") + (meta && meta.variant ? ", вариант «" + esc(meta.variant) + "»" : ""));
   if (p.htmlCut)
     addLog(engineName(src) + ": страница обрезана при передаче (" + String(p.html || "").length +
       " из " + p.htmlCut + " знаков — лимит адреса браузера): результатов могло стать меньше; " +
       "скрипт-мост разбирает площадки на месте и передаёт всё целиком", "warn");
   if (state.shuttle) state.shuttle.link = "";   // шаттл пошёл — ссылка-запаска больше не нужна
   var had = false;
-  if (Array.isArray(p.items) && p.items.length){
-    absorbItems(src, p.items, "вкладка");
+  if (src === "shop"){
+    // магазин из реестра: карточки витрины с ценами и ссылками на страницы товаров
+    had = absorbShop(p, meta);
+  } else if (Array.isArray(p.items) && p.items.length){
+    absorbItems(src, p.items, "вкладка", pg, meta);
     had = true;
   } else if (p.html){
-    var page = addPage(String(p.html), "relay", src);
-    onSourceArrived(page);
+    var page0 = addPage(String(p.html), "relay", src);
+    page0.page = pg;
+    if (meta && meta.variant) page0.variant = meta.variant;
+    if (meta && meta.aux) page0.aux = true;
+    onSourceArrived(page0);
     had = true;
   } else {
     addLog(engineName(src) + ": вкладка отчиталась, но результатов не распознала — вёрстка изменилась?", "warn");
   }
-  if (p.ai && p.ai.text){
+  if (p.ai && p.ai.text && !(meta && meta.aux)){
     pushAiAnswer(p.ai.src || src, String(p.ai.text), !!p.ai.guess);
     had = true;
   }
   if (had) maybeFinishOnArrival();
+}
+
+// поправка запроса («показаны результаты для …») и похожие запросы поисковика:
+// из них страница берёт варианты моделей, когда пользователь мог ошибиться в
+// модели или ввёл только бренд («iphone»). Поправка — одна на поиск, варианты
+// отбирает queueFollowups (только с брендом из запроса, не тот же запрос)
+function takeSuggest(p, src){
+  var s = p && p.suggest;
+  if (!s) return;
+  var cur = normQ(state.query);
+  if (s.corrected && !state.corrected && normQ(s.corrected) !== cur){
+    state.corrected = String(s.corrected).replace(/\s+/g, " ").trim().slice(0, 120);
+    addLog(engineName(src) + ": поисковик поправил запрос — «" + esc(state.corrected) + "»");
+    renderStatus();
+  }
+  (s.related || []).forEach(function(t){
+    t = String(t || "").replace(/\s+/g, " ").trim();
+    var low = normQ(t);
+    if (!t || t.length > 80 || low === cur || low === normQ(state.corrected)) return;
+    if (state.variants.indexOf(t) >= 0) return;
+    state.variants.push(t);
+  });
+}
+
+// витрина магазина из реестра: отчёт «shop» → страница с id «shop» и хостом
+// магазина; источник поиска помечается «shop:<хост>» — как в очереди
+function absorbShop(p, meta){
+  var host = (FR && FR.normHost(p.host)) || FS.hostOf(p.items[0] && p.items[0].url) || "";
+  if (!host || (FR && !FR.isShopHost(host))) return false;
+  var key = "shop:" + host;
+  var st = state.stores[key] || (meta && meta.store) || null;
+  var name = (st && st.name) || host;
+  var pg = { id: "shop", host: host, name: name, query: state.query, items: p.items,
+             via: "relay", block: null, isProductPage: false, html: "", page: 1 };
+  state.pages.push(pg);
+  markPayloadSeen();
+  if (stageEls[2] && !state.finalized) stage(2, "active");
+  detLine(2, "✓ " + esc(name) + ": " + p.items.length + " карточек магазина");
+  addLog(esc(name) + ": " + p.items.length + " карточек витрины — влито в конвейер");
+  updatePasteHint();
+  window.__fsDebug = makeDebugHook();
+  onSourceArrived(pg);
+  return true;
 }
 
 // ---- вкладка-почтальон: универсальный транспорт выдачи ------------------------
@@ -390,8 +467,10 @@ function handleRelayHash(){
         state.query = String(payload.q).trim();
         if (state.query){ $("q").value = state.query; ensureQuery(false); }
       }
-      if (Array.isArray(payload.items) && payload.items.length)
-        absorbItems(payload.src, payload.items, "вкладка");
+      if (Array.isArray(payload.items) && payload.items.length){
+        if (payload.src === "shop") absorbShop(payload, null);
+        else absorbItems(payload.src, payload.items, "вкладка");
+      }
       else if (payload.html)
         ingest(String(payload.html), "relay");
       if (payload.ai && payload.ai.text)
@@ -455,13 +534,15 @@ function closeRelayTab(){
 }
 function shuttleTransit(payload, flagged){
   var sh = Sh ? Sh.load() : null;
+  // источник отчёта в терминах очереди: магазин из реестра — «shop:<хост>»
+  var pid = (payload.src === "shop" && FR) ? "shop:" + FR.normHost(payload.host) : payload.src;
   // копия очереди могла остаться в хранилистве вкладки, открытой со страницы
   // позже (запасная ссылка, кнопки источников): шаттл — только если отчёт
   // пришёл от источника из этой очереди, иначе вкладка — обычный релей
-  var foreign = !!(sh && !sh.entries.some(function(e){ return e.id === payload.src; }));
+  var foreign = !!(sh && !sh.entries.some(function(e){ return e.id === pid; }));
   if (foreign){
     addLog("релей: очередь в хранилище от другого поиска (в ней нет источника «" +
-      esc(engineName(payload.src)) + "») — вкладка идёт обычным путём", "warn");
+      esc(engineName(pid)) + "») — вкладка идёт обычным путём", "warn");
   }
   if (!sh || foreign){
     // вкладку открыли как шаттл, а копию очереди она не получила: агрегатор
@@ -474,11 +555,11 @@ function shuttleTransit(payload, flagged){
     }
     return false;
   }
-  var srcName = engineName(payload.src);
-  Sh.markDone(sh, payload.src);
+  var srcName = engineName(pid);
+  Sh.markDone(sh, pid);
   Sh.save(sh);
   var pr = Sh.progress(sh);
-  var next = Sh.nextEntry(sh, payload.src);
+  var next = Sh.nextEntry(sh, pid);
   // адрес чистим всегда: обновление вкладки не должно вливать отчёт повторно
   try { history.replaceState(null, "", location.pathname + location.search); } catch(e){}
   if (next){
@@ -648,6 +729,15 @@ function renderStatus(){
     parts.push("основных предложений с ценой меньше трёх — смягчить запрос: <button type='button' class='sbtn' data-act='step'>" +
       "шаг " + (state.stepOffered + 1) + " из " + state.plan.ladder.ru.length + " — «" + esc(st ? st.name : "") + "»</button>");
   }
+  // поправка запроса от поисковика: с помощником по ней он ищет сам, без него — кнопка
+  if (state.corrected){
+    if (state.channel === "helper")
+      parts.push("поисковик поправил запрос: <b>«" + esc(state.corrected) + "»</b> — помощник ищет и по ней");
+    else
+      parts.push("поисковик поправил запрос: <b>«" + esc(state.corrected) + "»</b> — <button type='button' class='sbtn' data-act='corrected'>искать с поправкой</button>");
+  }
+  if (followJob) parts.push("дополнительно: " + esc(followJob.job.label) +
+    (followJob.job.purpose === "reviews" ? " на «" + esc(followJob.job.q.replace(/^отзывы\s+/, "")) + "»" : " — «" + esc(followJob.job.q) + "»"));
   // единственная видимая подсказка для новичка: как передать выдачу (один раз,
   // пока в этом браузере не пришла ни одна выдача и нет расширения-моста —
   // с ним передавать нечего, вкладки отчитываются сами); в приложении
@@ -684,9 +774,10 @@ function ensureQuery(auto){
   if (!state.query) state.query = ($("q").value || "").trim();
   if (!state.query && auto) return false;
   if (state.query){
-    // план строится один раз на строку запроса; лестница — с первого шага
+    // план строится один раз на строку запроса; лестница — с первого шага.
+    // Магазины реестра (3.12) — в плане: реестр меняется — план перестроится
     if (FP && (!state.plan || state.plan.raw !== state.query)){
-      state.plan = FP.buildPlan(state.query);
+      state.plan = FP.buildPlan(state.query, { registry: state.registry });
       state.ladderStep = 0; state.stepOffered = null;
     }
     var tr = FC.translateQuery(state.query);
@@ -928,7 +1019,7 @@ function makeDebugHook(){
   };
 }
 
-function absorbItems(src, items, label){
+function absorbItems(src, items, label, page, meta){
   if (!stageEls[1]) buildStages();
   // страховка цены: старые букмарклеты/скрипты-мосты шлют payload без цены —
   // вынимаем из заголовка/сниппета сами (та же логика, что в bridge-lib v8),
@@ -938,18 +1029,21 @@ function absorbItems(src, items, label){
     var p = FS.priceFromText(it.title, it.snippet);
     if (p){ it.price = p.price; it.currency = p.currency; it.priceVia = "snippet"; }
   });
-  var page = { id: src, name: engineName(src) + " (" + label + ")", query: state.query,
-               items: items, via: "relay", block: null, isProductPage: false, html: "" };
-  state.pages.push(page);
+  var pg = page || 1;
+  var pageEl = { id: src, name: engineName(src) + " (" + label + ")", query: state.query,
+                 items: items, via: "relay", block: null, isProductPage: false, html: "",
+                 page: pg, variant: (meta && meta.variant) || "" };
+  state.pages.push(pageEl);
   markPayloadSeen();   // выдача дошла — подсказка «как передать выдачу» больше не нужна
   if (stageEls[2] && !state.finalized) stage(2, "active");
-  state.autos[src] = { state: "ok", n: items.length };
-  detLine(2, "✓ " + esc(page.name) + ": " + items.length + " результатов");
-  addLog(esc(page.name) + ": " + items.length + " результатов — влито в конвейер");
+  // вторая страница выдачи — ещё N результатов того же источника
+  pageEl.aux = !!(meta && meta.aux);   // дополнительный проход (поправка, вариант): счётчик источника не меняет
+  detLine(2, "✓ " + esc(pageEl.name) + (pg > 1 ? ", страница " + pg : "") + ": " + items.length + " результатов");
+  addLog(esc(pageEl.name) + ": " + items.length + " результатов — влито в конвейер");
   updatePasteHint();
   window.__fsDebug = makeDebugHook();
-  onSourceArrived(page);
-  return page;
+  onSourceArrived(pageEl);
+  return pageEl;
 }
 
 // payload скрипт-моста из текста (буфер/Ctrl+V/файл)
@@ -1022,26 +1116,36 @@ function grabClipboard(){
 }
 
 // новое данное → пересобрать конвейер
+// ключ источника в очереди: у магазина из реестра — «shop:<хост>»
+function sourceKey(page){
+  return page.id === "shop" ? "shop:" + ((FR && FR.normHost(page.host)) || String(page.host || "")) : page.id;
+}
 function onSourceArrived(page){
-  var known = (SERP_IDS.concat(MARKET_IDS)).indexOf(page.id) >= 0;
-  if (page.id && known){
-    if (page.block && !page.items.length){
+  var known = (SERP_IDS.concat(MARKET_IDS)).indexOf(page.id) >= 0 || page.id === "shop";
+  var key = sourceKey(page);
+  // дополнительный проход (поправка запроса, вариант модели) счётчики и отметки
+  // источника не меняет: они относятся к основному поиску
+  if (page.id && known && !page.aux){
+    var prev = state.autos[key];
+    var later = (page.page || 1) > 1 && prev && prev.state === "ok";   // вторая страница выдачи
+    if (page.block && !page.items.length && !later){
       // страница-заглушка: не «✓», а честная кнопка «вкладкой» с причиной
-      state.autos[page.id] = { state: "err", msg: page.block, blocked: true };
+      state.autos[key] = { state: "err", msg: page.block, blocked: true };
       var i = state.pastedIds.indexOf(page.id);
       if (i >= 0) state.pastedIds.splice(i, 1);
     } else if (page.items.length){
       // источник отчитался распознанными результатами. Для площадки это
       // единственная отметка (её страница в pastedIds не попадает — она не
-      // влияет на лестницу запросов); поисковик — ещё и в pastedIds
-      state.autos[page.id] = { state: "ok", n: page.items.length };
+      // влияет на лестницу запросов); поисковик — ещё и в pastedIds.
+      // Результаты второй страницы выдачи прибавляются к первой
+      state.autos[key] = { state: "ok", n: (later ? prev.n : 0) + page.items.length };
       if (SERP_IDS.indexOf(page.id) >= 0 && state.pastedIds.indexOf(page.id) < 0)
         state.pastedIds.push(page.id);
-    } else if (state.autos[page.id] && state.autos[page.id].state === "wait"){
+    } else if (prev && prev.state === "wait"){
       // страница дошла, но результатов не распознано: не «жду» навсегда, а
       // честная кнопка «вкладкой» с причиной
-      state.autos[page.id] = { state: "err", msg: "результаты не распознаны", blocked: true };
-      addLog(esc(engineName(page.id)) + ": страница дошла, результатов не распознано — можно открыть вкладкой", "warn");
+      state.autos[key] = { state: "err", msg: "результаты не распознаны", blocked: true };
+      addLog(esc(engineName(key)) + ": страница дошла, результатов не распознано — можно открыть вкладкой", "warn");
     }
   }
   renderChips();
@@ -1347,16 +1451,27 @@ function settled(id){
 function startHelper(ids){
   ids = (ids && ids.length) ? ids.slice() : state.queue.slice();
   var sources = [];
+  // вторая страница выдачи — только у поисковиков (на площадках помощник вместо
+  // неё прокручивает ленту) и только у помощника, который это умеет
+  var deep = !!(state.plan && state.plan.pages > 1 && helperHas("pages"));
   ids.forEach(function(id){
+    var st = state.stores[id];
+    if (st){ sources.push({ id: "shop", host: st.host, name: st.name, url: st.url }); return; }
     var u = engineUrl(id);
-    if (u) sources.push({ id: id, url: u });
+    if (!u) return;
+    var s = { id: id, url: u };
+    if (deep && SERP_IDS.indexOf(id) >= 0){
+      var u2 = FS.enginePageUrl(id, u, 2);
+      if (u2 && u2 !== u) s.page2 = u2;
+    }
+    sources.push(s);
   });
   if (!sources.length || !Ch) return false;
   var h = state.helper = { sid: "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
                            after: 0, total: sources.length, fails: 0, timer: null, current: "" };
   ids.forEach(function(id){ state.autos[id] = { state: "wait" }; });
-  addLog("помощник: отдаю план — " + ids.map(engineName).join(" → "));
-  helperJson("POST", "/search", { sid: h.sid, q: state.query, sources: sources }).then(function(j){
+  addLog("помощник: отдаю план — " + ids.map(engineName).join(" → ") + (state.region ? " (регион: " + state.region + ")" : ""));
+  helperJson("POST", "/search", { sid: h.sid, q: state.query, region: state.region, sources: sources }).then(function(j){
     if (state.helper !== h) return;                  // поиск уже сброшен или заменён
     h.total = (j && j.total) || sources.length;
     helperDashShow(h);                             // лента «идёт поиск» до итога
@@ -1385,15 +1500,17 @@ function helperPoll(h){
 // источника — честная кнопка «вкладкой» с причиной
 function helperResult(r){
   var id = String(r.id || "");
-  if ((SERP_IDS.concat(MARKET_IDS)).indexOf(id) < 0) return;
-  var name = engineName(id);
-  // кликовый проход: цена со СТРАНИЦЫ ТОВАРА по ссылке выдачи — точная, не «≈»
+  if ((SERP_IDS.concat(MARKET_IDS)).indexOf(id) < 0 && id !== "shop") return;
+  // магазин из реестра: его источник в очереди — «shop:<хост>»
+  var key = id === "shop" ? "shop:" + ((FR && FR.normHost(r.host || (r.payload && r.payload.host))) || String(r.host || "")) : id;
+  var name = engineName(key);
+  // проверка цены: цена со СТРАНИЦЫ ТОВАРА по ссылке выдачи — точная, не «≈»
   if (r.state === "product"){
     if (r.price != null && r.price > 0 && r.url){
-      state.pageOffers.push({ url: r.url, title: r.title || "", price: r.price,
+      state.pageOffers.push({ url: r.url, of: r.of || "", title: r.title || "", price: r.price,
                               currency: r.currency || null, img: r.img || null, via: r.via || "" });
-      state.pageOffersBy[id] = (state.pageOffersBy[id] || 0) + 1;
-      addLog("клик по выдаче → " + esc(String(r.title || r.url).slice(0, 60)) + ": " +
+      state.pageOffersBy[key] = (state.pageOffersBy[key] || 0) + 1;
+      addLog("проверка цены → " + esc(String(r.title || r.url).slice(0, 60)) + ": " +
              fmtPrice(r.price, r.currency) + " со страницы товара");
       detLine(4, "✓ " + esc(String(r.title || r.url).slice(0, 60)) + " — " +
         fmtPrice(r.price, r.currency) + " (со страницы товара)");
@@ -1402,24 +1519,25 @@ function helperResult(r){
     }
     return;
   }
-  // антибот: помощник открыл вкладку и просит человека пройти проверку —
-  // после неё поиск продолжится сам, вкладку закрывать не надо
-  if (r.state === "verify"){
-    state.verifyNotes++;
-    addLog(name + ": " + esc(String(r.error || "антибот").slice(0, 120)) +
-           " — вкладка открыта, пройдите проверку; поиск продолжится сам", "warn");
-    courier("поисковик просит подтверждение, что вы человек: <b>пройдите проверку в открытой вкладке</b> — поиск продолжится сам");
+  // страница открыта, но цены в разметке нет: остаётся цена из выдачи (≈)
+  if (r.state === "checked"){
+    if (FB) state.pageChecked[FB.urlKey(r.of || r.url, true)] = 1;
+    detLine(4, "· " + esc(String(r.title || r.url).slice(0, 60)) + " — на странице цена в разметке не нашлась" +
+      (r.block ? " (" + esc(String(r.block).slice(0, 40)) + ")" : ""));
     return;
   }
+  // антибот: помощник открыл вкладку и просит человека пройти проверку —
+  // после неё поиск продолжится сам, вкладку закрывать не надо
+  if (r.state === "verify"){ verifyNote(r, name); return; }
   if (r.state === "ok" && r.payload && r.payload.fsBridge === 1){
     addLog("помощник → " + esc(name) + ": " + (r.items != null ? r.items : "—") + " результатов за " +
            ((r.ms || 0) / 1000).toFixed(1) + " с");
-    acceptBridgePayload(r.payload, "helper");
-    if (!settled(id)) state.autos[id] = { state: "err", msg: "отчёт помощника не принят", blocked: true };
+    acceptBridgePayload(r.payload, "helper", r.page, { store: state.stores[key] });
+    if (!settled(key)) state.autos[key] = { state: "err", msg: "отчёт помощника не принят", blocked: true };
   } else {
     var why = String(r.error || "источник не обработан").slice(0, 120);
     addLog("помощник → " + esc(name) + ": не вышло — " + esc(why), "warn");
-    state.autos[id] = { state: "err", msg: why, blocked: true };
+    state.autos[key] = { state: "err", msg: why, blocked: true };
   }
 }
 // помощник завершил поиск: всё, до чего он не дошёл, — честные кнопки
@@ -1437,6 +1555,8 @@ function helperDone(h, j){
   helperDashDone();     // анимация доигрывает «готово» и уходит — остаются карточки
   renderChips();
   renderStatus();
+  // основной поиск позади — дополнительные проходы: поправка, варианты, отзывы
+  if (state.channel === "helper") queueFollowups();
   if (state.searching && passSettled()) finishSearch();
 }
 // помощник не принял план (final) или пропал среди поиска (сбои опроса подряд,
@@ -1492,6 +1612,7 @@ function helperLost(h, e, final){
 function stopHelper(){
   var h = state.helper;
   state.helper = null;
+  stopFollowups();      // дополнительные проходы — тоже
   hideHelperDash();     // лента «идёт поиск» больше не нужна
   if (!h) return;
   if (h.timer) clearTimeout(h.timer);
@@ -1509,6 +1630,349 @@ function helperLine(){
          "; ничего нажимать не нужно";
 }
 
+// ---- 3.12: возможности помощника, реестр магазинов, дополнительные проходы ------
+// помощник перечисляет в /ping, что умеет (features); страница спрашивает
+// только то, что есть у работающего прямо сейчас помощника (в т. ч. старого)
+function helperHas(feature){
+  var info = state.helperInfo || state.appInfo || null;
+  var f = info && info.features;
+  return !!(Array.isArray(f) && f.indexOf(feature) >= 0);
+}
+// реестр магазинов: у помощника — /registry (встроенные и найденные им
+// магазины), без него — встроенный список registry.js
+function loadRegistry(cb){
+  if (!FR){ cb(); return; }
+  if (!helperHas("registry") || !Ch){
+    if (!state.registry) state.registry = FR.empty();
+    cb(); return;
+  }
+  helperJson("GET", "/registry").then(function(j){
+    var stores = j && Array.isArray(j.stores) ? j.stores : null;
+    if (!stores){ cb(); return; }
+    var reg = FR.empty();
+    reg.stores = FR.merge(FR.BUILTIN, stores);
+    reg.updatedAt = +j.updatedAt || 0; reg.refreshedAt = +j.refreshedAt || 0; reg.region = String(j.region || "");
+    var sig = "h" + reg.updatedAt + ":" + reg.stores.length;
+    var changed = sig !== state.registryAt;
+    state.registry = reg; state.registryAt = sig;
+    if (changed && state.plan && FP && state.query){
+      // магазины для прямого обхода выбирает планировщик — план перестроен
+      state.plan = FP.buildPlan(state.query, { registry: reg });
+      renderPlan();
+    }
+    var sm = FR.summary(reg);
+    addLog("реестр магазинов: " + sm.total + " (встроенных " + sm.builtin + ", нашёл помощник — " + sm.discovered + ")" +
+           (reg.region ? ", регион: " + reg.region : ""));
+    cb();
+  }, function(){ if (!state.registry) state.registry = FR.empty(); cb(); });
+}
+// магазины реестра — в очередь поиска источниками «shop:<хост>» (адрес поиска
+// магазина — с рыночным текстом запроса). Расширение-мост работает только на
+// поисковиках и площадках из своего списка — для него магазинов в очереди нет
+function addRegistryStores(){
+  var q = state.plan ? state.plan.queries.market : state.query;
+  ((state.plan && state.plan.stores) || []).forEach(function(s){
+    var host = FR ? FR.normHost(s.host) : String(s.host || "").toLowerCase();
+    var url = (FR && FR.searchUrl(s, q)) || "";
+    var key = "shop:" + host;
+    if (!host || !url || state.stores[key]) return;
+    state.stores[key] = { host: host, name: s.name || host, url: url, kind: s.kind || "online" };
+    state.queue.push(key);
+    state.autos[key] = state.autos[key] || { state: "wait" };
+  });
+}
+function verifyNote(r, name){
+  state.verifyNotes++;
+  addLog(name + ": " + esc(String(r.error || "антибот").slice(0, 120)) +
+         " — вкладка открыта, пройдите проверку; поиск продолжится сам", "warn");
+  courier("поисковик просит подтверждение, что вы человек: <b>пройдите проверку в открытой вкладке</b> — поиск продолжится сам");
+}
+
+// ---- дополнительные проходы помощника после основного поиска -------------------
+// Помощник обходит один поиск за раз, поэтому поправка запроса, варианты моделей
+// из подсказок поисковика и отзывы идут по очереди — когда основной поиск закончен
+var followJob = null;   // текущий дополнительный проход: { sid, after, fails, timer, job, onDone }
+function stopFollowups(){
+  var f = followJob;
+  followJob = null;
+  if (!f) return;
+  if (f.timer) clearTimeout(f.timer);
+  try { helperJson("POST", "/cancel", { sid: f.sid }).catch(function(){}); } catch(e){}
+}
+function queueFollowups(){
+  if (state.followQueued) return;
+  var ids = planSerpSources().slice(0, 2);
+  if (!ids.length){ queueReviews(); return; }
+  state.followQueued = true;
+  // поправка поисковика («показаны результаты для …»): пользователь мог
+  // опечататься — по исправленному запросу ищем отдельным проходом
+  if (state.corrected)
+    state.followups.push({ label: "поправка поисковика", q: state.corrected, ids: ids,
+                           mark: "поправка поисковика: «" + state.corrected + "»" });
+  pickVariants().forEach(function(v){
+    state.followups.push({ label: "вариант модели", q: v, ids: ids, mark: "вариант из подсказок поисковика: «" + v + "»" });
+  });
+  addLog(state.followups.length
+    ? "дополнительно: " + state.followups.map(function(j){ return j.label + " — «" + j.q + "»"; }).join("; ")
+    : "дополнительно: поисковик не предложил ни поправки, ни других моделей");
+  nextFollowup();
+}
+// варианты моделей из подсказок поисковика: та же марка в другой записи или
+// другая модель (пользователь мог ошибиться в модели). Берём не больше двух и
+// только такие, где все слова — марка, поколение, ступень или объём памяти:
+// «iphone 15 pro max» подходит, «iphone case» (аксессуар) — нет
+function pickVariants(){
+  var out = [], p = state.plan;
+  if (!p || !FP || !p.entities.brand) return out;
+  var qline = FP.modelLine(p, p.normalized);
+  state.variants.forEach(function(v){
+    if (out.length >= 2) return;
+    var n = normQ(v);
+    if (!n || n === normQ(p.normalized) || n === normQ(state.corrected)) return;
+    var ml = FP.modelLine(p, v);
+    if (!ml.key || ml.key === qline.key) return;
+    var rest = FC.normText(v).replace(FC.normText(ml.label), "").trim();
+    var plain = rest.split(/\s+/).filter(Boolean).every(function(w){ return /^(\d{1,3}(gb|tb|гб|тб)?|gb|tb)$/i.test(w); });
+    if (!plain) return;
+    if (out.some(function(x){ return FP.modelLine(p, x).key === ml.key; })) return;   // одна линия — один проход
+    out.push(v);
+  });
+  return out;
+}
+function nextFollowup(){
+  var j = state.followups.shift();
+  if (!j){ queueReviews(); return; }
+  helperJob(j, nextFollowup);
+}
+function helperJob(j, onDone){
+  var sources = [];
+  (j.ids || []).forEach(function(id){ var u = FS.buildEngineUrl(id, j.q); if (u) sources.push({ id: id, url: u }); });
+  if (!Ch || !sources.length || !(state.helperReady || state.appMode)){ onDone(); return; }
+  var f = { sid: "f" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), after: 0, fails: 0,
+            timer: null, job: j, onDone: onDone };
+  followJob = f;
+  renderStatus();
+  helperJson("POST", "/search", { sid: f.sid, q: j.q, region: state.region, sources: sources }).then(function(){
+    if (followJob !== f) return;
+    followPoll(f);
+  }, function(e){
+    addLog("дополнительно («" + esc(j.q) + "»): помощник не принял — " + esc(String(e && e.message || e).slice(0, 80)), "warn");
+    followEnd(f);
+  });
+}
+function followPoll(f){
+  if (followJob !== f) return;
+  helperJson("GET", "/job/" + f.sid + "?after=" + f.after).then(function(v){
+    if (followJob !== f) return;
+    f.fails = 0;
+    ((v && v.results) || []).forEach(function(r){ if (r.seq > f.after) f.after = r.seq; followResult(r, f.job); });
+    if (!v || v.finished || !v.running){ followEnd(f); return; }
+    f.timer = setTimeout(function(){ followPoll(f); }, HELPER_POLL_MS);
+  }, function(){
+    if (followJob !== f) return;
+    if (++f.fails < HELPER_FAILS){ f.timer = setTimeout(function(){ followPoll(f); }, HELPER_POLL_MS); return; }
+    followEnd(f);
+  });
+}
+function followEnd(f){
+  if (followJob !== f) return;
+  followJob = null;
+  renderStatus();
+  if (f.onDone) f.onDone();
+}
+function followResult(r, j){
+  if (r.state === "verify"){ verifyNote(r, "поисковик"); return; }
+  if (j.purpose === "reviews"){
+    if (r.state === "ok" && r.payload && Array.isArray(r.payload.items)) collectReviews(r.payload.items, j.product);
+    return;
+  }
+  if (r.state === "product"){
+    if (r.price != null && r.price > 0 && r.url)
+      state.pageOffers.push({ url: r.url, of: r.of || "", title: r.title || "", price: r.price,
+                              currency: r.currency || null, img: r.img || null, via: r.via || "" });
+    return;
+  }
+  if (r.state === "ok" && r.payload && r.payload.fsBridge === 1)
+    acceptBridgePayload(r.payload, "helper", r.page, { q: j.q, variant: j.mark, aux: true });
+}
+// отзывы: «отзывы + товар» в поисковиках для первых товаров итога; вперёд —
+// форумы, затем маркетплейсы и сайты отзывов
+function queueReviews(){
+  var ids = planSerpSources().slice(0, 2), lf = state.lastFilter;
+  if (!ids.length || !lf || state.reviewQueued) return;
+  state.reviewQueued = true;
+  var cards = (lf.main || []).filter(function(g){
+    return (g.srcs || []).some(function(o){ return o.price > 0; });
+  }).slice(0, 3);
+  if (!cards.length) return;
+  addLog("отзывы: ищу для " + FS.plural(cards.length, "товара", "товаров", "товаров") + " — " + cards.map(function(g){ return g.name; }).join(", "));
+  cards.forEach(function(g){
+    state.followups.push({ label: "отзывы", q: "отзывы " + g.name, ids: ids, purpose: "reviews", product: g.key });
+  });
+  if (!followJob) nextFollowup();
+}
+var MARKET_HOST_RE = /(^|\.)(ozon\.ru|wildberries\.ru|market\.yandex\.[a-z.]+|citilink\.ru|dns-shop\.ru|mvideo\.ru|megamarket\.ru|aliexpress\.[a-z.]+|avito\.ru|ebay\.[a-z.]+|amazon\.[a-z.]+|kaspi\.kz|eldorado\.ru|regard\.ru|onlinetrade\.ru|holodilnik\.ru|21vek\.by|shop\.by|vteste\.ru)$/i;
+var FORUM_RE = /(forum|\/threads?\/|\/community\/|^community\.|board\.|4pda\.to|drive2\.ru|drom\.ru\/forum|answers\.|otvet\.|\/otvety|qna\.|hashcode|stackoverflow|quora\.com|reddit\.com)/i;
+var REVIEW_RE = /(otzyvy|otzovy|отзыв|irecommend\.ru|otzovik\.com|\/reviews?\/|\/review\/|reviews?\.|\/feedback|\/ratings?\/|\/rating|top-\d|reyting|obzor)/i;
+function reviewKind(it){
+  var u = String((it && it.url) || ""), host = "", path = "";
+  try { var x = new URL(u); host = x.hostname.toLowerCase(); path = x.pathname.toLowerCase(); } catch(e){}
+  if (FORUM_RE.test(host + " " + path)) return { kind: "forum", kindRu: "форум", w: 4 };
+  if (MARKET_HOST_RE.test(host)) return { kind: "market", kindRu: "магазин", w: 3 };
+  if (REVIEW_RE.test(host + " " + path + " " + String((it && it.title) || ""))) return { kind: "review", kindRu: "отзывы", w: 2 };
+  return { kind: "other", kindRu: "обзор", w: 1 };
+}
+function collectReviews(items, key){
+  if (!key) return;
+  var list = state.reviews[key] || (state.reviews[key] = []), seen = {};
+  list.forEach(function(x){ seen[x.url] = 1; });
+  items.forEach(function(it){
+    var u = safeUrl((it && it.url) || "");
+    if (!u || seen[u]) return;
+    seen[u] = 1;
+    var k = reviewKind(it);
+    list.push({ title: String((it && it.title) || "").slice(0, 120), url: u, kind: k.kind, kindRu: k.kindRu, w: k.w });
+  });
+  list.sort(function(a, b){ return b.w - a.w; });
+  state.reviews[key] = list.slice(0, 5);
+  addLog("отзывы: " + state.reviews[key].length + " ссылок — " +
+    state.reviews[key].map(function(x){ return x.kindRu; }).join(", "));
+  if (state.finalized) rerunFinal();
+}
+
+// ---- проверенные цены: цена со страницы товара заменяет цену выдачи -------------
+// Помощник открывает страницы товаров по ссылкам выдачи и витрин и берёт цену
+// со самой страницы (JSON-LD/OG). Найденная цена ставится в ту карточку, на
+// которую ведёт ссылка: в карточке — та цена, что на странице за ней. Несовпавшая
+// (после переадресации адрес изменился) остаётся отдельной карточкой
+function mergeVerified(offers){
+  if (!FB || !state.pageOffers.length) return;
+  var strict = {}, loose = {};
+  offers.forEach(function(o, i){
+    if (!o.url) return;
+    var k = FB.urlKey(o.url), l = FB.urlKey(o.url, true);
+    if (k && strict[k] === undefined) strict[k] = i;
+    if (l && loose[l] === undefined) loose[l] = i;
+  });
+  var looseCount = {};
+  offers.forEach(function(o){ if (o.url){ var l = FB.urlKey(o.url, true); looseCount[l] = (looseCount[l] || 0) + 1; } });
+  state.pageOffers.forEach(function(po){
+    if (!(po.price > 0) || !po.url) return;
+    var hit = -1;
+    [po.url, po.of].forEach(function(u){
+      if (!u || hit >= 0) return;
+      var k = FB.urlKey(u);
+      if (k && strict[k] !== undefined) hit = strict[k];
+    });
+    if (hit < 0){
+      // параметры адреса могли измениться (переадресация, метки): по адресу без
+      // параметров — только если такая страница в итоге одна
+      [po.url, po.of].forEach(function(u){
+        if (!u || hit >= 0) return;
+        var l = FB.urlKey(u, true);
+        if (l && loose[l] !== undefined && looseCount[l] === 1) hit = loose[l];
+      });
+    }
+    if (hit < 0) return;
+    var o = offers[hit];
+    o.price = po.price; o.currency = po.currency || o.currency;
+    o.priceVia = "page"; o.verified = true;
+    o.url = po.url;   // карточка ведёт на страницу, с которой взята цена
+    if (po.title && po.title.length > (o.title || "").length) o.title = po.title;
+    if (po.img && !o.image) o.image = po.img;
+    po.merged = true;
+  });
+  // страницы, где цены в разметке не нашлось: цена выдачи остаётся неподтверждённой
+  offers.forEach(function(o){
+    if (o.verified || !(o.price > 0) || !o.url) return;
+    if (state.pageChecked[FB.urlKey(o.url, true)])
+      o.flags = (o.flags || []).concat(["на странице товара цена в разметке не нашлась — показана цена из выдачи (≈)"]);
+  });
+}
+
+// ---- динамика цены: карточка под основной (история цен помощника + архив страницы)
+var HIST_POLL_MS = 3000, HIST_TRIES = 40, HIST_CARDS = 6;
+var histTimers = {};
+function stopHistory(){
+  Object.keys(histTimers).forEach(function(k){ clearTimeout(histTimers[k]); delete histTimers[k]; });
+}
+function histPoints(v){
+  var out = [];
+  [["archive", true], ["local", false]].forEach(function(pair){
+    ((v && v[pair[0]]) || []).forEach(function(p){
+      out.push({ ts: +p.ts || 0, price: +p.price || 0, cur: p.cur || p.currency || "", arch: pair[1] });
+    });
+  });
+  return out.filter(function(p){ return p.ts > 0 && p.price > 0; }).sort(function(a, b){ return a.ts - b.ts; });
+}
+function histSvg(pts){
+  var W = 320, H = 104, L = 8, R = 8, T = 20, B = 20;
+  var t0 = pts[0].ts, span = Math.max(1, pts[pts.length - 1].ts - t0);
+  var lo = Infinity, hi = -Infinity;
+  pts.forEach(function(p){ if (p.price < lo) lo = p.price; if (p.price > hi) hi = p.price; });
+  var range = Math.max(1, hi - lo);
+  var X = function(t){ return L + (t - t0) / span * (W - L - R); };
+  var Y = function(p){ return T + (hi - p) / range * (H - T - B); };
+  var f1 = function(n){ return n.toFixed(1); };
+  var line = pts.map(function(p){ return f1(X(p.ts)) + "," + f1(Y(p.price)); }).join(" ");
+  var dots = pts.map(function(p){
+    return "<circle cx='" + f1(X(p.ts)) + "' cy='" + f1(Y(p.price)) + "' r='2.6'" + (p.arch ? " class='a'" : "") + "/>";
+  }).join("");
+  var d = function(ts){ var x = new Date(ts); return ("0" + (x.getMonth() + 1)).slice(-2) + "." + x.getFullYear(); };
+  var a = pts[0], b = pts[pts.length - 1];
+  return "<svg viewBox='0 0 " + W + " " + H + "' role='img' aria-label='график изменения цены'>" +
+    "<polyline points='" + line + "'/>" + dots +
+    "<text x='" + L + "' y='13'>" + esc(fmtPrice(a.price, a.cur)) + "</text>" +
+    "<text x='" + (W - R) + "' y='13' text-anchor='end'>" + esc(fmtPrice(b.price, b.cur)) + "</text>" +
+    "<text x='" + L + "' y='" + (H - 5) + "'>" + d(a.ts) + "</text>" +
+    "<text x='" + (W - R) + "' y='" + (H - 5) + "' text-anchor='end'>" + d(b.ts) + "</text></svg>";
+}
+function paintHist(box, v, key){
+  var pts = histPoints(v), host = FS.hostOf(v.url) || "";
+  var head = "<div class='ec-hist-t'>динамика цены" + (host ? " · " + esc(host) : "") +
+    (v.archiveState === "pending" ? " — уточняю архив страницы…" : "") +
+    (v.archiveState === "error" ? " · архив страницы недоступен" : "") + "</div>";
+  var body;
+  if (pts.length){
+    var a = pts[0], b = pts[pts.length - 1];
+    var delta = pts.length > 1 ? Math.round((b.price - a.price) / a.price * 100) : 0;
+    body = histSvg(pts) +
+      (pts.length > 1 ? "<div class='ec-hist-d'>за период " + esc(fmtPrice(a.price, a.cur)) + " → " + esc(fmtPrice(b.price, b.cur)) +
+        " (" + (delta > 0 ? "+" : "") + delta + " %)" +
+        (v.archive && v.archive.length ? " · точки архива — пустые, ваши поиски — закрашенные" : "") + "</div>" : "");
+  } else {
+    body = "<div class='ec-hist-d'>истории цены пока нет — она накапливается по вашим поискам</div>";
+  }
+  box.innerHTML = head + body;
+  state.histCache[key] = { view: v, at: Date.now() };
+}
+function loadHist(box, url, key, n){
+  helperJson("GET", "/history?url=" + encodeURIComponent(url)).then(function(v){
+    if (!v || !box.parentNode) return;
+    paintHist(box, v, key);
+    if (v.archiveState === "pending" && n < HIST_TRIES){
+      clearTimeout(histTimers[key]);
+      histTimers[key] = setTimeout(function(){ delete histTimers[key]; loadHist(box, url, key, n + 1); }, HIST_POLL_MS);
+    }
+  }, function(){
+    if (n < 2) setTimeout(function(){ loadHist(box, url, key, n + 1); }, HIST_POLL_MS);
+    else box.parentNode && box.parentNode.removeChild(box);
+  });
+}
+function histBlock(card, g){
+  var o = g.srcs.filter(function(x){ return x.price > 0; }).sort(function(a, b){
+    return (a.priceVia === "page" ? 0 : 1) - (b.priceVia === "page" ? 0 : 1) || a.price - b.price;
+  })[0];
+  if (!o || !o.url) return;
+  var box = document.createElement("div");
+  box.className = "ec-hist";
+  card.appendChild(box);
+  var key = FB.urlKey(o.url, true), cached = state.histCache[key];
+  if (cached && Date.now() - cached.at < 60000){ paintHist(box, cached.view, key); return; }
+  box.innerHTML = "<div class='ec-hist-t'>динамика цены</div><div class='ec-hist-d'>спрашиваю историю цен…</div>";
+  loadHist(box, o.url, key, 0);
+}
+
 // ---- окна поиска: открыть / принять / закрыть ---------------------------------
 // Popup-окна без панели вкладок, каскадом «друг под другом»; последним
 // открывается окно-анимация (#fsWorker) — оно перекрывает всю стопку.
@@ -1522,6 +1986,8 @@ function engineQuery(id){
          ((state.translated && state.translated.query) || state.query);
 }
 function engineUrl(id){
+  var st = state.stores[id];   // магазин из реестра: его собственный адрес поиска
+  if (st) return st.url || ((FR && FR.searchUrl(st, state.plan ? state.plan.queries.market : state.query)) || "");
   if (state.plan && FP) return FP.engineUrl(state.plan, id, state.ladderStep);
   return FS.buildEngineUrl(id, engineQuery(id));
 }
@@ -1614,19 +2080,21 @@ function openEngineTab(id){
 // ---- ③ сравнение выдач -------------------------------------------------------
 function runCompare(){
   var serpPages = state.pages.filter(function(p){
-    return p.items.length && (SERP_IDS.concat(MARKET_IDS)).indexOf(p.id) >= 0; });
+    return p.items.length && ((SERP_IDS.concat(MARKET_IDS)).indexOf(p.id) >= 0 || p.id === "shop"); });
   var hits = [];
   serpPages.forEach(function(p){
-    var isMarket = MARKET_IDS.indexOf(p.id) >= 0;
+    var isMarket = MARKET_IDS.indexOf(p.id) >= 0, isShop = p.id === "shop";
     p.items.forEach(function(it){
-      // происхождение цены: парсер площадки → market, из текста выдачи → snippet,
-      // из payload скрипта-моста → it.priceVia; иначе честный null
-      var via = it.priceVia || (it.price != null ? (isMarket ? "market" : "snippet") : null);
-      hits.push({ engine: p.id, engineName: p.name, title: it.title, url: it.url,
+      // происхождение цены: парсер площадки → market, витрина магазина → shop,
+      // из текста выдачи → snippet, из payload скрипта-моста → it.priceVia;
+      // иначе честный null
+      var via = it.priceVia || (it.price != null ? (isMarket ? "market" : isShop ? "shop" : "snippet") : null);
+      hits.push({ engine: isShop ? "shop:" + p.host : p.id, engineName: p.name, title: it.title, url: it.url,
                   snippet: it.snippet || "", price: it.price != null ? it.price : null,
                   currency: it.currency || null, priceVia: via,
                   img: it.img || it.image || null,
-                  sourceType: isMarket ? "market" : "serp" });
+                  sourceType: (isMarket || (isShop && it.price != null)) ? "market" : "serp",
+                  variant: p.variant || "" });
     });
   });
   // слова для сверки названий — из плана (без «купить» и минус-слов), иначе перевод
@@ -1662,7 +2130,8 @@ function runProductPages(){
   var seenProductUrls = {};
   cards.forEach(function(c){ if (c.url) seenProductUrls[c.url] = 1; });
   state.pageOffers.forEach(function(po){
-    if (!po || !(po.price > 0) || !po.url || seenProductUrls[po.url]) return;
+    // цена, уже влитая в карточку выдачи или витрины, отдельной карточкой не дублируется
+    if (!po || po.merged || !(po.price > 0) || !po.url || seenProductUrls[po.url]) return;
     var card = FS.productReportToOffer(po, ["клик по ссылке выдачи"]);
     if (card) cards.push(card);
   });
@@ -1720,13 +2189,25 @@ function runFilter(cmp, productCards, shopOffers){
   var marketOffers = [], fallback = [];
   if (cmp) cmp.candidates.forEach(function(c){
     if (c.sourceType === "market" && c.price){
-      marketOffers.push(FS.marketCardToOffer(c, c.engines[0], c.currency || "RUB"));
+      var mo = FS.marketCardToOffer(c, c.engines[0], c.currency || "RUB");
+      if (c.priceVia === "shop"){
+        // витрина магазина из реестра: цена с его страницы поиска, имя — из реестра
+        var st = state.stores[c.engines[0]];
+        mo.priceVia = "shop";
+        mo.shop = mo.shopName = (st && st.name) || String(c.engines[0]).replace(/^shop:/, "");
+      }
+      marketOffers.push(mo);
     } else if (c.price && c.priceVia === "snippet"){
       // цена вынута из текста выдачи — полноценное предложение с ценой (≈),
       // а не фолбэк: ec-строка получит источник с ценой из выдачи
-      marketOffers.push(FS.serpCandidateToOffer(c));
+      var so = FS.serpCandidateToOffer(c);
+      so.variant = c.variant || "";
+      marketOffers.push(so);
     } else {
+      var fo = FS.serpCandidateToOffer(c);
+      fo.variant = c.variant || "";
       fallback.push(c);
+      marketOffers.push(fo);
     }
   });
   // этап 1: веб-ссылка без цены — тоже кандидат. Планировщик снимает за это
@@ -1735,6 +2216,7 @@ function runFilter(cmp, productCards, shopOffers){
   // списке скрытых (прежде такие ссылки молча ждали очереди в резерве)
   if (state.plan && FP) fallback.forEach(function(c){ marketOffers.push(FS.serpCandidateToOffer(c)); });
   offers.push.apply(offers, marketOffers);
+  mergeVerified(offers);   // цена в карточке = цена на странице, куда она ведёт (3.12)
 
   // v15: прогонов несколько — берём первый, оставивший хотя бы одно предложение
   // с ценой. Карточки площадок/магазинов/вставленных страниц — доверенные
@@ -1855,6 +2337,7 @@ function brandModelIn(e, title){
 function renderResults(offers, f){
   var out = $("out");
   out.innerHTML = "";
+  var histShown = 0;   // карточек динамики цены за одну перерисовку — не больше HIST_CARDS
   var statsEl = $("stats");
   statsEl.innerHTML = "";
   var hid = $("hid");
@@ -1887,6 +2370,7 @@ function renderResults(offers, f){
   // значимые слова названия минус слова запроса («велосипед детский»): разные
   // товары не склеиваются, а разные магазины одного товара склеиваются
   var pe = state.plan ? state.plan.entities : null, drop = [];
+  var qline = (pe && pe.brand && FP) ? FP.modelLine(state.plan, state.plan.normalized) : null;
   if (pe){
     if (pe.brand) drop.push(pe.brand);
     if (pe.model) drop = drop.concat(pe.model.split(" "));
@@ -1897,6 +2381,11 @@ function renderResults(offers, f){
   }
   function productKey(o){
     var t = FC.normText(o.title);
+    // линия модели (3.12): марка + поколение + ступени — «iPhone 15 Pro»,
+    // «iPhone 15» и «iPhone 16e» — разные карточки, а память, цвет и размер
+    // колеса одной модели карточку не меняют
+    var ml = (pe && pe.brand && FP) ? FP.modelLine(state.plan, o.title) : null;
+    if (ml && ml.key) return ml.key;
     if (pe && brandModelIn(pe, t)) return "bm:" + pe.brand + " " + pe.model;
     var toks = FC.significantTerms(t);
     var rest = toks.filter(function(x){
@@ -1911,8 +2400,9 @@ function renderResults(offers, f){
   }
   offers.forEach(function(o){
     var key = productKey(o);
-    if (!groups[key]){ groups[key] = { title: o.title, flags: [], srcs: [] }; order.push(groups[key]); }
+    if (!groups[key]){ groups[key] = { title: o.title, flags: [], srcs: [], key: key, variants: [] }; order.push(groups[key]); }
     var g = groups[key];
+    if (o.variant && g.variants.indexOf(o.variant) < 0) g.variants.push(o.variant);
     if ((o.title || "").length > g.title.length) g.title = o.title;
     if (!g.img && (o.image || o.img)) g.img = o.image || o.img;   // v14: картинка товара из выдачи
     g.srcs.push(o);
@@ -1930,11 +2420,19 @@ function renderResults(offers, f){
     g.why = best.why || []; g.score = best.score || 0; g.max = best.max || 1;
     g.ratio = g.score / g.max;
     g.url = best.url; g.price = best.price || null; g.currency = best.currency || null;
+    // линия модели карточки и её отличие от модели запроса: другая модель
+    // показывается с пометкой (пользователь мог ошибиться в модели)
+    g.line = (pe && pe.brand && FP) ? FP.modelLine(state.plan, g.title) : null;
+    g.other = !!(qline && qline.gen && g.line && g.line.key &&
+                 (g.line.gen !== qline.gen || g.line.tiers !== qline.tiers));
+    g.name = (g.line && g.line.label) || String(g.title || "").slice(0, 60);
   });
+  var verifiedG = function(g){ return g.srcs.some(function(x){ return x.verified; }); };
   order.sort(function(a, b){
     var va = a.verdict === "main" ? 2 : 1, vb = b.verdict === "main" ? 2 : 1;
     if (va !== vb) return vb - va;
     if (b.ratio !== a.ratio) return b.ratio - a.ratio;
+    if (verifiedG(b) !== verifiedG(a)) return verifiedG(b) ? 1 : -1;   // проверенные цены — вперёд
     var ha = hasPrice(a) ? 1 : 0, hb = hasPrice(b) ? 1 : 0;
     if (hb !== ha) return hb - ha;
     if (b.srcs.length !== a.srcs.length) return b.srcs.length - a.srcs.length;
@@ -1963,14 +2461,22 @@ function renderResults(offers, f){
     // почему карточка здесь: набранные баллы — у основной, причина — у похожей
     c.title = g.verdict === "main" ? ("почему основная: " + (g.why.join(", ") || "совпадение с запросом")) :
                                      ("похожая: " + (g.reason || "неполное совпадение с запросом"));
-    var srcs = g.srcs.map(function(o){
+    // источники: проверенные цены вперёд, дальше — дешевле; пометка говорит,
+    // откуда цена и проверена ли она на самой странице товара
+    var srcs = g.srcs.slice().sort(function(a, b){
+      var va = a.verified ? 1 : 0, vb = b.verified ? 1 : 0;
+      if (va !== vb) return vb - va;
+      return (a.price || Infinity) - (b.price || Infinity);
+    }).map(function(o){
       var approx = o.priceVia === "snippet" ? "≈" : "";
-      var tag = o.priceVia === "market" ? "<span class='ec-tag'>маркетплейс</span>" :
-                o.priceVia === "snippet" ? "<span class='ec-tag dim'>≈ из выдачи</span>" :
-                o.priceVia === "page" ? "<span class='ec-tag'>со страницы</span>" : "";
+      var tag = o.priceVia === "page" ? "<span class='ec-tag ok' title='цена проверена помощником на самой странице товара'>со страницы ✓</span>" :
+                o.priceVia === "market" ? "<span class='ec-tag' title='цена с витрины площадки — на странице товара может отличаться'>маркетплейс</span>" :
+                o.priceVia === "shop" ? "<span class='ec-tag' title='цена с витрины магазина — на странице товара может отличаться'>витрина магазина</span>" :
+                o.priceVia === "snippet" ? "<span class='ec-tag dim' title='цена из текста выдачи поисковика — на странице товара не проверена'>≈ из выдачи</span>" : "";
+      var who = o.platform !== "web" ? (engineName(o.shopName) || FS.hostOf(o.url)) : (FS.hostOf(o.url) || "ссылка");
       return "<a class='ec-src' href='" + esc(safeUrl(o.url)) + "' target='_blank' rel='noopener noreferrer' title='" +
         esc(String(o.title || "").slice(0, 140)) + "'>" +
-        "<span class='ec-shop'>" + esc(FS.hostOf(o.url) || "ссылка") + "</span>" +
+        "<span class='ec-shop'>" + esc(who) + "</span>" +
         (o.price ? "<span class='ec-price price'>" + approx + " " + esc(fmtPrice(o.price, o.currency)) + "</span>" : "<span class='ec-price price dim'>—</span>") +
         tag + "</a>";
     }).join("");
@@ -1982,17 +2488,31 @@ function renderResults(offers, f){
       : "<div class='ec-th ph'>" + esc((g.title || "?").charAt(0).toUpperCase()) + "</div>";
     var whyLine = g.verdict !== "main"
       ? "<div class='why'>" + esc(g.reason || "похожая: неполное совпадение с запросом") + "</div>" : "";
+    var hasPriced = g.srcs.some(function(x){ return x.price > 0; });
+    var modelLineHtml = (g.line && g.line.label)
+      ? "<div class='ec-model'>модель: <b>" + esc(g.line.label) + "</b>" +
+        (g.other ? " <span class='warn'>— другая модель, в запросе «" + esc(qline.label) + "»</span>" : "") + "</div>" : "";
+    var extra = g.variants.map(function(v){ return "<span class='b warn'>" + esc(v) + "</span>"; });
+    var rev = state.reviews[g.key] || [];
+    var revHtml = rev.length ? rev.map(function(x){
+      return "<a class='ec-rev' href='" + esc(safeUrl(x.url)) + "' target='_blank' rel='noopener noreferrer' title='" +
+        esc(String(x.title || "").slice(0, 120)) + "'><b>" + esc(x.kindRu) + "</b> " + esc(String(x.title || "").slice(0, 60)) + "</a>";
+    }).join("") : "<a class='ec-rev' href='" + esc(safeUrl(FS.buildEngineUrl("yandex", "отзывы " + g.name))) +
+      "' target='_blank' rel='noopener noreferrer'>отзывы — искать в Яндексе</a>";
     c.innerHTML =
       th +
       "<div class='ec-name'>" +
         "<a class='t' href='" + esc(safeUrl(g.url)) + "' target='_blank' rel='noopener noreferrer'>" + esc(g.title) + "</a>" +
+        modelLineHtml +
         whyLine +
-        "<div class='ec-meta'>" + (verified ? "проверенная карточка товара · " : "") + "источников: " + g.srcs.length +
+        "<div class='ec-meta'>" + (verified ? "проверенная карточка товара · " : (hasPriced ? "цены не проверены на страницах товаров · " : "")) +
+          "источников: " + g.srcs.length +
           (state.usedFallback ? " · фолбэк" : "") + "</div>" +
-        (g.flags.length ? "<div class='badges'>" + g.flags.slice(0, 3).map(function(x){
+        ((g.flags.length || extra.length) ? "<div class='badges'>" + extra.concat(g.flags.slice(0, 3)).map(function(x){
           return "<span class='b" + (/дороже рынка|сверь|не проверено/i.test(x) ? " warn" : "") + "'>" + esc(x) + "</span>";
         }).join("") + "</div>" : "") +
-      "</div><div class='ec-srcs'>" + srcs + "</div>";
+      "</div><div class='ec-srcs'>" + srcs + "</div>" +
+      "<div class='ec-revs'><span class='ec-revs-t'>отзывы</span>" + revHtml + "</div>";
     var im = c.querySelector("img.ec-th");
     if (im) im.addEventListener("error", function(){
       var ph = document.createElement("div");
@@ -2000,6 +2520,11 @@ function renderResults(offers, f){
       ph.textContent = (g.title || "?").charAt(0).toUpperCase();
       im.replaceWith(ph);
     });
+    // динамика цены — отдельной карточкой под основной (помощник с историей цен)
+    if (histShown < HIST_CARDS && Ch && helperHas("history") && hasPriced){
+      histShown++;
+      try { histBlock(c, g); } catch(e){}
+    }
     return c;
   }
   mainCards.forEach(function(g){ out.appendChild(ecCardEl(g)); });
@@ -2127,7 +2652,12 @@ function startSearch(){
   var sg = $("sugg");
   if (sg) sg.hidden = true;
   state.pages = []; state.pastedIds = []; state.openedIds = []; state.autos = {};
-  state.pageOffers = []; state.pageOffersBy = {}; state.verifyNotes = 0;   // кликовый проход — заново
+  state.pageOffers = []; state.pageOffersBy = {}; state.verifyNotes = 0;   // проверка цен — заново
+  state.pageChecked = {}; state.stores = {}; state.corrected = ""; state.variants = [];
+  state.followups = []; state.followQueued = false; state.reviewQueued = false;
+  state.reviews = {}; state.histCache = {};
+  state.region = ($("region") ? $("region").value : "").trim().slice(0, 80);   // город: магазины рядом и уточнение запроса
+  try { localStorage.setItem("fsRegion", state.region); } catch(e){}
   state.dedupTs = {};   // дедуп отчётов — на новый поиск с чистого листа
   state.aiAnswers = [];
   state.shopReports = []; state.shopOffers = []; state.usedFallback = false;
@@ -2162,6 +2692,11 @@ function startSearch(){
 
   // канал страница выбирает сама (шаг 8) и показывает его в строке статуса
   probeHelper(function(helperOk, why, info){
+    loadRegistry(function(){ afterProbe(helperOk, why, info); });   // магазини реестра — в план до выбора канала
+  });
+}
+
+function afterProbe(helperOk, why, info){
     state.helperReady = helperOk;
     state.helperInfo = info;
     if (Ch && Ch.HELPER.enabled && !helperOk && why !== "off"){
@@ -2182,6 +2717,7 @@ function startSearch(){
         }, Ch.HELPER.slowProbeMs);
     }
     var channel = chooseChannel();
+    if (channel !== "extension") addRegistryStores();   // магазины реестра — в очередь поиска
     if (channel === "helper" && !startHelper()){
       channel = state.channel = fallbackChannel();
       state.channelWhy = "помощник не принял план — запасной канал";
@@ -2238,7 +2774,6 @@ function startSearch(){
     }
     renderChips();
     renderStatus();
-  });
 }
 
 function finishSearch(){
@@ -2431,7 +2966,8 @@ function resetAll(){
   stopShuttle();
   stopHelper();
   state = freshState({ extMode: state.extMode, userjs: state.userjs, staleVersion: state.staleVersion,
-                       appMode: state.appMode, appInfo: state.appInfo });
+                       appMode: state.appMode, appInfo: state.appInfo, region: state.region });
+  stopHistory();
   $("q").value = "";
   $("prog").innerHTML = ""; $("prog").hidden = true;
   stageEls = {};
@@ -2862,7 +3398,15 @@ $("courier").addEventListener("click", function(e){
   var act = b.getAttribute("data-act");
   if (act === "step") openLadderStep(false);
   else if (act === "setup") openSetup();
+  else if (act === "corrected"){ $("q").value = state.corrected; startSearch(); }   // искать по исправленному запросу
 });
+// город пользователя: магазины рядом и уточнение запроса (помнится в браузере)
+(function(){
+  var r = $("region");
+  if (!r) return;
+  try { r.value = localStorage.getItem("fsRegion") || ""; } catch(e){}
+  state.region = r.value.trim();
+})();
 // этап 0: контрольный запрос — подставить и искать; диалект — отметка о проверке
 (function(){
   var ctl = $("ctl");

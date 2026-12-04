@@ -278,18 +278,27 @@ function buildLadder(ents, lang, intent){
 }
 
 // P10: источники по намерению. Покупка — шире всех: поисковики ведут на
-// карточки товаров (цены берёт кликовый проход), Ozon — прямой площадкой;
-// «выбрать» и «изучить» — поисковики (обзоры важнее цен), б/у — Авито
+// карточки товаров (цены берёт проход по страницам), три площадки — напрямую
+// (Ozon, Wildberries, Яндекс Маркет: выдача не всегда ставит их в топ, а
+// прямая страница поиска гарантированно даёт карточки площадки), магазины из
+// реестра (plan.stores) — дополнительно. «Выбрать» и «изучить» — поисковики
+// (обзоры важнее цен), б/у — Авито
 function routeSources(intent){
   if (intent === "used") return ["avito", "yandex", "google"];
   if (intent === "choose") return ["google", "yandex", "bing", "ddg"];
   if (intent === "research") return ["google", "bing", "ddg", "yandex"];
-  return ["yandex", "google", "ozon", "bing", "ddg"];
+  return ["yandex", "google", "ozon", "wb", "yamarket", "bing", "ddg"];
 }
 
 var MARKET = { ozon: 1, avito: 1, wb: 1, yamarket: 1, citilink: 1, dns: 1, mvideo: 1, megamarket: 1 };
 var MARKET_EN = { ali: 1, ebay: 1, amazon: 1 };   // англоязычные площадки
 var SERP_RU = { yandex: 1 };      // русский запрос — Яндексу, остальным поисковикам — английский
+var STORE_BUDGET = 3;             // сколько магазинов из реестра обойти напрямую
+var SERP_PAGES = 2;               // страниц выдачи на поисковик
+
+// реестр магазинов (registry.js): страница передаёт его в buildPlan({ registry })
+var FR = (typeof window !== "undefined" && window.FSRegistry) ||
+        (typeof require !== "undefined" ? require("./registry.js") : null);
 
 function coreBuildUrl(id, q){
   var C = (typeof window !== "undefined" && window.FSCore) ||
@@ -297,7 +306,8 @@ function coreBuildUrl(id, q){
   return C ? C.buildEngineUrl(id, q) : null;
 }
 
-function buildPlan(raw){
+function buildPlan(raw, opts){
+  opts = opts || {};
   var norm = normalize(raw);
   var fixed = fixLayout(norm);
   var q = fixed || norm;
@@ -336,8 +346,14 @@ function buildPlan(raw){
     intent: intent, intentRu: INTENT_RU[intent], entities: ents,
     queries: queries, ladder: ladder, sources: sources, urls: urls, shoppingUrl: null,
     // запрос про сам аксессуар (чехол, кабель) — правило аксессуара не применяется
-    accessoryQuery: !!(ents.categoryRu && (ACC_RU.test(ents.categoryRu) || FC.ACCESSORY.test(ents.category)))
+    accessoryQuery: !!(ents.categoryRu && (ACC_RU.test(ents.categoryRu) || FC.ACCESSORY.test(ents.category))),
+    // глубина обхода: страниц выдачи на поисковик (вторая — если первая дала
+    // достаточно результатов) и магазины реестра для прямого обхода
+    pages: SERP_PAGES,
+    stores: (FR && opts.registry && intent === "buy") ? FR.pick(opts.registry, { sources: sources, entities: ents }, STORE_BUDGET) : []
   };
+  // адрес поиска магазина — с рыночным текстом запроса (без кавычек и «купить»)
+  plan.stores.forEach(function(s){ s.url = FR.searchUrl(s, queries.market); });
   // P7: фильтр цены в Google Shopping — адрес строится, но открывается только
   // после проверки этапа 0 (эффект параметра tbs на живой выдаче не измерен)
   if (ents.budget && shopping)
@@ -548,6 +564,10 @@ function describePlan(plan){
     out.push(["запрос как написан", plan.queries.ru]);
   }
   out.push(["источники", plan.sources.join(", ")]);
+  if (plan.stores && plan.stores.length)
+    out.push(["магазины из реестра", plan.stores.map(function(s){ return s.name || s.host; }).join(", ") +
+      " (напрямую, помимо выдачи)"]);
+  out.push(["глубина обхода", "страниц выдачи: " + plan.pages]);
   if (plan.shoppingUrl) out.push(["Google Shopping (проверка этапа 0)", plan.shoppingUrl]);
   return out;
 }
@@ -588,14 +608,74 @@ var CONTROL_QUERIES = [
   { kind: "choose", q: "велосипед stels или stern что лучше" }
 ];
 
+// ---- варианты моделей (3.12) ----------------------------------------------------
+// Линия модели в названии карточки: бренд + поколение (число или число с буквой
+// рядом с брендом: «15», «a7l», «s24») + слова модели из запроса + ступени
+// (pro, max, mini, plus, ultra…). Запрос «iphone 15 pro» разбирается моделью
+// «pro» — без поколения все iPhone Pro (11, 13, 14, 15…) сваливались в одну
+// карточку, а «iphone» без модели и вовсе не показывал, какие модели есть.
+// Теперь карточки разных поколений и ступеней — разные (с подписью), а
+// модификации одной модели (память, цвет, размер колеса) остаются вместе.
+// label — слова линии в исходном регистре («iPhone 15 Pro Max»)
+var TIER_RE = /^(pro|max|mini|plus|ultra|air|se|fe|lite|slim|neo|gt|titanium|edge|premium|x|s|e)$/i;
+var YEAR_RE = /^(19|20)\d{2}$/;
+function modelLine(plan, title){
+  var e = plan ? plan.entities : null;
+  var raw = String(title || ""), t = FC.normText(raw);
+  var out = { gen: "", tiers: "", key: "", label: "" };
+  if (!e || !e.brand || !t) return out;
+  var brand = FC.normText(e.brand), toks = t.split(" ");
+  var mtoks = e.model ? e.model.split(" ").map(function(w){ return FC.normText(w); }).filter(Boolean) : [];
+  var bi = -1, i;
+  for (i = 0; i < toks.length; i++) if (toks[i] === brand){ bi = i; break; }
+  if (bi < 0) return out;
+  // поколение: слово с цифрой и буквой («a7l», «s24», «16e») в трёх словах
+  // после бренда; чистое число — только сразу после бренда («iphone 15 pro»):
+  // дальше числом бывает размер колеса или память, они модель не меняют
+  for (i = bi + 1; i < toks.length && i <= bi + 3; i++){
+    var w = toks[i];
+    if (YEAR_RE.test(w)) continue;
+    var mixed = /^\d{1,3}[a-z]$/.test(w) || /^[a-z]{1,6}\d[\w.]*$/.test(w);
+    var pure = /^\d{1,3}$/.test(w);
+    if (mixed || (pure && i === bi + 1)){ out.gen = w; break; }
+  }
+  // ступени — ВСЕ слова ступени после бренда (pro/max/mini…), в том числе
+  // входящие в модель запроса: по запросу «iphone 15 pro» простой «iPhone 15»
+  // иначе получал тот же ключ, что и Pro, и они склеивались в одну карточку
+  var tier = [];
+  for (i = bi + 1; i < toks.length && i <= bi + 4; i++){
+    if (toks[i] !== out.gen && TIER_RE.test(toks[i]) && tier.indexOf(toks[i]) < 0)
+      tier.push(toks[i]);
+  }
+  out.tiers = tier.join(" ");
+  out.key = "line:" + brand + " " + (e.model ? e.model + " " : "") + out.gen + " " + out.tiers;
+  // слова линии в исходном регистре: от бренда до первого «не-линейного» слова
+  var want = {}, words = raw.split(/\s+/), keep = [], started = false;
+  want[brand] = 1;
+  if (out.gen) want[out.gen] = 1;
+  mtoks.concat(tier).forEach(function(x){ want[x] = 1; });
+  for (i = 0; i < words.length; i++){
+    var nw = FC.normText(words[i]);
+    if (!started){
+      if (nw === brand){ started = true; keep.push(words[i].replace(/^[,;:]+|[,;:]+$/g, "")); }
+      continue;
+    }
+    if (nw && want[nw]){ keep.push(words[i].replace(/^[,;:]+|[,;:]+$/g, "")); continue; }
+    break;
+  }
+  out.label = keep.join(" ");
+  return out;
+}
+
 var Planner = {
   buildPlan: buildPlan, scoreOffer: scoreOffer, maxPossible: maxPossible,
   engineQuery: engineQuery, engineUrl: engineUrl, isKnownQuery: isKnownQuery,
   learnFromTitles: learnFromTitles, describePlan: describePlan,
   extractBudget: extractBudget, extractEntities: extractEntities, detectIntent: detectIntent,
-  normalize: normalize, fixLayout: fixLayout, tokenize: tokenize,
+  normalize: normalize, fixLayout: fixLayout, tokenize: tokenize, modelLine: modelLine,
   WEIGHTS: WEIGHTS, INTENT_RU: INTENT_RU, INFO_RE: INFO_RE, LADDER_NAMES: LADDER_NAMES,
-  CONTROL_QUERIES: CONTROL_QUERIES, MARKET: MARKET, MINUS_RU: MINUS_RU, MINUS_EN: MINUS_EN
+  CONTROL_QUERIES: CONTROL_QUERIES, MARKET: MARKET, MINUS_RU: MINUS_RU, MINUS_EN: MINUS_EN,
+  STORE_BUDGET: STORE_BUDGET, SERP_PAGES: SERP_PAGES
 };
 
 if (typeof module !== "undefined" && module.exports) module.exports = Planner;

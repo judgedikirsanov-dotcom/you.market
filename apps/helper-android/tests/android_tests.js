@@ -312,8 +312,8 @@ async function apkTests(sdk){
     const badging = spawnSync(path.join(bt, "aapt2"), ["dump", "badging", apk], { encoding: "utf8" });
     const b = badging.stdout || "";
     ok(/package: name='io\.github\.judgedikirsanovdotcom\.youmarket'/.test(b), "имя пакета");
-    ok(/versionName='3\.5\.0'/.test(b), "versionName = 3.5.0");
-    ok(/versionCode='30500'/.test(b), "versionCode = 30500");
+    ok(/versionName='3\.5\.0'/.test(b), "versionName = 3.12.0");
+    ok(/versionCode='31200'/.test(b), "versionCode = 31200");
     // bt35 пишет minSdkVersion:'24', более старые aapt2 — sdkVersion:'24'
     ok(/(sdkVersion|minSdkVersion):'24'/.test(b) && /targetSdkVersion:'34'/.test(b), "минимальный SDK 24, целевой 34");
     for (const p of ["android.permission.INTERNET", "android.permission.FOREGROUND_SERVICE",

@@ -212,14 +212,14 @@ console.log("аргументы командной строки");
   withEnv(NOENV, () => {
     eq(H.parseArgs([]), { port: 8765, host: "127.0.0.1", origins: [], browser: null, browserArgs: [], headless: null,
                           dataDir: null, pause: 1500, quiet: false, noBrowser: false, noUpdate: false,
-                          noWindow: false, version: false, help: false },
+                          noWindow: false, noRegistry: false, version: false, help: false },
        "без аргументов — значения по умолчанию");
     eq(H.parseArgs(["--port", "8766", "--origin", "http://127.0.0.1:8000", "--origin", "https://site.example", "--pause", "0",
-                    "--headless", "--quiet", "--no-update", "--no-browser", "--no-window", "--browser", "/x/chrome", "--browser-arg", "--a=1",
+                    "--headless", "--quiet", "--no-update", "--no-browser", "--no-window", "--no-registry", "--browser", "/x/chrome", "--browser-arg", "--a=1",
                     "--browser-arg", "--b", "--data-dir", "/tmp/dd"]),
        { port: 8766, host: "127.0.0.1", origins: ["http://127.0.0.1:8000", "https://site.example"], browser: "/x/chrome",
          browserArgs: ["--a=1", "--b"], headless: true, dataDir: "/tmp/dd", pause: 0, quiet: true, noBrowser: true,
-         noUpdate: true, noWindow: true, version: false, help: false },
+         noUpdate: true, noWindow: true, noRegistry: true, version: false, help: false },
        "все ключи разбираются");
     eq(H.parseArgs(["--headed", "--host", "localhost"]).headless, false, "--headed выключает безоконный режим");
     eq(H.parseArgs(["--host", "localhost"]).host, "localhost", "--host localhost разрешён");
@@ -302,19 +302,42 @@ console.log("внедряемый скрипт");
 console.log("проверка запроса /search");
 (function(){
   const good = H.validateSearch({ sid: "abc-1_X", q: "тест", sources: [src("yandex"), src("google")] });
-  eq(good, { sid: "abc-1_X", q: "тест", sources: [{ id: "yandex", url: src("yandex").url }, { id: "google", url: src("google").url }] },
+  eq(good, { sid: "abc-1_X", q: "тест", region: "",
+             sources: [{ id: "yandex", url: src("yandex").url, page: 1, page2: "", feed: false },
+                       { id: "google", url: src("google").url, page: 1, page2: "", feed: false }] },
      "корректный запрос проходит, адреса приведены к URL");
   const dup = H.validateSearch({ sid: "a", q: "x", sources: [src("yandex"), src("yandex")] });
   eq(dup.sources.length, 1, "тот же источник дважды — один раз");
+  const err = (b) => { const r = H.validateSearch(b); return r.error || "(нет ошибки)"; };
   eq(H.validateSearch({ sid: "a", q: "x", sources: [{ id: "yandex", url: "https://yandex.ru/search/?text=a&b=%20" }] }).sources[0].url,
      "https://yandex.ru/search/?text=a&b=%20", "адрес сохраняет закодированные знаки");
-  const err = (b) => { const r = H.validateSearch(b); return r.error || "(нет ошибки)"; };
+  // вторая страница выдачи — атрибут источника; витрины листаются (feed)
+  const deep = H.validateSearch({ sid: "d", q: "x", sources: [
+    { id: "yandex", url: src("yandex").url, page2: "https://yandex.ru/search/?text=x&page=2" },
+    { id: "ozon", url: "https://www.ozon.ru/search/?text=x" }] });
+  eq(deep.sources.map((s) => [s.id, s.page, s.page2, s.feed]),
+     [["yandex", 1, "https://yandex.ru/search/?text=x&page=2", false], ["ozon", 1, "", true]], "вторая страница и признак витрины — в записи источника");
+  eq(H.validateSearch({ sid: "p", q: "x", sources: [{ id: "google", url: src("google").url, page: "7" }] }).sources[0].page, 2,
+     "номер страницы ограничен второй");
+  // магазины из реестра: id «shop», свой хост, адрес поиска — на этом хосте
+  const shop = H.validateSearch({ sid: "s", q: "x", region: "  Казань  ", sources: [
+    { id: "shop", host: "www.eldorado.ru", name: "Эльдорадо", url: "https://www.eldorado.ru/search/?q=x" },
+    { id: "shop", host: "eldorado.ru", url: "https://eldorado.ru/search/?q=x" }] });
+  eq(shop.region, "Казань", "регион пользователя принимается и чистится");
+  eq(shop.sources, [{ id: "shop", host: "eldorado.ru", name: "Эльдорадо", url: "https://www.eldorado.ru/search/?q=x&fsx=1", page: 1, page2: "", feed: true }],
+     "магазин из реестра: один на хост (без «www.»), витрина, с меткой страницы магазина");
+  eq(err({ sid: "s", q: "x", sources: [{ id: "shop", host: "google.com", url: "https://google.com/search?q=x" }] }), "магазин google.com: хост не подходит", "поисковик магазином не бывает");
+  eq(err({ sid: "s", q: "x", sources: [{ id: "shop", host: "eldorado.ru", url: "https://www.ozon.ru/search/?text=x" }] }),
+     "магазин eldorado.ru: адрес не на этом хосте (www.ozon.ru)", "адрес магазина — только его хост");
+  eq(err({ sid: "s", q: "x", sources: [{ id: "shop", host: "localhost", url: "http://localhost/" }] }), "магазин localhost: хост не подходит", "локальная сеть — не магазин");
+  eq(err({ sid: "a", q: "x", sources: [{ id: "yandex", url: src("yandex").url, page2: "https://www.ozon.ru/search/?text=x" }] }),
+     "yandex: адрес второй страницы не принадлежит этому источнику", "вторая страница — тот же источник");
   eq(err(null), "тело запроса — объект JSON", "не объект");
   eq(err([]), "тело запроса — объект JSON", "массив");
   eq(err({ sid: "a b", q: "x", sources: [src("yandex")] }), "sid — 1–64 знака [A-Za-z0-9_-]", "sid с пробелом");
   eq(err({ sid: "x".repeat(65), q: "x", sources: [src("yandex")] }), "sid — 1–64 знака [A-Za-z0-9_-]", "sid длиннее 64");
   eq(err({ sid: "a", q: "x", sources: [] }), "sources — непустой массив", "пустой список");
-  eq(err({ sid: "a", q: "x", sources: new Array(17).fill(src("yandex")) }), "источников не больше 16", "17 источников");
+  eq(err({ sid: "a", q: "x", sources: new Array(29).fill(src("yandex")) }), "источников не больше 28", "29 источников (лимит 28: поисковики по две страницы + 3 магазина)");
   eq(err({ sid: "a", q: "x", sources: [{ id: "pornhub", url: "https://example.com/" }] }), "источник «pornhub» помощнику не известен", "неизвестный id");
   eq(err({ sid: "a", q: "x", sources: [{ id: "yandex", url: "not a url" }] }), "yandex: адрес не разбирается", "мусор вместо адреса");
   eq(err({ sid: "a", q: "x", sources: [{ id: "yandex", url: "ftp://yandex.ru/" }] }), "yandex: адрес не http(s)", "ftp");
@@ -336,10 +359,11 @@ console.log("таблица источников");
   ok(H.SOURCE_IDS.every((id) => H.SOURCE_NAMES[id]), "у каждого источника есть имя для журнала");
   const bad = H.SOURCE_IDS.filter((id) => !FS.buildEngineUrl(id, "тест") || FB.detectSrcFromHost(new URL(FS.buildEngineUrl(id, "тест")).hostname) !== id);
   ok(bad.length === 0, "адрес каждого источника (core.js) опознаётся таблицей хостов bridge-lib.js как тот же id", bad.join(", "));
-  // shop-N.example — «магазины» из выдачи (страницы товаров кликового
-  // прохода), не источники поиска: их таблица и не должна знать
-  const unknown = FN.HOSTS.filter((h) => !/^shop-\d+\.example$/.test(h) && !H.SOURCE_IDS.includes(FB.detectSrcFromHost(h)));
-  ok(unknown.length === 0, "все хосты поддельной сети — известные помощнику источники (кроме магазинов выдачи)", unknown.join(", "));
+  // shop-N.example — «магазины» из выдачи (страницы товаров для проверки
+  // цен), store-N.store — «настоящие» магазины сети (реестр), web.archive.org —
+  // архив (история цен): это не источники поиска, таблица их и не должна знать
+  const unknown = FN.HOSTS.filter((h) => !/^(shop-\d+\.example|store-\d+\.store|web\.archive\.org)$/.test(h) && !H.SOURCE_IDS.includes(FB.detectSrcFromHost(h)));
+  ok(unknown.length === 0, "все хосты поддельной сети — известные помощнику источники (кроме магазинов выдачи, магазинов сети и архива)", unknown.join(", "));
 })();
 
 console.log("свой Chrome: платформы и адреса");
@@ -515,7 +539,10 @@ async function browserTests(){
   const net = await FN.startFakeNet();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-test-"));
   const extra = String(process.env.FS_BROWSER_ARGS || "").split("|").map((s) => s.trim()).filter(Boolean);
-  const h = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: dataDir, pause: 0, browserArgs: net.browserArgs.concat(extra) });
+  // архив для истории цен — поддельный (тот же сервер, по HTTP): настоящий
+  // Internet Archive из тестовой сети недоступен
+  const h = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: dataDir, pause: 0,
+                             archiveBase: "http://127.0.0.1:" + net.httpPort, browserArgs: net.browserArgs.concat(extra) });
   await h.start();
   const hits = (from) => net.hits.filter((x) => x.q === Q && x.at >= (from || 0)).map((x) => x.host);
   const slowHit = (t0) => net.hits.some((x) => x.q === Q && x.host === "yandex.ru" && x.path.indexOf("fsslow") >= 0 && x.at >= t0);
@@ -655,9 +682,9 @@ async function browserTests(){
         await j7.done_promise;
         eq(j7.done, 1, "поиск своим Chrome после переключений работает");
 
-        // кликовый проход в своём Chrome: по ссылкам выдачи открыты страницы
-        // товаров, цены взяты со страниц (JSON-LD «магазинов»)
-        ok(j7.products > 0, "свой Chrome: кликовый проход принёс цены (" + j7.products + " шт.)",
+        // проверка цен в своём Chrome: в фоновых вкладках открыты страницы
+        // товаров по ссылкам выдачи, цены взяты со страниц (JSON-LD «магазинов»)
+        ok(j7.products > 0, "свой Chrome: проверка цен принесла цены (" + j7.products + " шт.)",
            json(j7.results.filter((r) => r.state === "product").slice(0, 2)));
 
         // антибот в своём Chrome: вкладка показывается человеку, поиск ждёт
@@ -670,7 +697,7 @@ async function browserTests(){
         ok(kinds.indexOf("verify") >= 0, "капча: событие «пройдите проверку» ушло странице (вкладка открыта)", json(kinds));
         ok(jv.results.some((r) => r.state === "ok" && r.note === "после вашей проверки"),
            "после проверки выдача подхвачена — поиск продолжился сам", json(kinds));
-        ok(jv.products > 0, "кликовый проход после проверки принёс цены (" + jv.products + " шт.)");
+        ok(jv.products > 0, "проверка цен после проверки принесла цены (" + jv.products + " шт.)");
         const vh = he.ping();
         ok(vh.engines && vh.engines.yandex && vh.engines.yandex.block >= 1,
            "статистика: капча Яндекса посчитана (block ≥ 1)", json(vh.engines.yandex));
@@ -761,15 +788,19 @@ async function browserTests(){
     const total = Date.now() - t0;
     eq(Array.from(new Set(hits(t0))), ["yandex.ru", "www.ozon.ru", "www.google.com", "www.bing.com", "lite.duckduckgo.com"], "источники обойдены по одному, по порядку плана (без дублей возвратов с товаров)")
     eq(job1.results.filter((x) => x.state !== "product").map((x) => x.id), ["yandex", "ozon", "google", "bing", "ddg"], "отчёты пришли по порядку источников");
-    // кликовый проход: по ссылкам выдачи открыты страницы товаров, цены взяты
-    // со страниц (JSON-LD «магазинов»), товары — отдельными отчётами product
+    // проверка цен: по ссылкам выдачи в фоновых вкладках открыты страницы
+    // товаров, цены взяты со страниц (JSON-LD «магазинов»), товары — отдельными
+    // отчётами product (3.12: без возвратов на выдачу, вкладки закрываются)
     const prods = job1.results.filter((x) => x.state === "product");
     ok(job1.products === prods.length && prods.length > 0,
-       "кликовый проход: цены со страниц товаров — " + job1.products + " (json(" + prods.length + "))",
+       "проверка цен: цены со страниц товаров — " + job1.products + " (json(" + prods.length + "))",
        json(prods.slice(0, 2)));
-    ok(prods.every((p) => p.price > 0 && p.currency === "RUB" && /shop-\d+\.example\/item\//.test(p.url) && p.via === "jsonld"),
-       "товары: цена и валюта из JSON-LD страницы, адрес — «магазин» из выдачи", json(prods[0]));
-    ok(net.hits.some((x) => /shop-\d+\.example/.test(x.host)), "страницы товаров открывались (клики по выдаче)");
+    ok(prods.every((p) => p.price > 0 && p.currency === "RUB" && p.via === "jsonld" && p.of && p.ms > 0 &&
+                   /shop-\d+\.example\/item\/|www\.ozon\.ru\/product\//.test(p.url)),
+       "товары: цена и валюта из JSON-LD страницы, адрес — «магазин» из выдачи или страница товара площадки", json(prods[0]));
+    ok(prods.some((p) => /shop-\d+\.example\/item\//.test(p.url)) && prods.some((p) => /www\.ozon\.ru\/product\//.test(p.url)),
+       "проверка цен идёт и по ссылкам выдачи, и по карточкам площадки (Ozon)", json(prods.map((p) => p.url).slice(0, 8)));
+    ok(net.hits.some((x) => /shop-\d+\.example/.test(x.host)), "страницы товаров открывались (фоновые вкладки проверки)");
     const R = {};
     job1.results.forEach((x) => { if (x.state !== "product") R[x.id] = x; });
     eq([R.yandex.state, R.yandex.items, !!(R.yandex.payload.ai && R.yandex.payload.ai.text)], ["ok", 4, true], "Яндекс: 4 результата и ИИ-ответ");
@@ -824,7 +855,7 @@ async function browserTests(){
     await pj.done_promise;
     const ph = Array.from(new Map(net.hits
       .filter((x) => x.q === Q && x.at >= t0 && (x.host === "www.google.com" || x.host === "www.bing.com"))
-      .map((x) => [x.host, x])).values());   // первый заход каждого источника: кликовый проход возвращается на выдачу
+      .map((x) => [x.host, x])).values());   // первый заход каждого источника: проверка цен идёт фоновыми вкладками
     h.opts.pause = 0;
     ok(ph.length === 2 && ph[1].at - ph[0].at >= 400, "между источниками — пауза (≥ 400 мс при pause 400)", "заходов " + ph.length + ", интервал " + (ph.length > 1 ? ph[1].at - ph[0].at : -1) + " мс");
 
@@ -848,7 +879,7 @@ async function browserTests(){
     await Promise.all([ja.done_promise, jb.done_promise]);
     ok(ja.cancelled === true && ja.why === "заменён новым поиском", "новый поиск отменяет предыдущий", json([ja.cancelled, ja.why]));
     ok(ja.results.length === 2 && ja.results.every((x) => x.state === "err"), "источники заменённого поиска отмечены ошибкой", json(ja.results.map((x) => x.error)));
-    const jbSrc = jb.results.filter((r) => r.state !== "product");   // цены кликового прохода — не источники
+    const jbSrc = jb.results.filter((r) => r.state !== "product");   // цены проверки — не источники
     eq([jbSrc.length, jbSrc[0].state, jbSrc[0].items], [1, "ok", 2], "новый поиск дошёл до конца");
     ok(h.current === jb, "текущий поиск — новый");
 
@@ -873,6 +904,103 @@ async function browserTests(){
     eq([kj2.results[0].state, kj2.results[0].items], ["ok", 3], "следующий поиск запускает браузер заново и проходит");
     eq(Array.from(h.jobs.keys()), ["replaceB", "neterr", "killed", "afterkill"], "помощник помнит только последние 4 поиска");
     eq((await req(h.port, "GET", "/job/job1", { origin: H.SITE_ORIGIN })).status, 404, "первый поиск уже забыт");
+
+    // ---- 3.12: глубина обхода, реестр магазинов, история цен ----
+    console.log("глубина обхода, реестр магазинов, история цен");
+    // вторая страница выдачи: на первой достаточно результатов (≥ 8) —
+    // помощник идёт на вторую; товары там другие (номера больше на 10)
+    t0 = Date.now();
+    const deep = run("deep", [Object.assign(src("yandex", "&fsn=12"), { page2: src("yandex", "&fsn=12&fspage=2").url })]);
+    await deep.done_promise;
+    ok(net.hits.some((x) => x.at >= t0 && x.host === "yandex.ru" && /fspage=2/.test(x.path)),
+       "вторая страница выдачи: помощник зашёл на неё — на первой было 12 результатов",
+       json(net.hits.filter((x) => x.at >= t0 && x.host === "yandex.ru").map((x) => x.path)));
+    eq(deep.results.filter((x) => x.state === "ok").map((x) => [x.id, x.page]), [["yandex", 1], ["yandex", 2]], "отчёты по страницам выдачи: 1 и 2");
+    ok(deep.results.some((x) => x.state === "product" && /shop-\d+\.example\/item\/1\d\?/.test(x.of)),
+       "со второй страницы взяты цены страниц её товаров", json(deep.results.filter((x) => x.state === "product").map((x) => x.of)));
+    // на первой странице мало результатов — вторая не открывается
+    t0 = Date.now();
+    const shallow = run("shallow", [Object.assign(src("yandex", "&fsn=4"), { page2: src("yandex", "&fsn=4&fspage=2").url })]);
+    await shallow.done_promise;
+    ok(!net.hits.some((x) => x.at >= t0 && x.host === "yandex.ru" && /fspage=2/.test(x.path)),
+       "на первой странице меньше 8 результатов — вторая не открывается");
+
+    // витрина листается: вторая порция карточек появляется после прокрутки
+    const lazy = run("lazy", [src("ozon", "&fsn=4&fslazy=1")]);
+    await lazy.done_promise;
+    eq([lazy.results[0].state, lazy.results[0].items], ["ok", 8], "Ozon: лента доскроллена — 8 карточек вместо 4",
+       json([lazy.results[0].state, lazy.results[0].items, lazy.results[0].error]));
+
+    // реестр магазинов: на страницах товаров, куда ведёт выдача, найдена форма
+    // поиска — магазины внесены в реестр; магазин из реестра обходится напрямую
+    const learn = run("learn", [src("yandex", "&fsshop=1&fsn=4")]);
+    await learn.done_promise;
+    const reg = (await req(h.port, "GET", "/registry", { origin: H.SITE_ORIGIN })).json;
+    const learned = reg.stores.filter((s) => /^store-\d\.store$/.test(s.host));
+    eq(learned.map((s) => s.host + " " + s.search).sort(),
+       ["store-1.store https://store-1.store/search?q={q}", "store-2.store https://store-2.store/search?q={q}", "store-3.store https://store-3.store/search?q={q}"],
+       "реестр: магазины со страниц товаров внесены, адрес поиска — из их формы", json(reg.stores.map((s) => [s.host, s.search])));
+    ok(learned.length === 3 && learned.every((s) => s.kind === "online" && s.src === "search" && s.cats.length >= 1),
+       "реестр: у магазина есть вид, источник находки и категория по запросу", json(learned[0]));
+    ok(fs.existsSync(path.join(dataDir, "registry.json")), "реестр — файл в папке данных");
+    eq([h.ping().registry.total, h.ping().registry.discovered, h.ping().registry.region],
+       [reg.stores.length, learned.length, ""], "/ping: сводка реестра");
+
+    const sj = run("shop", [{ id: "shop", host: "store-1.store", name: "Магазин 1", url: "https://store-1.store/search?q=" + encodeURIComponent(Q) }]);
+    await sj.done_promise;
+    const S = sj.results[0];
+    ok(S.state === "ok" && S.id === "shop" && S.host === "store-1.store" && S.name === "Магазин 1" && S.items === 5 &&
+       S.payload.items.every((it) => it.price > 0 && /^https:\/\/store-1\.store\/item\/\d+/.test(it.url)),
+       "магазин из реестра: витрина разобрана — 5 карточек с ценами", json([S.state, S.items, S.error, S.payload && S.payload.items && S.payload.items[0]]));
+    ok(sj.results.some((r) => r.state === "product" && /store-1\.store\/item\/2[1-5]/.test(r.url) && r.price > 0 && r.currency === "RUB"),
+       "магазин: цены сверены со страниц товаров магазина", json(sj.results.map((r) => [r.state, r.url, r.price])));
+    eq([sj.done, sj.failed], [1, 0], "магазин: один отчёт, без ошибок");
+
+    // история цен: цены со страниц товаров копятся (prices.json); снимки той же
+    // страницы за прошлые месяцы — из архива (здесь — поддельного)
+    const histOf = (u) => req(h.port, "GET", "/history?url=" + encodeURIComponent(u), { origin: H.SITE_ORIGIN });
+    const hv0 = (await histOf("https://store-1.store/item/21?utm_source=x#top")).json;
+    ok(hv0.key === "store-1.store/item/21" && hv0.local.length >= 1 && hv0.local.every((p) => p.price > 0 && p.ts > 0),
+       "история цен: цены товара найдены по адресу без меток", json(hv0));
+    eq(hv0.archiveState, "pending", "история цен: архив спрашивается в фоне");
+    let hv1 = null;
+    for (let i = 0; i < 60 && !hv1; i++){          // архив готовится в фоне — переспрашиваем, как страница
+      const r = (await histOf("https://store-1.store/item/21")).json;
+      if (r.archiveState === "ready") hv1 = r; else await sleep(500);
+    }
+    ok(hv1 && hv1.archive.length === 3 && hv1.archive[0].price === 13000 && hv1.archive[2].price === 15000 && hv1.archive[0].ts < hv1.archive[2].ts,
+       "история цен: три снимка из архива — по месяцам, от старых к новым", json(hv1 && hv1.archive));
+    ok(net.hits.some((x) => x.host === "web.archive.org" && /^\/cdx\/search\/cdx\?/.test(x.path)), "архив: список снимков страницы запрошен");
+    ok(fs.existsSync(path.join(dataDir, "prices.json")) && fs.existsSync(path.join(dataDir, "archive.json")), "история цен — файлы в папке данных");
+    const hbad = (await histOf("javascript:alert(1)")).json;
+    ok(hbad.key === "" && /не разбирается/.test(hbad.error), "история цен: негодный адрес — честная ошибка", json(hbad));
+
+    // обновление реестра при запуске: по последней теме поисков помощник
+    // спрашивает поисковики, кто продаёт, и заносит новые магазины (форма
+    // поиска найдена на главной); свежий реестр повторно не обходится
+    const rfDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-reg-"));
+    const hr = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: rfDir, pause: 0, registryRefresh: true,
+                                archiveBase: "http://127.0.0.1:" + net.httpPort, browserArgs: net.browserArgs.concat(extra) });
+    await hr.start();
+    try {
+      fs.writeFileSync(path.join(rfDir, "history.json"), JSON.stringify({ q: [{ ts: Date.now(), text: "купить горный велосипед" }], eng: {} }));
+      t0 = Date.now();
+      await hr.refreshRegistry();
+      const rr = hr.ping().registry;
+      eq([rr.total, rr.discovered, rr.refreshing, rr.refreshedAt > 0], [6, 3, false, true],
+         "обновление реестра при запуске: 3 встроенных магазина + 3 из выдачи", json(rr));
+      const serp = net.hits.filter((x) => x.at >= t0 && (x.host === "yandex.ru" || x.host === "www.bing.com") && x.path !== "/favicon.ico");
+      ok(serp.length === 2 && serp.every((x) => /купить/.test(decodeURIComponent(x.path))),
+         "обновление реестра: поисковики спрошены с запросом «… купить»", json(serp.map((x) => x.path)));
+      ok(["store-1.store", "store-2.store", "store-3.store"].every((sh) => net.hits.some((x) => x.at >= t0 && x.host === sh && x.path === "/")),
+         "обновление реестра: главные новых магазинов открыты — на них найдена форма поиска");
+      const tAgain = Date.now();
+      await hr.refreshRegistry();
+      ok(!net.hits.some((x) => x.at >= tAgain && (x.host === "yandex.ru" || x.host === "www.bing.com")), "реестр свежий — повторного обхода нет");
+    } finally {
+      await hr.stop();
+      fs.rmSync(rfDir, { recursive: true, force: true });
+    }
 
     // ---- окно --app своего Chrome на настоящем экране (Xvfb) ----
     // Вся сессия в одном процессе: окно --app открывает сам помощник, сердце

@@ -50,7 +50,7 @@ async function until(fn, ms, step){
 
 // ---- поддельный помощник: страница + API на одном адресе --------------------------
 const UI = ["index.html", "app.js", "bridge-lib.js", "filter-core.js", "core.js",
-            "planner.js", "shuttle.js", "channels.js", "version.json"];
+            "registry.js", "planner.js", "shuttle.js", "channels.js", "version.json"];
 const seen = { search: null, shutdown: 0, uiPings: 0, pings: 0, browser: null, logGets: 0, logPosts: [] };
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "version.json"), "utf8")).version;
 // настоящая картинка 120x120 (валидный JPEG, серый) — карточка должна показать

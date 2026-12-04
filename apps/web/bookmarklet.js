@@ -92,19 +92,26 @@ function decodeBingCk(href){
 // ----------------------------------------------------------------------------
 // Google: вёрстка меняется — /url?q=; блоки с <h3>; «блоки-якоря» с
 // [role="heading"]; сниппет (и цены) — внутри якоря и после него
+// Google: ссылки результатов бывают прямыми, редиректными /url?q=<адрес> и —
+// реклама, товары и часть локалей — /url?esrc=…&url=<адрес целиком в %XX>.
+// Разворачиваем все три вида; относительный «/url?…» тоже (для атрибута href)
+function unwrapGoogle(u){
+  var s = String(u);
+  var m = /^https?:\/\/(www\.)?google\.[a-z.]+\/url\?[^\s"']*[?&]q=(https?[^&"']+)/i.exec(s);
+  if (m){ try { return decodeURIComponent(m[1]); } catch(e){ return m[1]; } }
+  m = /^(?:https?:\/\/(?:www\.)?google\.[a-z.]+)?\/url\?[^\s"']*[?&]url=(https?[^&"']+)/i.exec(s);
+  if (m){ try { return decodeURIComponent(m[1]); } catch(e){ return m[1]; } }
+  return s;
+}
 function parseGoogle(html, doc){
   var out = [], seen = {};
   var skip = /(^|\.)(google\.[a-z.]+|gstatic\.com|youtube\.com|blogger\.com|googleads|consent\.google|accounts\.google|support\.google|policies\.google)$/i;
-  function unwrapGoogle(u){
-    var m = /^https?:\/\/(www\.)?google\.[a-z.]+\/url\?[^\s"']*[?&]q=(https?[^&"']+)/i.exec(String(u));
-    if (!m) return u;
-    try { return decodeURIComponent(m[2]); } catch(e){ return m[2]; }
-  }
   function push(url, title, snippet){
     var u = unwrapGoogle(decodeEntities(String(url || "")));
+    if (u.indexOf("//") === 0) u = "https:" + u;   // протокол-относительная ссылка
     var t = decodeEntities(stripTags(String(title || ""))).replace(/[\s\u00a0\u202f]+/g, " ").trim();
     if (!u || !t || seen[u]) return;
-    if (skip.test(hostOf(u))) return;
+    if (!/^https?:\/\//i.test(u) || skip.test(hostOf(u))) return;
     seen[u] = 1;
     out.push({ title: t, url: u, snippet: String(snippet || "").slice(0, 220) });
   }
@@ -122,6 +129,9 @@ function parseGoogle(html, doc){
   var re = /<a[^>]*href="\/url\?q=(https?:\/\/[^&"]+)[^"]*"[^>]*>([\s\S]*?)<\/a>/g, m;
   // страница бывает смесью видов — собираем все (дедуп: seen)
   while ((m = re.exec(html))) push(m[1], headingIn(m[2]) || m[2], snippetAfter(html, m.index + m[0].length));
+  // реклама и товары: /url?…&url=https%3A%2F%2F… (адрес закодирован целиком)
+  re = /<a[^>]*href="\/url\?[^"]*[?&]url=(https?[^&"]+)[^"]*"[^>]*>([\s\S]*?)<\/a>/g;
+  while ((m = re.exec(html))) push("/url?url=" + m[1], headingIn(m[2]) || m[2], snippetAfter(html, m.index + m[0].length));
   // описание и цена живут ВНУТРЬ якоря-блока и после него
   re = /<a[^>]*href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
   while ((m = re.exec(html))){
@@ -129,7 +139,7 @@ function parseGoogle(html, doc){
     if (t) push(m[1], t, stripTags(m[2]) + " " + snippetAfter(html, m.index + m[0].length));
   }
   if (out.length || !doc) return out;
-  Array.prototype.forEach.call(doc.querySelectorAll('a[href^="/url?q="], a[href^="http"]'), function(a){
+  Array.prototype.forEach.call(doc.querySelectorAll('a[href^="/url?q="], a[href^="/url?"], a[href^="http"]'), function(a){
     var h = a.querySelector("h3, h4, [role='heading']");
     var title = h ? h.textContent.trim() : (a.textContent || "").trim().slice(0, 140);
     if (!title) return;
@@ -138,7 +148,21 @@ function parseGoogle(html, doc){
       var block = a.closest("[data-hveid]") || a.parentElement;
       snippet = ((block ? block.textContent : a.textContent) || "").replace(/[\s\u00a0\u202f]+/g, " ").trim().slice(0, 220);
     } catch(e){}
-    push(a.href, title, snippet);
+    push(a.getAttribute("href") || a.href, title, snippet);
+  });
+  // новый вид: заголовок <h3> лежит вне якоря, а ссылка результата — ближайший
+  // якорь вокруг заголовка (или внутри него)
+  if (!out.length) Array.prototype.forEach.call(doc.querySelectorAll("h3"), function(h){
+    var title = (h.textContent || "").trim();
+    if (!title || title.length > 300) return;
+    var a = h.closest("a[href]") || (h.parentElement && h.parentElement.closest("a[href]"));
+    if (!a) return;
+    var snippet = "";
+    try {
+      var block = h.closest("[data-hveid]") || h.parentElement;
+      snippet = ((block ? block.textContent : "") || "").replace(/[\s\u00a0\u202f]+/g, " ").trim().slice(0, 220);
+    } catch(e){}
+    push(a.getAttribute("href") || a.href, title, snippet);
   });
   return out;
 }
@@ -257,11 +281,11 @@ function parseBySrc(src, html, doc){
   if (src === "marginalia") return parseGeneric(html, "marginalia-search.com");
   // маркетплейсы: парсеры (JSON-LD Ozon, JSON-блоб Ali, data-marker Avito)
   // живут в core.js — юзерскрипт подключает его рядом через @require
+  var items = [];
   if (src === "ozon" || src === "avito" || src === "ali"){
     var FS = (typeof root !== "undefined" && root.FSCore) ||
              (typeof window !== "undefined" && window.FSCore) || null;
-    if (FS && typeof FS.parseBySource === "function") return FS.parseBySource(src, html);
-    return [];
+    if (FS && typeof FS.parseBySource === "function") items = FS.parseBySource(src, html);
   }
   // новые площадки (3.11): парсера вёрстки НЕТ намеренно — вёрстка меняется;
   // страница поиска отдаёт ссылки generic-парсером, а цену с карточки товара
@@ -271,8 +295,186 @@ function parseBySrc(src, html, doc){
     dns: "dns-shop.ru", mvideo: "mvideo.ru", megamarket: "megamarket.ru",
     ebay: "ebay.com", amazon: "amazon.com"
   };
-  if (GENERIC_HOST[src]) return parseGeneric(html, GENERIC_HOST[src]);
-  return [];
+  if (GENERIC_HOST[src]) items = parseGeneric(html, GENERIC_HOST[src]);
+  // на живой странице площадки карточки ищем по цене и ссылке (parseShop):
+  // вёрстку не разбираем, поэтому способ один для всех площадок
+  if (MARKET_IDS[src] && doc && doc.querySelectorAll)
+    items = mergeShopItems(items, parseShop(doc));
+  return items;
+}
+
+// ----------------------------------------------------------------------------
+// страница поиска магазина без своего парсера (площадки из списка источников
+// и магазины из реестра). Классов вёрстки не знаем: карточку ищем по ЦЕНЕ —
+// узел с текстом «1 234 ₽» — и ссылке на товар в общем с ценой предке.
+// Первым берём JSON-LD со списком товаров (ItemList), где он есть
+// ----------------------------------------------------------------------------
+var SHOP_PRICE_RE = /^(\d{1,3}(?:[\s\u00a0]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)\s*(₽|руб(?:\.|лей|ля|лях)?|р\.?|[$€₸₴]|у\.е\.?)$/i;
+var SHOP_SECTION_RE = /^\/(?:search|cart|checkout|login|registration|account|wishlist|compare|blog|news|articles?|info|pages?|about|contacts?|delivery|brands?|stores?|category|categories|reviews?)(?:\/|$)/i;
+function parseShop(doc, base){
+  var out = [], seen = {};
+  if (!doc || !doc.querySelectorAll) return out;
+  base = base || (doc.location && doc.location.href) || "";
+  var selfPath = "";
+  try { selfPath = new URL(base).pathname.replace(/\/+$/, ""); } catch(e){}
+  function abs(u){
+    u = String(u || "").trim();
+    if (!u || /^(javascript:|mailto:|tel:|#)/i.test(u)) return "";
+    try {
+      var x = new URL(u, base);
+      return /^https?:$/.test(x.protocol) ? x.href.split("#")[0] : "";
+    } catch(e){ return ""; }
+  }
+  // товарная ссылка: внешняя или той же страницы; не раздел каталога и не
+  // служебная страница (адрес с длинным числом товаром может быть и внутри
+  // раздела: /catalog/123456/…) и не тот же адрес, что у страницы поиска
+  function productUrl(u){
+    if (!u || seen[u]) return "";
+    var host = String(hostOf(u) || "").replace(/^www\./, "");
+    if (!host || JUNK_HOST.test(host)) return "";
+    var path = "";
+    try { path = new URL(u).pathname; } catch(e){ return ""; }
+    if (!path || path === "/" || path === selfPath) return "";
+    if (SHOP_SECTION_RE.test(path) && !/\d{3,}/.test(path)) return "";
+    return u;
+  }
+  function anchorTitle(a){
+    var t = String(a.getAttribute("aria-label") || a.getAttribute("title") || "").replace(/\s+/g, " ").trim();
+    if (t.length < 15){
+      try {
+        var img = a.querySelector ? a.querySelector("img[alt]") : null;
+        if (img && t.length < 15) t = String(img.getAttribute("alt") || "").replace(/\s+/g, " ").trim();
+      } catch(e){}
+    }
+    if (t.length < 15) t = String(a.textContent || "").replace(/\s+/g, " ").trim();
+    // подпись карточки часто содержит и цену: «Смартфон … 1 234 ₽» — отрезаем
+    return t.replace(/\s+\d[\d\s\u00a0.,]*(?:₽|руб\.?|\$|€|₸|₴).{0,80}$/, "").trim();
+  }
+  function currency(v){
+    if (/₽|руб|р\.?$/i.test(v)) return "RUB";
+    if (/\$|у\.е/i.test(v)) return "USD";
+    if (/€/.test(v)) return "EUR";
+    if (/₸/.test(v)) return "KZT";
+    if (/₴/.test(v)) return "UAH";
+    return null;
+  }
+  // 1) JSON-LD: список товаров (ItemList / @graph / Product) — имя, адрес, цена
+  try {
+    var scripts = doc.querySelectorAll('script[type="application/ld+json"]');
+    for (var i = 0; i < scripts.length && out.length < 40; i++){
+      var data = null;
+      try { data = JSON.parse(scripts[i].textContent); } catch(e){ continue; }
+      var nodes = [].concat(data || []);
+      if (data && data["@graph"]) nodes = nodes.concat(data["@graph"]);
+      var list = [];
+      nodes.forEach(function(n){
+        if (!n) return;
+        if (String(n["@type"] || "").toLowerCase().indexOf("product") >= 0) list.push(n);
+        if (n.itemListElement) [].concat(n.itemListElement).forEach(function(e){
+          if (e && e.item) list.push(e.item);
+          if (e && e.url) list.push(e);
+        });
+      });
+      list.forEach(function(n){
+        var name = String(n.name || "").replace(/\s+/g, " ").trim();
+        var u = productUrl(abs(n.url || (n.offers && n.offers.url) || ""));
+        var offers = [].concat(n.offers || []), price = null, cur = null;
+        for (var k = 0; k < offers.length && price == null; k++){
+          var o = offers[k];
+          if (!o) continue;
+          var pv = parseFloat(o.price != null ? o.price : o.lowPrice);
+          if (isFinite(pv) && pv > 0){ price = pv; cur = String(o.priceCurrency || "").toUpperCase() || null; }
+        }
+        if (!name || !u) return;
+        seen[u] = 1;
+        out.push({ title: name.slice(0, 300), url: u, snippet: "", price: price, currency: cur,
+                   priceVia: price != null ? "shop" : null,
+                   img: /^https?:/i.test(String(n.image || "")) ? String(n.image).slice(0, 500) : "" });
+      });
+    }
+  } catch(e){}
+  // 2) цена в тексте → карточка: узел цены и ссылка на товар в общем предке
+  var body = doc.body || doc, walker = null, prices = [];
+  try { walker = doc.createTreeWalker(body, 4); } catch(e){}   // 4 = SHOW_TEXT
+  if (!walker) return out;
+  var cs = (doc.defaultView && typeof doc.defaultView.getComputedStyle === "function")
+    ? function(el){ try { return doc.defaultView.getComputedStyle(el); } catch(e){ return null; } } : null;
+  var node;
+  while ((node = walker.nextNode()) && prices.length < 400){
+    var v = String(node.nodeValue || "").replace(/[\s\u00a0\u202f]+/g, " ").trim();
+    if (v.length < 3 || v.length > 24 || !SHOP_PRICE_RE.test(v)) continue;
+    // зачёркнутая старая цена не считается: <s>/<del>/<strike> или line-through
+    var struck = false, up = node.parentElement;
+    for (var n2 = 0; up && n2 < 3 && !struck; up = up.parentElement, n2++){
+      if (/^(S|DEL|STRIKE)$/.test(up.tagName)) struck = true;
+      else if (cs){ var td = cs(up); if (td && /line-through/.test(td.textDecorationLine || td.textDecoration || "")) struck = true; }
+    }
+    if (!struck) prices.push(node);
+  }
+  prices.forEach(function(pn){
+    if (out.length >= 40) return;
+    var el = pn.parentElement, hit = null, box = null;
+    for (var depth = 0; el && el !== body && depth < 8 && !hit; depth++, el = el.parentElement){
+      var anchors = el.querySelectorAll ? el.querySelectorAll("a[href]") : [], best = null, before = null;
+      for (var a = 0; a < anchors.length && a < 60; a++){
+        var one = anchors[a], u2 = productUrl(abs(one.getAttribute("href") || ""));
+        if (!u2) continue;
+        var t2 = { a: one, u: u2, t: anchorTitle(one) };
+        // предок шире карточки (весь список): цена относится к ближайшему
+        // товару ПЕРЕД ней — иначе карточки перепутаются
+        var precedes = false;
+        try { precedes = !!(one.compareDocumentPosition(pn) & 4); } catch(e){}   // 4 = FOLLOWING
+        if (precedes) before = t2;
+        if (!best || t2.t.length > best.t.length) best = t2;
+      }
+      if (best){
+        var wide = String(el.textContent || "").length > 1500 && anchors.length > 8;
+        hit = wide && before ? before : best;
+        box = el;
+      }
+    }
+    if (!hit) return;
+    var url = productUrl(hit.u);
+    if (!url) return;
+    seen[url] = 1;
+    var title = hit.t;
+    if (title.length < 15){
+      // у ссылки короткий текст («Подробнее») — название ищем рядом с ценой
+      var texts = box && box.querySelectorAll ? box.querySelectorAll("h1,h2,h3,h4,h5,span,div,p") : [];
+      for (var x = 0; x < texts.length && x < 40; x++){
+        var s = String(texts[x].textContent || "").replace(/\s+/g, " ").trim();
+        if (s.length > title.length && s.length >= 15 && s.length <= 200 && !SHOP_PRICE_RE.test(s)) title = s;
+      }
+    }
+    var img = "";
+    try {
+      var im = hit.a.querySelector ? hit.a.querySelector("img") : null;
+      if (!im && box && box.querySelector) im = box.querySelector("img");
+      if (im){
+        img = im.getAttribute("data-src") || im.getAttribute("src") || "";
+        if (!img && im.getAttribute("srcset")) img = String(im.getAttribute("srcset")).split(",")[0].split(/\s+/)[0];
+        if (img && !/^https?:/.test(img)) img = abs(img);
+      }
+    } catch(e){}
+    var raw = String(pn.nodeValue || "").replace(/[₽$€₸₴]|руб[а-я]*|р\.?|у\.е\.?/gi, "").replace(/[\s\u00a0\u202f]/g, "").replace(",", ".");
+    var price = parseFloat(raw);
+    out.push({ title: title.slice(0, 300), url: url, snippet: "", price: isFinite(price) && price > 0 ? price : null,
+               currency: currency(String(pn.nodeValue || "")), priceVia: "shop",
+               img: /^https?:\/\//i.test(img) ? img.slice(0, 500) : "" });
+  });
+  return out;
+}
+// соединить карточки двух разборов одной страницы: по адресу, карточка с ценой
+// побеждает карточку без цены
+function mergeShopItems(a, b){
+  var out = a.slice(), idx = {};
+  out.forEach(function(it, i){ if (it.url && idx[it.url] == null) idx[it.url] = i; });
+  (b || []).forEach(function(it){
+    if (!it || !it.url) return;
+    if (idx[it.url] == null){ idx[it.url] = out.length; out.push(it); return; }
+    if (it.price != null && out[idx[it.url]].price == null) out[idx[it.url]] = it;
+  });
+  return out;
 }
 
 // ----------------------------------------------------------------------------
@@ -376,7 +578,7 @@ function detectSrcFromHost(host){
 // item'ы выдачи получают картинку результата (img) — ec-карточка рисует её
 // слева; потерялась — плейсхолдер с первой буквой.
 function detectQueryFromSearch(search){
-  var KEYS = ["q", "text", "query", "searchtext", "k"];
+  var KEYS = ["q", "text", "query", "searchtext", "k", "search", "searchword", "s", "keyword", "find", "what"];
   try {
     var sp = new URLSearchParams(String(search || ""));
     var hit = null;
@@ -386,6 +588,170 @@ function detectQueryFromSearch(search){
     });
     return hit || "";
   } catch(e){ return ""; }
+}
+// номер страницы выдачи по параметрам адреса (1 — первая). Вторая страница
+// нужна, чтобы отчёты разных страниц одного поисковика не считались дублем
+// (запрос у них одинаковый): Google ?start=10, Яндекс ?p=1, Bing ?first=11,
+// DDG ?s=30, Brave ?offset=1, Mojeek/Marginalia ?page=2
+function detectPage(search){
+  try {
+    var sp = new URLSearchParams(String(search || ""));
+    var num = function(k){ var v = parseInt(sp.get(k) || "0", 10); return isFinite(v) && v > 0 ? v : 0; };
+    if (sp.has("start")) return Math.floor(num("start") / 10) + 1;
+    if (sp.has("p")) return num("p") + 1;
+    if (sp.has("first")) return Math.floor((num("first") - 1) / 10) + 1;
+    if (sp.has("s")) return Math.floor(num("s") / 30) + 1;
+    if (sp.has("offset")) return num("offset") + 1;
+    return sp.has("page") ? num("page") : 1;
+  } catch(e){ return 1; }
+}
+// поправки и подсказки поисковика по запросу: corrected — «Показаны результаты
+// для …», «Исправлено», «Did you mean»; related — «Похожие запросы», «Люди
+// ищут». Из них страница берёт варианты моделей, когда пользователь мог
+// ошибиться в модели или ввести только бренд («iphone»). DOM — когда есть
+// живая страница, regex по html — запасной путь (тесты, вставленный html)
+var CORR_HTML_RE = /(?:показаны результаты (?:для|по запросу)|вместо этого искать|исправлено|showing results for|search instead for|did you mean|including results for)[\s\S]{0,160}?<(?:b|a|strong|em)\b[^>]*>([\s\S]{2,80}?)<\/(?:b|a|strong|em)>/i;
+var CORR_TEXT_RE = /^(?:показаны результаты (?:для|по запросу)|вместо этого искать|исправлено|showing results for|search instead for|did you mean|including results for)\s*:?\s*/i;
+var RELATED_HREF_RE = /href=["']([^"'<>]*(?:\/search\?|\/search\/\?)[^"'<>]*?[?&](?:q|text)=([^&"'<>]+))["']/gi;
+function extractSuggest(src, doc, html, q){
+  var out = { corrected: "", related: [] };
+  var cur = String(q || "").toLowerCase().replace(/\s+/g, " ").trim();
+  var clean = function(s){
+    s = decodeEntities(stripTags(String(s || ""))).replace(/[\s\u00a0\u202f]+/g, " ").trim();
+    return s.length > 80 ? "" : s;
+  };
+  var addRelated = function(s){
+    s = clean(s);
+    if (!s || s.length < 2 || /^site:/i.test(s)) return;
+    var low = s.toLowerCase();
+    if (low === cur || low.replace(/\+/g, " ") === cur) return;
+    if (out.related.indexOf(s) < 0 && out.related.length < 8) out.related.push(s);
+  };
+  function pickCorrection(text, el){
+    if (!text) return "";
+    var m = CORR_TEXT_RE.exec(text);
+    if (!m) return "";
+    var bold = el && el.querySelector ? el.querySelector("b, a, strong, em") : null;
+    var rest = bold && bold !== el ? clean(bold.textContent) : "";
+    if (rest) return rest;
+    var tail = clean(text.slice(m[0].length));
+    return (tail && tail.length <= 60) ? tail : "";
+  }
+  // 1) поправка: ищем элемент с фразой поправки; в нём жирным/ссылкой — сам запрос
+  var anyRe = new RegExp(CORR_TEXT_RE.source.replace(/^\^/, ""), "i");
+  if (doc && doc.querySelectorAll){
+    var nodes = doc.querySelectorAll("p, span, b, a, h2, h3");
+    for (var i = 0; i < nodes.length && !out.corrected; i++){
+      var t = (nodes[i].textContent || "").replace(/\s+/g, " ").trim();
+      var at = t.search(anyRe);
+      if (at < 0 || t.length - at > 160) continue;
+      var c = pickCorrection(t.slice(at), nodes[i]);
+      if (c && c.toLowerCase() !== cur) out.corrected = c;
+    }
+  }
+  if (!out.corrected && html){
+    var cm = CORR_HTML_RE.exec(String(html));
+    if (cm){
+      var cc = clean(cm[1]);
+      if (cc && cc.toLowerCase() !== cur) out.corrected = cc;
+    }
+  }
+  // 2) похожие запросы: ссылки внутреннего поиска страницы с другим текстом запроса
+  var seen = {};
+  if (doc && doc.querySelectorAll){
+    var list = Array.prototype.slice.call(doc.querySelectorAll("a[href*='/search?'], a[href*='/search/?']"), 0, 80);
+    list.forEach(function(a){
+      try {
+        var h = String(a.getAttribute("href") || "");
+        var u = new URL(h, doc.baseURI || doc.location.href);
+        var v = u.searchParams.get("q") || u.searchParams.get("text") || "";
+        if (!v || seen[v]) return;
+        seen[v] = 1;
+        // текст ссылки точнее параметра (в нём — модель без служебных слов)
+        addRelated(clean(a.textContent) || v);
+      } catch(e){}
+    });
+  }
+  if (!out.related.length && html){
+    var h2 = String(html), rm;
+    RELATED_HREF_RE.lastIndex = 0;
+    while ((rm = RELATED_HREF_RE.exec(h2))){
+      try { addRelated(decodeURIComponent(rm[2])); } catch(e){}
+    }
+  }
+  return out;
+}
+// страница без результатов: чем она была (для честной причины в журнале) —
+// заголовок, число ссылок и заголовков, статус главного документа
+function pageDiag(doc){
+  doc = doc || document;
+  var d = { t: "", a: 0, h3: 0, st: 0 };
+  try {
+    d.t = String(doc.title || "").replace(/\s+/g, " ").slice(0, 90);
+    d.a = doc.querySelectorAll("a[href]").length;
+    d.h3 = doc.querySelectorAll("h3").length;
+    var nav = (typeof performance !== "undefined" && performance.getEntriesByType)
+      ? performance.getEntriesByType("navigation") : null;
+    d.st = nav && nav[0] && nav[0].responseStatus ? nav[0].responseStatus : 0;
+  } catch(e){}
+  return d;
+}
+// поисковая форма магазина → шаблон адреса поиска «…?q={q}»: на странице товара
+// находим <form role="search"> (или форму с полем q/query/text…) и запоминаем,
+// как в этом магазине ищут. Так реестр магазинов пополняется адресами поиска
+// магазинов, найденных в выдаче, без разбора их вёрстки
+var SEARCH_INPUT_RE = /^(q|query|text|search|searchtext|s|keyword|keywords|search_query|term|what|find|phrase|name|word|words|str|searchterm|search_string|poisk)$/i;
+function detectSearchForm(doc){
+  doc = doc || document;
+  try {
+    var forms = doc.querySelectorAll("form");
+    for (var i = 0; i < forms.length; i++){
+      var f = forms[i];
+      var role = String(f.getAttribute("role") || "").toLowerCase();
+      var meta = String(f.className || "") + " " + String(f.id || "") + " " +
+                 String(f.getAttribute("action") || "") + " " + String(f.getAttribute("aria-label") || "");
+      var method = String(f.getAttribute("method") || "get").toLowerCase();
+      if (method !== "get") continue;
+      if (role !== "search" && !/search|поиск|find|искать/i.test(meta)) continue;
+      var inputs = f.querySelectorAll("input[name]");
+      var input = null;
+      for (var j = 0; j < inputs.length; j++){
+        var ty = String(inputs[j].getAttribute("type") || "text").toLowerCase();
+        if (SEARCH_INPUT_RE.test(String(inputs[j].getAttribute("name") || "")) &&
+            (ty === "text" || ty === "search" || ty === "")) { input = inputs[j]; break; }
+      }
+      if (!input) continue;
+      var action = String(f.getAttribute("action") || "");
+      var base;
+      try { base = new URL(action || doc.location.href, doc.baseURI || doc.location.href); } catch(e){ continue; }
+      if (!/^https?:$/.test(base.protocol)) continue;
+      // поиск должен оставаться на том же сайте (поддомен — можно)
+      var site = String(doc.location.hostname || "").toLowerCase().replace(/^www\./, "");
+      var target = base.hostname.toLowerCase().replace(/^www\./, "");
+      var root = function(h){ return h.split(".").slice(-2).join("."); };
+      if (site && target !== site && root(target) !== root(site)) continue;
+      return { url: base.origin + base.pathname + "?" + input.getAttribute("name") + "={q}", host: base.host };
+    }
+  } catch(e){}
+  return null;
+}
+// ключ адреса для сверки «цена из выдачи» с «ценой со страницы»: один и тот же
+// товар бывает доступен по адресам, отличающимся только метками отслеживания
+// (utm_*, from, ref…) и косой чертой в конце. loose — только хост + путь
+var TRACK_PARAM_RE = /^(utm_.*|from|ref|referr?er|yclid|gclid|fbclid|dclid|msclkid|igshid|openstat|_openstat|source|sourceid|campaign|content|term|medium|promo|promocode|clickid|_ga.*|_gac.*|_gid|mc_cid|mc_eid|mkt_tok|wprid|wctx|wjesid|share_.*|spm|yyOrigi|sku_id|offerid|advid|adid|ab_.*|sc_.*|pk_.*|hmb_.*|feature|tracking|track|roistat|rgid|ymclid|sa|ved|ei|sei|gs_l|sclient|oq|gs_id|yclid|_r|sb_id|crc|crcd|tpa|src_pav|src_cli|gbraid|wbraid|refloc|adv|crn|clct|tab|art|ads_offset|ads_product_id|ads_uid|ads_cmp|ads_content|ads_query)$/i;
+function urlKey(u, loose){
+  try {
+    var url = new URL(String(u || ""));
+    if (!/^https?:$/.test(url.protocol)) return String(u || "");
+    var host = url.hostname.toLowerCase().replace(/^www\./, "");
+    var path = url.pathname.replace(/\/+$/, "");
+    var keep = [];
+    url.searchParams.forEach(function(v, k){
+      if (!TRACK_PARAM_RE.test(k)) keep.push(k.toLowerCase() + "=" + v);
+    });
+    keep.sort();
+    return host + path + (keep.length && !loose ? "?" + keep.join("&") : "");
+  } catch(e){ return String(u || ""); }
 }
 // «URL → картинка»: <img> в ссылке, её контейнере или соседнем
 function extractImages(doc){
@@ -422,6 +788,12 @@ function collect(){
   var q = detectQueryFromSearch(location.search);
   var html = document.documentElement.outerHTML;
   var items = src ? parseBySrc(src, html, document) : [];
+  // магазин из реестра (страницу поиска открыли с нашим маркером fsx=1): у него
+  // нет своего парсера — карточки по цене и ссылке на товар
+  if (!src && /(^|[?&])fsx=1(&|$)/.test(location.search)){
+    var shop = parseShop(document);
+    if (shop.length){ src = "shop"; items = shop; }
+  }
   if (items.length && document.querySelectorAll("img").length){
     var imgs = extractImages(document);
     items.forEach(function(it){
@@ -434,7 +806,11 @@ function collect(){
     });
   }
   var ai = src ? extractAi(src, html, document) : null;
-  return { src: src, q: q, items: items, ai: ai, html: html };
+  // номер страницы выдачи (вторая страница — не дубль первой) и подсказки
+  // поисковика (поправка запроса, похожие запросы — варианты моделей)
+  var page = detectPage(location.search);
+  var suggest = src ? extractSuggest(src, document, null, q) : null;
+  return { src: src, q: q, page: page, items: items, ai: ai, html: html, suggest: suggest };
 }
 
 // ----------------------------------------------------------------------------
@@ -547,6 +923,8 @@ function anchorRealUrl(a){
   var m;
   if ((m = /[?&](?:q|u)=(https?[^&"']+)/i.exec(h)))
     { try { return decodeURIComponent(m[1]); } catch(e){ return m[1]; } }
+  if ((m = /[?&]url=(https?[^&"']+)/i.exec(h)) && /google\.[a-z.]+\/url\?/i.test(h))
+    { try { return decodeURIComponent(m[1]); } catch(e){ return m[1]; } }
   if ((m = /[?&]uddg=([^&"']+)/i.exec(h))){ try { return decodeURIComponent(m[1]); } catch(e){ return m[1]; } }
   if (/duckduckgo\.com\/l\//i.test(h)) { var d = decodeDdgHref(h); if (d) return d; }
   if (/bing\.com\/(ck|aclick)/i.test(h)) return decodeBingCk(h) || h;
@@ -554,39 +932,50 @@ function anchorRealUrl(a){
   return uy || h;
 }
 
-// какие ссылки выдачи КЛИКНУТЬ за ценами: карточки товаров (без цены в самой
+// какие ссылки выдачи ОТКРЫТЬ за ценами: карточки товаров (без цены в самой
 // выдаче), маркетплейсы в приоритете, разные магазины — чтобы карточка в итоге
-// получила цены нескольких площадок. limit — сколько кликов максимум
+// получила цены нескольких площадок. limit — сколько ссылок максимум.
+// Сначала лучший кандидат каждого магазина, затем вторые и следующие — так при
+// малом лимите собираются разные магазины, а при большом — больше товаров.
+// q — запрос пользователя: ссылки, в названии которых есть его слова, идут
+// раньше (помощник проверяет сначала то, что попадёт в карточки)
 var MARKET_LINK_RE = /(^|\.)(ozon\.ru|wildberries\.ru|market\.yandex\.[a-z.]+|aliexpress\.[a-z.]+|citilink\.ru|dns-shop\.ru|mvideo\.ru|megamarket\.ru|avito\.ru|amazon\.[a-z.]+|ebay\.[a-z.]+|sbermegamarket\.ru)$/i;
-function pickProductTargets(items, doc, limit){
+var QUERY_NOISE_RE = /^(ozon|wildberries|wb|яндекс|маркет|yandex|market|aliexpress|алиэкспресс|ситилинк|citilink|dns|мвидео|mvideo|мегамаркет|megamarket|amazon|амазон|ebay|авито|avito|купить|buy|цена|цены|price|заказать|дешево|дёшево|недорого|доставка|интернет|магазин|магазина|shop|store|отзывы|обзор)$/i;
+function queryTokens(q){
+  var out = {};
+  String(q || "").toLowerCase().replace(/(^|\s)-\S+/g, " ").split(/[^a-zа-яё0-9]+/).forEach(function(w){
+    if (w.length >= 2 && !QUERY_NOISE_RE.test(w)) out[w] = 1;
+  });
+  return out;
+}
+function pickProductTargets(items, doc, limit, q){
   doc = doc || document;
   limit = limit || 2;
-  var out = [];
-  try {
-    var anchors = doc.querySelectorAll("a[href]");
-    // индекс: адрес → якорь (первый в документе = выше в выдаче)
-    var byUrl = {};
-    for (var i = 0; i < anchors.length; i++){
-      var a = anchors[i];
-      var real = String(anchorRealUrl(a)).split("#")[0];
-      if (real && !byUrl[real]) byUrl[real] = a;
+  var qt = queryTokens(q), qn = Object.keys(qt).length;
+  var byHost = {}, hosts = [];
+  (items || []).forEach(function(it, idx){
+    var u = String((it && it.url) || "").split("#")[0];
+    if (!u || !/^https?:/i.test(u)) return;
+    var host = String(hostOf(u) || "").replace(/^www\./, "");
+    if (!host) return;
+    var title = String((it && it.title) || "").toLowerCase();
+    var overlap = 0;
+    if (qn){
+      Object.keys(qt).forEach(function(w){ if (title.indexOf(w) >= 0) overlap++; });
     }
-    // лучший кандидат КАЖДОГО магазина (один клик — один магазин): без цены в
-    // выдаче (её и идём узнавать) — приоритет, маркетплейс — выше, позиция — выше
-    var byHost = {};
-    (items || []).forEach(function(it, idx){
-      var u = String((it && it.url) || "").split("#")[0];
-      if (!u || !byUrl[u]) return;
-      var host = String((byUrl[u].hostname || hostOf(u) || "")).replace(/^www\./, "");
-      if (!host) return;
-      var score = (it.price == null ? 3 : 0) + (MARKET_LINK_RE.test(host) ? 2 : 0) + (idx < 5 ? 1 : 0);
-      if (!byHost[host] || score > byHost[host].score)
-        byHost[host] = { url: u, title: String((it && it.title) || "").slice(0, 200), score: score };
-    });
-    out = Object.keys(byHost).map(function(k){ return byHost[k]; })
-      .sort(function(x, y){ return y.score - x.score; });
-  } catch(e){}
-  return out.slice(0, limit);
+    var score = (it.price == null ? 3 : 0) + (MARKET_LINK_RE.test(host) ? 2 : 0) +
+                (qn ? 2 * overlap / qn : 0) + (idx < 10 ? 1 : 0);
+    if (!byHost[host]){ byHost[host] = []; hosts.push(host); }
+    byHost[host].push({ url: u, title: String((it && it.title) || "").slice(0, 200), score: score, idx: idx });
+  });
+  // раунд = место кандидата внутри своего магазина: 0 — лучший, 1 — следующий
+  var all = [];
+  hosts.forEach(function(h){
+    byHost[h].sort(function(a, b){ return b.score - a.score || a.idx - b.idx; });
+    byHost[h].forEach(function(t, i){ t.round = i; all.push(t); });
+  });
+  all.sort(function(a, b){ return a.round - b.round || b.score - a.score || a.idx - b.idx; });
+  return all.slice(0, limit).map(function(t){ return { url: t.url, title: t.title }; });
 }
 
 // настоящий клик по ссылке выдачи: прокрутка к ссылке (как человек), клик
@@ -637,13 +1026,14 @@ var MARKET_IDS = { ozon: 1, avito: 1, ali: 1, wb: 1, yamarket: 1, citilink: 1,
 function priceOfItem(it, src){
   if (it.price != null && isFinite(it.price))
     return { price: it.price, currency: it.currency || (MARKET_IDS[src] ? "RUB" : null),
-             via: MARKET_IDS[src] ? "market" : null };
+             via: it.priceVia || (MARKET_IDS[src] ? "market" : null) };
   var p = priceFromText(it.title, it.snippet);
   if (p) return { price: p.price, currency: p.currency, via: "snippet" };
   return { price: null, currency: null, via: null };
 }
 function buildPayload(c){
   var p = { fsBridge: 1, v: 2, src: c.src, q: c.q || "", ts: Date.now(),
+            page: c.page || 1,
             host: (typeof location !== "undefined" ? location.host : ""),
             items: (c.items || []).slice(0, 40).map(function(it){
               var pv = priceOfItem(it, c.src);
@@ -655,6 +1045,9 @@ function buildPayload(c){
                        sourceType: MARKET_IDS[c.src] ? "market" : "serp" };
             }),
             ai: c.ai ? { src: c.src, text: String(c.ai.text || "").slice(0, 4000), guess: !!c.ai.guess } : null };
+  if (c.suggest && (c.suggest.corrected || (c.suggest.related || []).length))
+    p.suggest = { corrected: String(c.suggest.corrected || "").slice(0, 80),
+                  related: (c.suggest.related || []).slice(0, 8) };
   if (!p.items.length) p.html = String(c.html || "").slice(0, 1500000);
   return p;
 }
@@ -717,19 +1110,23 @@ function legacyCopy(text){
 function validatePayload(p){
   return !!(p && p.fsBridge === 1 && p.src && isKnownSrc(p.src) && (Array.isArray(p.items) || typeof p.html === "string"));
 }
-// src в payload — id источника: 7 поисковиков или маркетплейс с ценами
+// src в payload — id источника: 7 поисковиков, маркетплейс или «shop» (магазин
+// из реестра: площадку определяет поле host)
 function isKnownSrc(src){
-  return /^(google|yandex|bing|ddg|brave|mojeek|marginalia|ozon|avito|ali|wb|yamarket|citilink|dns|mvideo|megamarket|ebay|amazon)$/.test(String(src));
+  return /^(google|yandex|bing|ddg|brave|mojeek|marginalia|ozon|avito|ali|wb|yamarket|citilink|dns|mvideo|megamarket|ebay|amazon|shop)$/.test(String(src));
 }
 
 var api = {
   decodeEntities: decodeEntities, stripTags: stripTags, eachAnchor: eachAnchor,
   attrGet: attrGet, b64ToUtf8: b64ToUtf8, decodeDdgHref: decodeDdgHref,
-  hostOf: hostOf, unwrapYandex: unwrapYandex, decodeBingCk: decodeBingCk,
+  hostOf: hostOf, unwrapYandex: unwrapYandex, decodeBingCk: decodeBingCk, unwrapGoogle: unwrapGoogle,
   parseGoogle: parseGoogle, parseYandex: parseYandex, parseBingHtml: parseBingHtml,
   parseDdg: parseDdg, parseGeneric: parseGeneric, parseBySrc: parseBySrc,
+  parseShop: parseShop, mergeShopItems: mergeShopItems,
   extractAi: extractAi, aiFromHtmlRegex: aiFromHtmlRegex,
   detectSrcFromHost: detectSrcFromHost, detectQueryFromSearch: detectQueryFromSearch,
+  detectPage: detectPage, extractSuggest: extractSuggest, pageDiag: pageDiag,
+  detectSearchForm: detectSearchForm, urlKey: urlKey,
   collect: collect, buildPayload: buildPayload, legacyCopy: legacyCopy,
   priceFromText: priceFromText, priceOfItem: priceOfItem,
   productCollect: productCollect, anchorRealUrl: anchorRealUrl,
