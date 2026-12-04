@@ -214,6 +214,11 @@ async function startExe(args, setup, env){
                        .concat(net.browserArgs.flatMap((a) => ["--browser-arg", a])).concat(extra));
     try {
       ok(h.ping && h.ping.browser && h.ping.browser.ok === true, "/ping: браузер найден", json(h.ping));
+      // обновление реестра начинается с самого старта: ждём его начала, потом
+      // ищем — так поиск прерывает обновление в известном порядке (на медленной
+      // машине поиск иначе может успеть раньше)
+      ok(!!(await until(async () => (h.out().indexOf("реестр магазинов: обновляю при запуске") > 0) || null, 30000, 200)),
+         "журнал помощника: обновление реестра при запуске", h.out().slice(0, 300));
       // номер версии браузера проверяем после поиска: его сообщает сам браузер
       // при запуске (до запуска он известен не на каждой системе)
       const s = await req(h.port, "POST", "/search", { origin: SITE, type: "application/json",
@@ -239,7 +244,6 @@ async function startExe(args, setup, env){
       ok(!!yandex && /^https:\/\/yandex\.ru\/search\/\?text=/.test(yandex.url), "вкладка была на настоящем адресе источника", yandex && yandex.url);
       ok(!!yandex && yandex.payload.items.length === 3 && /shop-1\.example/.test(yandex.payload.items[0].url), "отчёт собран вшитой библиотекой страницы (FSBridge.collect)", json(yandex && yandex.payload.items[0]));
       ok(h.out().indexOf("браузер для сайтов выглядит как обычный") > 0, "журнал помощника: самопроверка webdriver");
-      ok(h.out().indexOf("реестр магазинов: обновляю при запуске") > 0, "журнал помощника: обновление реестра при запуске", h.out().slice(0, 300));
       ok(h.out().indexOf("помощник you.market " + ver) > 0, "журнал помощника начинается строкой с версией", h.out().slice(0, 300));
       const ex = await h.stop();
       if (process.platform !== "win32") ok(ex.code === 0, "после поиска файл останавливается по SIGTERM с кодом 0", json(ex));

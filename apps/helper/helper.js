@@ -2335,6 +2335,10 @@ function createHelper(opts){
   function refreshRegistry(){
     const R = registryLib();
     if (registryJob || !H.browser || !opts.registryRefresh) return Promise.resolve();
+    // пользовательский поиск главнее: если он уже идёт, обновление не поднимает
+    // свой браузер рядом с его (два Chrome на одном профиле не уживаются) —
+    // попробуем при следующем запуске
+    if (H.current && H.current.running) return Promise.resolve();
     const reg = loadRegistry();
     if (!R.stale(reg)) return Promise.resolve();
     // время отметили сразу: неудачная попытка не повторяется при каждом запуске
@@ -2359,6 +2363,14 @@ function createHelper(opts){
     const pool = [];
     try {
       if (H.warm){ const w = H.warm; H.warm = null; await w; }
+      // за это время мог прийти поиск пользователя: его браузер уже на профиле
+      // или вот-вот будет — обновление уступает и второго Chrome не поднимает
+      // (браузер обновления поиск заберёт себе сам); попробуем при следующем
+      // запуске
+      if (H.current && H.current.running){
+        log("реестр магазинов: идёт поиск пользователя — обновление отложено до следующего запуска", "warn");
+        return;
+      }
       b = H.browser.embedded ? await ensureApp()
         : await launchBrowser({ path: H.browser.path, name: H.browser.name, args: H.opts.browserArgs,
                                 profile: H.profileDir, headless: H.opts.headless !== false, log: log });
