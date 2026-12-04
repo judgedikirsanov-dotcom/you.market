@@ -36,9 +36,9 @@ function ok(cond, name, extra){
   if (cond){ passed++; console.log("  ✓ " + name); }
   else { failed++; console.log("  ✗ " + name + (extra ? " — " + extra : "")); }
 }
-function eq(got, want, name){
+function eq(got, want, name, extra){
   const g = JSON.stringify(got), w = JSON.stringify(want);
-  ok(g === w, name, "получено " + g + ", ожидалось " + w);
+  ok(g === w, name, "получено " + g + ", ожидалось " + w + (extra !== undefined ? "; деталь: " + extra : ""));
 }
 async function until(fn, ms, step){
   const t0 = Date.now();
@@ -227,8 +227,9 @@ async function startExe(args, setup, env){
       const after = await req(h.port, "GET", "/ping");
       ok(!!(after.json && after.json.browser && /^\d+/.test(after.json.browser.version || "")), "/ping называет версию браузера", json(after.json && after.json.browser));
       ok(!!(after.json && after.json.running === false), "после поиска помощник свободен", json(after.json));
-      const srcR = (job && job.results.filter((r) => r.state !== "product")) || [];
-      // кликовый проход (3.11): цены со страниц товаров идут отдельными
+      // кликовый проход (3.11): цены со страниц товаров идут отдельными отчётами
+      // (product и checked — с полем of) — источников они не добавляют
+      const srcR = (job && job.results.filter((r) => !r.of)) || [];
       // отчётами product — источников они не добавляют
       eq(srcR.map((r) => r.id + ":" + r.state), ["yandex:ok", "google:ok"], "оба источника обойдены, по порядку", json(job && job.results.map((r) => r.id + ":" + (r.error || r.state))));
       eq(!!job && job.products > 0, true, "кликовый проход принёс цены со страниц товаров (" + ((job && job.products) || 0) + " шт.)");
@@ -312,7 +313,7 @@ async function startExe(args, setup, env){
         const r = await req(h.port, "GET", "/job/sea-embedded");
         return r.json && r.json.finished ? r.json : null;
       }, 90000, 250);
-      const srcE = (job && job.results.filter((r) => r.state !== "product")) || [];
+      const srcE = (job && job.results.filter((r) => !r.of)) || [];
       eq(srcE.map((r) => r.id + ":" + r.state), ["yandex:ok", "google:ok"],
          "оба источника обойдены фоновыми вкладками сессии своего Chrome", json(job && job.results.map((r) => r.id + ":" + (r.error || r.state))));
       eq(!!job && job.products > 0, true, "и кликовый проход принёс цены (" + ((job && job.products) || 0) + " шт.)");
