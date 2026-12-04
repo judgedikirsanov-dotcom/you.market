@@ -228,6 +228,13 @@ async function serverTests(classes){
     eq(JSON.parse(r.text).results.length, 3, "after=отчёта — три страницы товаров");
     r = await req(port, "GET", "/job/ok1?after=" + job.results[job.results.length - 1].seq, { origin: SITE });
     eq(JSON.parse(r.text).results.length, 0, "after=последнего — новых отчётов нет");
+    // /log (3.12.2): журнал для панели страницы — строки, версия, файла нет
+    r = await req(port, "GET", "/log?lines=150", { origin: SITE });
+    const logj = r.status === 200 ? JSON.parse(r.text) : {};
+    ok(r.status === 200 && Array.isArray(logj.lines) && logj.lines.length > 0 && logj.lines.every((l) => typeof l === "string"),
+      "/log — журнал строками (записи о поиске уже есть)", r.text.slice(0, 160));
+    ok(typeof logj.v === "string" && logj.v.length > 0, "/log: версия помощника строкой");
+    ok(logj.file === null, "/log: файла журнала на Android нет — file: null");
     r = await req(port, "GET", "/job/no-such", { origin: SITE });
     ok(r.status === 404 && /не найден/.test(r.text), "чужой sid — 404 «поиск не найден»");
 
@@ -384,8 +391,10 @@ async function apkTests(sdk){
     const badging = spawnSync(path.join(bt, "aapt2"), ["dump", "badging", apk], { encoding: "utf8" });
     const b = badging.stdout || "";
     ok(/package: name='io\.github\.judgedikirsanovdotcom\.youmarket'/.test(b), "имя пакета");
-    ok(/versionName='3\.12\.1'/.test(b), "versionName = 3.12.1");
-    ok(/versionCode='31201'/.test(b), "versionCode = 31201");
+    const ver = JSON.parse(fs.readFileSync(path.join(ROOT, "version.json"), "utf8")).version;
+    const code = ver.split(".").reduce((a, x) => a * 100 + (+x), 0);   // X*10000 + Y*100 + Z
+    ok(new RegExp("versionName='" + ver.replace(/\./g, "\\.") + "'").test(b), "versionName = " + ver);
+    ok(new RegExp("versionCode='" + code + "'").test(b), "versionCode = " + code);
     // bt35 пишет minSdkVersion:'24', более старые aapt2 — sdkVersion:'24'
     ok(/(sdkVersion|minSdkVersion):'24'/.test(b) && /targetSdkVersion:'34'/.test(b), "минимальный SDK 24, целевой 34");
     for (const p of ["android.permission.INTERNET", "android.permission.FOREGROUND_SERVICE",

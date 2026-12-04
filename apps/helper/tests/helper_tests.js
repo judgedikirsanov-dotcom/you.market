@@ -484,6 +484,9 @@ async function apiTests(){
     const appJs = await req(P, "GET", "/app.js", {});
     ok(appJs.status === 200 && /РЕЖИМ ПРИЛОЖЕНИЯ/.test(appJs.text), "GET /app.js — файл страницы приложения", String(appJs.text).slice(0, 80));
     eq((await req(P, "GET", "/index2.html", {})).status, 404, "неизвестный файл страницы → 404");
+    const inst = await req(P, "GET", "/install.html", {});
+    ok(inst.status === 200 && /Установка Chrome для поиска/.test(inst.text) && /browser\/install/.test(inst.text),
+       "GET /install.html — окно установщика первого запуска", inst.text.slice(0, 120));
     const st = await req(P, "GET", "/status", {});
     ok(st.status === 200 && /локальный помощник работает/.test(st.text) && /http-equiv='refresh' content='5'/.test(st.text), "GET /status — страница со статусом и автообновлением");
     ok(/не найден браузер на Chromium/.test(st.text), "страница честно пишет про браузер", st.text.slice(0, 200));
@@ -1173,6 +1176,56 @@ async function embeddedTests(){
        "своего Chrome для системы нет — платформа null, версии нет");
     let err = null; try { await nowhere.install(); } catch (e){ err = e.message; }
     ok(/своего Chrome нет/.test(err || ""), "установка без поддержки системы — понятная ошибка", err);
+
+    // windows: полный цикл через Chrome for Testing (прямой zip, своя распаковка)
+    const cftSrv = http.createServer(function(req, res){
+      if (req.url === "/cft.json"){
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ channels: { Stable: {
+          version: "158.0.7410.0",
+          downloads: { chrome: [{ platform: "win64", url: "http://127.0.0.1:" + cftSrv.address().port + "/chrome-cft.zip" }] } } } }));
+      } else if (req.url === "/chrome-cft.zip"){
+        fs.createReadStream(path.join(__dirname, "chrome-cft.zip")).pipe(res);
+      } else { res.statusCode = 404; res.end("нет такого файла"); }
+    });
+    await new Promise((r) => cftSrv.listen(0, "127.0.0.1", r));
+    const cftBase = "http://127.0.0.1:" + cftSrv.address().port;
+    const cftLogs = [];
+    const cftEnv = H.createBrowserEnv({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-cft-")),
+                                       os: "win32", arch: "x64", log: (m) => cftLogs.push(m),
+                                       urlBase: cftBase, minBytes: 0, maxBytes: 1024 * 1024 });
+    eq(cftEnv.status().platform, "win64", "окружение win64 — канал Chrome for Testing");
+    const cftPhases = [];
+    let cftProbe = "";
+    const r3 = await cftEnv.install(null, (p) => cftPhases.push(p),
+                                    async (exe) => { cftProbe = exe; return fs.existsSync(exe); });
+    ok(/Google[\\\/]Chrome[\\\/]Application[\\\/]chrome\.exe$/i.test(r3.exe) && fs.existsSync(r3.exe),
+       "Chrome for Testing: zip распакован, браузер на месте", r3.exe);
+    eq(r3.version, "158.0.7410.0", "Chrome for Testing: версия — из описания канала");
+    eq(cftEnv.status().current, "158.0.7410.0", "Chrome for Testing: версия стала текущей");
+    ok(cftPhases.length >= 3 && cftPhases[0] === "download" && cftPhases.indexOf("unpack") > 0 &&
+       cftPhases.indexOf("verify") > cftPhases.indexOf("unpack"),
+       "Chrome for Testing: фазы по порядку", json(cftPhases));
+    ok(/\.unpack-/.test(cftProbe), "Chrome for Testing: приёмка — до атомарного переименования", cftProbe);
+    ok(cftLogs.some((s) => s.indexOf("Chrome for Testing") >= 0 && s.indexOf("прямой zip") >= 0),
+       "Chrome for Testing: журнал называет канал", json(cftLogs.slice(0, 3)));
+    ok(cftLogs.some((s) => s.indexOf("установлен в папку помощника") >= 0), "Chrome for Testing: журнал называет итог");
+    ok(cftLogs.every((s) => s.indexOf("пробую официальный MSI") < 0), "Chrome for Testing: до MSI не дошло — канал сработал");
+    ok(fs.existsSync(path.join(cftEnv.dir, r3.version, "Google", "Chrome", "Application", "locales", "ru.pak")),
+       "Chrome for Testing: подкаталоги zip переехали вместе с браузером");
+    ok(noJunk(cftEnv), "Chrome for Testing: служебных файлов не осталось", json(fs.readdirSync(cftEnv.dir)));
+    // канал недоступен — запасной MSI тоже не вышел: честная ошибка, папка чистая
+    const badLogs = [];
+    const cftBad = H.createBrowserEnv({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-cftbad-")),
+                                        os: "win32", arch: "x64", log: (m) => badLogs.push(m),
+                                        urlBase: "http://127.0.0.1:1", minBytes: 0, maxBytes: 1024 * 1024 });
+    let err3 = null; try { await cftBad.install(null, null, async () => true); } catch (e){ err3 = e.message || String(e); }
+    ok(!!err3, "канал недоступен и MSI не спас — установка не удалась честно", err3);
+    ok(badLogs.some((s) => s.indexOf("Chrome for Testing не получился") >= 0 && s.indexOf("пробую официальный MSI") >= 0),
+       "журнал: попытка Chrome for Testing и запасной MSI названы", json(badLogs));
+    ok(!fs.existsSync(cftBad.dir) || noJunk(cftBad),
+       "после неудачи служебных файлов нет (могла не создаться и папка)", cftBad.dir);
+    cftSrv.close();
 
     // linux: полный цикл установки через deb
     const env = H.createBrowserEnv({ dataDir: dataDir, os: "linux", arch: "x64", log: say,

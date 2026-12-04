@@ -311,6 +311,19 @@ function parseBySrc(src, html, doc){
 // ----------------------------------------------------------------------------
 var SHOP_PRICE_RE = /^(\d{1,3}(?:[\s\u00a0]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)\s*(₽|руб(?:\.|лей|ля|лях)?|р\.?|[$€₸₴]|у\.е\.?)$/i;
 var SHOP_SECTION_RE = /^\/(?:search|cart|checkout|login|registration|account|wishlist|compare|blog|news|articles?|info|pages?|about|contacts?|delivery|brands?|stores?|category|categories|reviews?)(?:\/|$)/i;
+// цена с разделителями разрядов («1 234 567,89 ₽», «1,234.56», JSON-LD «1 234») —
+// те же правила, что у numPrice на странице (core.js); bridge-lib собирается и в
+// закладку, и в расширение, где core.js нет — держим местную копию
+function numPrice(v){
+  if (typeof v === "number") return isFinite(v) ? v : NaN;
+  var m = String(v == null ? "" : v).replace(/[\s\u00a0\u202f\u2009]/g, "").match(/-?\d+(?:[.,]\d+)*/);
+  if (!m) return NaN;
+  var s = m[0], c = s.lastIndexOf(","), d = s.lastIndexOf(".");
+  if (c >= 0 && d >= 0) s = c > d ? s.replace(/,/g, "") : s.replace(/\./g, "").replace(",", ".");
+  else if (c >= 0) s = s.indexOf(",") !== c || /^\-?\d{1,3}(,\d{3})+$/.test(s) ? s.replace(/,/g, "") : s.replace(",", ".");
+  else if (d >= 0) s = /^\-?\d{1,3}(\.\d{3})+$/.test(s) ? s.replace(/\./g, "") : s;
+  return parseFloat(s);
+}
 function parseShop(doc, base){
   var out = [], seen = {};
   if (!doc || !doc.querySelectorAll) return out;
@@ -382,7 +395,7 @@ function parseShop(doc, base){
         for (var k = 0; k < offers.length && price == null; k++){
           var o = offers[k];
           if (!o) continue;
-          var pv = parseFloat(o.price != null ? o.price : o.lowPrice);
+          var pv = numPrice(o.price != null ? o.price : o.lowPrice);
           if (isFinite(pv) && pv > 0){ price = pv; cur = String(o.priceCurrency || "").toUpperCase() || null; }
         }
         if (!name || !u) return;
@@ -456,8 +469,7 @@ function parseShop(doc, base){
         if (img && !/^https?:/.test(img)) img = abs(img);
       }
     } catch(e){}
-    var raw = String(pn.nodeValue || "").replace(/[₽$€₸₴]|руб[а-я]*|р\.?|у\.е\.?/gi, "").replace(/[\s\u00a0\u202f]/g, "").replace(",", ".");
-    var price = parseFloat(raw);
+    var price = numPrice(pn.nodeValue);
     out.push({ title: title.slice(0, 300), url: url, snippet: "", price: isFinite(price) && price > 0 ? price : null,
                currency: currency(String(pn.nodeValue || "")), priceVia: "shop",
                img: /^https?:\/\//i.test(img) ? img.slice(0, 500) : "" });

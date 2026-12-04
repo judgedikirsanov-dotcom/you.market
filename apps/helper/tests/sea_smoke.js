@@ -239,6 +239,7 @@ async function startExe(args, setup, env){
       ok(!!yandex && /^https:\/\/yandex\.ru\/search\/\?text=/.test(yandex.url), "вкладка была на настоящем адресе источника", yandex && yandex.url);
       ok(!!yandex && yandex.payload.items.length === 3 && /shop-1\.example/.test(yandex.payload.items[0].url), "отчёт собран вшитой библиотекой страницы (FSBridge.collect)", json(yandex && yandex.payload.items[0]));
       ok(h.out().indexOf("браузер для сайтов выглядит как обычный") > 0, "журнал помощника: самопроверка webdriver");
+      ok(h.out().indexOf("реестр магазинов: обновляю при запуске") > 0, "журнал помощника: обновление реестра при запуске", h.out().slice(0, 300));
       ok(h.out().indexOf("помощник you.market " + ver) > 0, "журнал помощника начинается строкой с версией", h.out().slice(0, 300));
       const ex = await h.stop();
       if (process.platform !== "win32") ok(ex.code === 0, "после поиска файл останавливается по SIGTERM с кодом 0", json(ex));

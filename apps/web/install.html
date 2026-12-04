@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Установка Chrome — you.market</title>
+<style>
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: #1a1a1a; background: #f5f5f4; }
+  .card { max-width: 480px; margin: 8vh auto 0; padding: 22px 24px; background: #fff; border: 1px solid #ddd;
+          border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  h1 { font-size: 19px; margin: 0 0 8px; }
+  p { margin: 8px 0; color: #444; }
+  .bar { height: 8px; border-radius: 4px; background: #e5e5e3; overflow: hidden; margin: 14px 0 6px; }
+  .bar > i { display: block; height: 100%; width: 0; background: #1a73e8; transition: width .4s; }
+  #state { min-height: 24px; font-weight: 600; }
+  .note { font-size: 13px; color: #777; }
+  button { font: inherit; padding: 8px 18px; border: 1px solid #1a73e8; border-radius: 8px;
+           background: #1a73e8; color: #fff; cursor: pointer; margin-top: 10px; }
+  button[hidden] { display: none; }
+  a { color: #1a73e8; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Установка Chrome для поиска</h1>
+  <p>Помощник ищет в собственном Chrome — сейчас его поставлю: примерно 170&nbsp;МБ, один раз.
+     Установка не зависит от этого окна: его можно свернуть или закрыть.</p>
+  <div class="bar"><i id="fill"></i></div>
+  <div id="state">Смотрю, что уже сделано…</div>
+  <p class="note" id="note">Ставлю Chrome for Testing — официальный дистрибутив Google, прямая загрузка.
+     Системные браузеры не трогаю, в систему ничего не устанавливаю.</p>
+  <button id="retry" hidden>Повторить</button>
+  <p><a href="/">Открыть страницу приложения</a></p>
+</div>
+<script>
+"use strict";
+var el = function(id){ return document.getElementById(id); };
+var fin = false, tried = false;
+function say(s){ el("state").textContent = s; }
+function bar(p){ el("fill").style.width = (p >= 0 ? p : 100) + "%"; }
+function start(){
+  tried = true;
+  fetch("/browser/install", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+    .then(function(r){ return r.ok ? r.json() : null; }, function(){ return null; })
+    .then(function(j){ if (j && j.error) say("Не вышло: " + j.error); });
+}
+el("retry").addEventListener("click", start);
+function tick(){
+  fetch("/ping?ui=1", { cache: "no-store" })
+    .then(function(r){ return r.ok ? r.json() : null; }, function(){ return null; })
+    .then(function(j){
+      if (!j || fin) return;
+      if (j.browserEnv && j.browserEnv.supported === false){
+        say("Для этой системы свой Chrome не поддерживается.");
+        el("note").textContent = "Установите Chrome, Edge, Brave или Chromium — и откройте страницу приложения.";
+        fin = true;
+        return;
+      }
+      var d = j.browserInstall;
+      if ((j.browser && j.browser.embedded) || (d && d.phase === "done")){
+        fin = true;
+        say("Готово: Chrome установлен.");
+        bar(100);
+        el("note").textContent = "Окно приложения открывается в новом Chrome — это окно можно закрыть.";
+        setTimeout(function(){ try { window.close(); } catch (e){} }, 4000);
+        return;
+      }
+      if (d && d.phase === "download"){
+        say("Качаю Chrome: " + (d.percent != null ? d.percent + " %" : "") +
+            " (" + Math.round((d.received || 0) / 1048576) + " из " + Math.round((d.total || 0) / 1048576) + " МБ)");
+        bar(d.percent || 0);
+      } else if (d && d.phase === "unpack"){
+        say("Распаковываю дистрибутив…");
+        bar(-1);
+      } else if (d && d.phase === "verify"){
+        say("Проверяю приёмочным запуском…");
+        bar(-1);
+      } else if (d && d.phase === "error"){
+        say("Не получилось: " + (d.error || "ошибка") + ". Можно повторить.");
+        bar(0);
+        el("retry").hidden = false;
+        return;
+      } else if (!tried){
+        start();
+      }
+    });
+}
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

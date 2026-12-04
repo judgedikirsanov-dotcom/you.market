@@ -1063,6 +1063,24 @@ public final class HelperCore {
         if ("GET".equals(r.method)) {
             if (origin != null && !origin.isEmpty() && !cors) return jsonReply(403, "{\"error\":\"origin не разрешён\"}", origin);
             if ("/ping".equals(r.path)) return jsonReply(200, Json.write(ping()), origin);
+            if ("/log".equals(r.path)) {
+                // журнал для панели страницы — как /log настольного помощника:
+                // строки, версия; файла журнала на Android нет (file: null);
+                // ?lines=N ограничивает выдачу (1..500)
+                int want = 150;
+                String lp = r.query.containsKey("lines") ? r.query.get("lines") : null;
+                if (lp != null) { try { want = Integer.parseInt(lp); } catch (NumberFormatException e) { want = 150; } }
+                want = Math.max(1, Math.min(500, want));
+                List<String> logLines = new ArrayList<String>();
+                synchronized (lines) {
+                    for (int i = Math.max(0, lines.size() - want); i < lines.size(); i++) logLines.add(lines.get(i)[0]);
+                }
+                java.util.Map<String, Object> logJson = new java.util.LinkedHashMap<String, Object>();
+                logJson.put("v", version);
+                logJson.put("lines", logLines);
+                logJson.put("file", null);
+                return jsonReply(200, Json.write(logJson), origin);
+            }
             if ("/registry".equals(r.path)) return jsonReply(200, Json.write(registryFull()), origin);
             if ("/history".equals(r.path)) {
                 // история цен одного товара: ?url=адрес страницы товара
