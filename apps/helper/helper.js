@@ -2308,11 +2308,13 @@ function createHelper(opts){
   function cancelRegistry(){
     if (!registryJob) return;
     registryJob.cancelled = true;
-    // браузер обновления живёт на том же профиле, что и браузер поиска —
-    // убираем его сразу, чтобы два Chrome не спорили о профиле; со своим
-    // Chrome (общая сессия) вкладки закроет сам уход обновления
+    // браузер обновления живёт на том же профиле, что и браузер поиска:
+    // убираем именно владельцев профиля — killProc не берёт дерево Chrome на
+    // Windows (убитый запускатель профиль не освобождает). Со своим Chrome
+    // (общая сессия) вкладки закроет сам уход обновления
     const b = registryJob.browser;
-    if (b && !b.session){ try { killProc(b.proc); } catch (e){} }
+    if (b && !b.session && H.profileDir && H.browser)
+      try { killProfileOwners(H.profileDir, H.browser.path); } catch (e){}
   }
   // обновление реестра при запуске: по последней теме поисков пользователя
   // (плюс регион) поисковики показывают, кто продаёт; новые магазины помощник
