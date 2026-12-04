@@ -178,7 +178,7 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
     });
 
     const sumsFile = path.join(dirA, dist.SUMS);
-    fs.writeFileSync(sumsFile, fs.readFileSync(sumsFile, "utf8").replace(/^[0-9a-f]/, "0"));
+    fs.writeFileSync(sumsFile, fs.readFileSync(sumsFile, "utf8").replace(/^[0-9a-f]/, (c) => c === "0" ? "1" : "0"));
     r = run(["--check", "--out", dirA]);
     ok(r.code === 1 && r.err.indexOf(dist.SUMS) > 0, "--check ловит испорченный файл сумм (код 1, назван файл)", r.err.trim().slice(0, 160));
     fs.unlinkSync(path.join(dirA, dist.LATEST));

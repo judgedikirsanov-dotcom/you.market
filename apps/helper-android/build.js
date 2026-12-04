@@ -43,7 +43,7 @@ const LIBS = ["filter-core.js", "core.js", "bridge-lib.js"];
 // страница приложения (её раздаёт HelperCore и показывает WebView): те же файлы,
 // что и в настольном помощнике (apps/helper/helper.js, UI_FILES)
 const UI_FILES = ["index.html", "app.js", "bridge-lib.js", "filter-core.js", "core.js",
-                  "planner.js", "shuttle.js", "channels.js", "version.json"];
+                  "planner.js", "registry.js", "shuttle.js", "channels.js", "version.json"];
 
 function majorMinorPatch(v){
   const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(v || ""));
@@ -143,7 +143,7 @@ console.log("  базовый пакет собран, R.java сгенериро
 // ---- 3. компиляция Java -----------------------------------------------------------------
 const sources = fs.readdirSync(SRC).filter((f) => f.endsWith(".java")).sort()
   .map((f) => path.join(SRC, f));
-if (sources.length !== 8) fail("в src должно быть 8 файлов Java — найдено " + sources.length + ": " + sources.map(path.basename).join(", "));
+if (sources.length !== 11) fail("в src должно быть 11 файлов Java — найдено " + sources.length + ": " + sources.map(path.basename).join(", "));
 const rJava = [];
 (function collect(dir){
   for (const e of fs.readdirSync(dir, { withFileTypes: true })){
@@ -216,7 +216,7 @@ const info = {
 };
 fs.writeFileSync(path.join(OUT, "build-info-android.json"), JSON.stringify(info, null, 2) + "\n");
 const listed = run("unzip", ["-l", apk]);
-for (const must of ["classes.dex", "assets/index.html", "assets/app.js", "assets/planner.js",
+for (const must of ["classes.dex", "assets/index.html", "assets/app.js", "assets/planner.js", "assets/registry.js",
   "assets/channels.js", "assets/shuttle.js", "assets/filter-core.js", "assets/core.js",
   "assets/bridge-lib.js", "assets/version.json", "AndroidManifest.xml", "resources.arsc"])
   if (listed.indexOf(must) < 0) fail("в APK нет " + must);

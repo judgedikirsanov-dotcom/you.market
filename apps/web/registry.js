@@ -79,7 +79,9 @@ function valid(store){
 function isShopHost(host){
   var h = normHost(host);
   return !!h && !NOT_SHOP_RE.test(h) && !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?|0\.0\.0\.0)$/.test(h) &&
-         !/^(\d{1,3}\.){3}\d{1,3}$/.test(h) && !/\.(local|internal|localhost|lan|home|test|invalid|example)$/.test(h);
+         !/^(\d{1,3}\.){3}\d{1,3}$/.test(h) && !/\.(local|internal|localhost|lan|home|test|invalid|example)$/.test(h) &&
+         /* имя магазина — с точкой и без IPv6: «router», [::ffff:7f00:1], 127.0.0.1.nip.io — не магазины */
+         /\./.test(h) && !/^\[?[0-9a-f:]+\]?$/.test(h) && !/^\d+([.-]\d+){3}\./.test(h);
 }
 
 // пустой реестр: встроенные записи с адресами поиска + поля файла

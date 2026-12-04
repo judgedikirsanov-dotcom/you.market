@@ -141,7 +141,9 @@ function safeUrl(u){
 }
 function fmtPrice(p, cur){
   if (!p) return "—";
-  var sym = cur === "USD" ? "$" : cur === "EUR" ? "€" : cur === "RUB" ? " ₽" : " " + (cur || "");
+  // код валюты — только три буквы: его присылает источник, а вывод уходит в разметку
+  var code = /^[A-Za-z]{3}$/.test(cur || "") ? String(cur).toUpperCase() : "";
+  var sym = cur === "USD" ? "$" : cur === "EUR" ? "€" : cur === "RUB" ? " ₽" : (code ? " " + code : "");
   return (cur === "RUB" ? String(p).replace(/\B(?=(\d{3})+(?!\d))/g, " ") : p) + sym;
 }
 function normQ(q){ return String(q || "").toLowerCase().replace(/\s+/g, " ").trim(); }
@@ -1805,7 +1807,7 @@ function queueReviews(){
     return (g.srcs || []).some(function(o){ return o.price > 0; });
   }).slice(0, 3);
   if (!cards.length) return;
-  addLog("отзывы: ищу для " + FS.plural(cards.length, "товара", "товаров", "товаров") + " — " + cards.map(function(g){ return g.name; }).join(", "));
+  addLog("отзывы: ищу для " + FS.plural(cards.length, "товара", "товаров", "товаров") + " — " + cards.map(function(g){ return esc(g.name); }).join(", "));
   cards.forEach(function(g){
     state.followups.push({ label: "отзывы", q: "отзывы " + g.name, ids: ids, purpose: "reviews", product: g.key });
   });
@@ -2207,7 +2209,8 @@ function runFilter(cmp, productCards, shopOffers){
       var fo = FS.serpCandidateToOffer(c);
       fo.variant = c.variant || "";
       fallback.push(c);
-      marketOffers.push(fo);
+      // при «свободном» плане эти же кандидаты добавит этап 1 ниже — второй раз не нужно
+      if (!(state.plan && FP)) marketOffers.push(fo);
     }
   });
   // этап 1: веб-ссылка без цены — тоже кандидат. Планировщик снимает за это
@@ -2697,6 +2700,7 @@ function startSearch(){
 }
 
 function afterProbe(helperOk, why, info){
+    var q = state.query;
     state.helperReady = helperOk;
     state.helperInfo = info;
     if (Ch && Ch.HELPER.enabled && !helperOk && why !== "off"){

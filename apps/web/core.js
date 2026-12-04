@@ -355,13 +355,25 @@ function extractJsonLd(html){
   return out;
 }
 
+/* цена из JSON-LD / OpenGraph / микро-разметки — числом, каким бы ни был
+   разделитель: «12 990», «1 299,00», «1,299.00» (parseFloat на «12 990» даёт 12) */
+function numPrice(v){
+  if (typeof v === "number") return isFinite(v) ? v : NaN;
+  var m = String(v == null ? "" : v).replace(/[\s\u00a0\u202f\u2009]/g, "").match(/-?\d+(?:[.,]\d+)*/);
+  if (!m) return NaN;
+  var s = m[0], c = s.lastIndexOf(","), d = s.lastIndexOf(".");
+  if (c >= 0 && d >= 0) s = c > d ? s.replace(/,/g, "") : s.replace(/\./g, "").replace(",", ".");
+  else if (c >= 0) s = s.indexOf(",") !== c || /^\-?\d{1,3}(,\d{3})+$/.test(s) ? s.replace(/,/g, "") : s.replace(",", ".");
+  else if (d >= 0) s = /^\-?\d{1,3}(\.\d{3})+$/.test(s) ? s.replace(/\./g, "") : s;
+  return parseFloat(s);
+}
 function priceFromLd(node){
   var of = node.offers;
   if (Array.isArray(of)) of = of[0];
   if (!of) return null;
   var p = of.price || (of.lowPrice) || null;
   var cur = of.priceCurrency || "";
-  if (p != null) return { price: parseFloat(p), currency: cur || "USD" };
+  if (p != null) return { price: numPrice(p), currency: cur || "USD" };
   return null;
 }
 function availabilityFromLd(node){
@@ -388,7 +400,7 @@ function extractOg(html){
     title: meta("og:title"),
     price: (function(){
       var p = meta("product:price:amount") || meta("og:price:amount");
-      return p ? parseFloat(p) : null;
+      return p ? numPrice(p) : null;
     })(),
     currency: meta("product:price:currency") || meta("og:price:currency"),
     image: meta("og:image")
@@ -501,7 +513,8 @@ function parseOzonSearch(html){
   ld.forEach(function(n){
     if (n.name && n.offers){
       var of = Array.isArray(n.offers) ? n.offers[0] : n.offers;
-      var p = parseFloat(of.price || of.lowPrice);
+      if (!of) return;   /* offers: [] — цены нет, разбирать нечего */
+      var p = numPrice(of.price || of.lowPrice);
       // картинка товара: "image" в JSON-LD бывает строкой или массивом
       var im = n.image;
       if (Array.isArray(im)) im = im[0];

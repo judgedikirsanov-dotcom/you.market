@@ -4,9 +4,12 @@
 //
 // Части:
 //   1. чистая Java-часть компилируется (javac; если его нет — ecj из FS_ECJ_JAR)
-//      и TestMain гоняет её на JVM: JSON, HTTP, проверка /search, жизнь поисков;
+//      и TestMain гоняет её на JVM: JSON, HTTP, проверка /search, жизнь поисков,
+//      логика обхода с поддельным окном (CrawlLoop + FakePage), антибот;
 //   2. таблица источников сверяется с живой bridge-lib.js страницы — Android-
-//      помощник узнаёт те же адреса источников, что и страница;
+//      помощник узнаёт те же адреса источников, что и страница; конверты обхода
+//      (JS, который CrawlLoop выполняет в WebView) гоняются в Node vm на
+//      настоящих библиотеках страницы;
 //   3. настоящий ServerLoop с подделкой обхода (ServerMain) — Node говорит с ним
 //      по HTTP, как страница сайта: CORS, Host, коды и тексты ошибок настольного
 //      помощника, /job, отмена, замена;
@@ -33,8 +36,9 @@ const TESTS = path.join(ANDROID, "tests-java", "io", "github", "judgedikirsanovd
 const SITE = "https://judgedikirsanov-dotcom.github.io";
 
 // в сборку APK не входят — только чистая Java-часть и тесты
-const PURE = ["Json.java", "Http.java", "Sources.java", "HelperCore.java", "ServerLoop.java"];
-const TEST_FILES = ["FakeCrawler.java", "TestMain.java", "ServerMain.java"];
+const PURE = ["Json.java", "Http.java", "Sources.java", "Registry.java", "PriceHistory.java",
+              "HelperCore.java", "ServerLoop.java", "CrawlLoop.java"];
+const TEST_FILES = ["FakeCrawler.java", "FakePage.java", "TestMain.java", "ServerMain.java"];
 
 var passed = 0, failed = 0, skipped = 0;
 function ok(cond, name, extra){
@@ -72,8 +76,11 @@ function compile(outDir){
   return "ecj";
 }
 
+// TestMain печатает и конверты обхода (строка «КОНВЕРТЫ …»): их выполняет этот
+// сценарий в Node vm на настоящих библиотеках страницы (каталог — свойство fs.web)
 function runJava(outDir, cls){
-  const r = spawnSync("java", ["-cp", outDir, cls], { encoding: "utf8", timeout: 120000 });
+  const r = spawnSync("java", ["-Dfs.web=" + path.join(ROOT, "apps", "web"), "-cp", outDir, cls],
+    { encoding: "utf8", timeout: 180000, maxBuffer: 64 * 1024 * 1024 });
   return { code: r.status, out: String(r.stdout || ""), err: String(r.stderr || "") };
 }
 
@@ -145,6 +152,10 @@ async function serverTests(classes){
     ok(/^Android WebView$/.test(ping.browser && ping.browser.name || ""), "/ping: браузер — Android WebView");
     ok(typeof ping.browser.version === "string" && ping.browser.version.length > 0, "/ping: версия браузера указана");
     eq(ping.running, false, "/ping: ничего не идёт");
+    // 3.12: помощник перечисляет возможности (страница не показывает то, чего он не умеет)
+    eq(ping.features, ["verify", "pages", "registry", "history"], "/ping: возможности помощника");
+    ok(ping.registry && ping.registry.total >= 3 && ping.registry.builtin === 3 && ping.registry.refreshing === false,
+      "/ping: число магазинов в реестре", JSON.stringify(ping.registry));
 
     // Host и origin
     r = await req(port, "GET", "/ping", { origin: SITE, host: "evil.example:8765" });
@@ -196,16 +207,76 @@ async function serverTests(classes){
       return j.finished ? j : null;
     }, 15000);
     ok(!!job, "поиск завершён за отведённое время");
-    eq(job.results.length, 1, "один отчёт");
+    // отчёт выдачи + проверка цен: по ссылкам выдачи открываются страницы товаров
+    eq(job.results.length, 4, "один отчёт выдачи и три страницы товаров");
     eq(job.results[0].state, "ok", "отчёт успешен");
     eq(job.results[0].items, 3, "в отчёте 3 товара (fsn=3)");
     eq(job.results[0].payload.items.length, 3, "payload — вложенный JSON с товарами");
     ok(typeof job.results[0].payload.q === "string", "payload читается как объект");
     eq(job.results[0].webdriver, false, "webdriver = false — страница видит обычный браузер");
+    eq(job.products, 1, "цена прочитана с одной страницы товара");
+    eq(job.checked, 2, "две страницы без цены — не сбои источника");
+    const priced = job.results.filter((x) => x.state === "product")[0];
+    ok(priced && priced.price === 4242 && priced.currency === "RUB" && priced.of === "https://www.eldorado.ru/product/1"
+      && priced.url === "https://www.eldorado.ru/product/1",
+      "страница товара: цена 4242 RUB с самой страницы", JSON.stringify(priced));
+    const noPrice = job.results.filter((x) => x.state === "checked");
+    eq(noPrice.length, 2, "страницы без цены — state:checked");
+    ok(noPrice.some((x) => x.block === "антибот" && x.title === "Товар 2") && noPrice.some((x) => x.block === "страница не загрузилась за 12 с"),
+      "страница без цены — с причиной (антибот / не открылась)", JSON.stringify(noPrice));
     r = await req(port, "GET", "/job/ok1?after=" + job.results[0].seq, { origin: SITE });
+    eq(JSON.parse(r.text).results.length, 3, "after=отчёта — три страницы товаров");
+    r = await req(port, "GET", "/job/ok1?after=" + job.results[job.results.length - 1].seq, { origin: SITE });
     eq(JSON.parse(r.text).results.length, 0, "after=последнего — новых отчётов нет");
     r = await req(port, "GET", "/job/no-such", { origin: SITE });
     ok(r.status === 404 && /не найден/.test(r.text), "чужой sid — 404 «поиск не найден»");
+
+    // реестр магазинов, вторая страница выдачи, история цен (3.12)
+    r = await req(port, "GET", "/registry", { origin: SITE });
+    ok(r.status === 200, "/registry — 200", r.text.slice(0, 200));
+    const reg = JSON.parse(r.text);
+    ok(reg.total === 4 && reg.builtin === 3 && reg.discovered === 1, "/registry: встроенные магазины и один найденный",
+      JSON.stringify({ total: reg.total, builtin: reg.builtin, discovered: reg.discovered }));
+    ok(Array.isArray(reg.stores) && reg.stores.some((s) => s.host === "www.eldorado.ru" && s.search.indexOf("{q}") > 0),
+      "/registry: встроенный магазин с адресом поиска", r.text.slice(0, 200));
+    ok(reg.stores.some((s) => s.host === "www.svyaznoy.ru" && s.search === "https://www.svyaznoy.ru/search/?q={q}" && s.src === "search"),
+      "/registry: магазин найден по форме поиска на странице товара", JSON.stringify(reg.stores.map((s) => s.host)));
+    await postBad({ sid: "a", q: "x", sources: [{ id: "shop", host: "evil.example", name: "Зло", url: "https://evil.example/search?q=x" }] },
+      "магазин evil.example: хост не подходит", "магазин с негодным хостом — 400");
+    await postBad({ sid: "a", q: "x", sources: [{ id: "shop", host: "www.eldorado.ru", name: "Эльдорадо", url: "https://evil.example/search?q=x" }] },
+      "магазин eldorado.ru: адрес не на этом хосте (evil.example)", "магазин с чужим адресом — 400");
+    const qq = encodeURIComponent(q);
+    r = await req(port, "POST", "/search", { origin: SITE, type: "application/json",
+      body: JSON.stringify({ sid: "shop1", q: q, region: "Тула", sources: [
+        { id: "shop", host: "www.eldorado.ru", name: "Эльдорадо", url: "https://www.eldorado.ru/search/?q=" + qq },
+        { id: "yandex", url: "https://yandex.ru/search/?text=x&fsn=9", page2: "https://yandex.ru/search/?text=x&p=1&fsn=1" }] }) });
+    eq(JSON.parse(r.text), { sid: "shop1", accepted: true, total: 2 }, "магазин и поисковик — два источника (вторая страница не в счёт)");
+    const shopJob = await until(async () => {
+      const res = await req(port, "GET", "/job/shop1", { origin: SITE });
+      const j = JSON.parse(res.text);
+      return j.finished ? j : null;
+    }, 20000);
+    ok(!!shopJob, "поиск с магазином и второй страницей завершён");
+    const okRows = (shopJob ? shopJob.results : []).filter((x) => x.state === "ok");
+    eq(okRows.length, 3, "обойдены: магазин, Яндекс (1-я страница), Яндекс (2-я страница)");
+    ok(okRows.some((x) => x.host === "eldorado.ru" && x.name === "Эльдорадо" && x.page === 1),
+      "отчёт магазина помечен хостом и названием", JSON.stringify(okRows));
+    ok(okRows.some((x) => x.id === "yandex" && x.page === 2), "вторая страница выдачи — отдельный отчёт (page: 2)");
+    r = await req(port, "GET", "/registry", { origin: SITE });
+    eq(JSON.parse(r.text).region, "Тула", "/registry: регион пользователя из поиска");
+    r = await req(port, "GET", "/history?url=" + encodeURIComponent("https://www.eldorado.ru/product/1"), { origin: SITE });
+    ok(r.status === 200, "/history — 200", r.text.slice(0, 200));
+    const hist = JSON.parse(r.text);
+    eq(hist.key, "eldorado.ru/product/1", "/history: ключ товара");
+    eq(hist.local.length, 1, "/history: одна цена (одна и та же цена в разных отчётах — без дублей)", JSON.stringify(hist.local));
+    eq(hist.local[0] && hist.local[0].price, 4242, "/history: цена со страницы товара");
+    eq(hist.local[0] && hist.local[0].cur, "RUB", "/history: валюта");
+    ok(["pending", "error"].indexOf(hist.archiveState) >= 0, "/history: архив спрашивается в фоне (в тесте сети нет)", hist.archiveState);
+    // негодный адрес — 200 с ошибкой в теле, как у настольного помощника
+    r = await req(port, "GET", "/history?url=" + encodeURIComponent("ftp://x"), { origin: SITE });
+    ok(r.status === 200 && JSON.parse(r.text).error === "адрес товара не разбирается", "/history: чужой адрес — ошибка в теле", r.text.slice(0, 200));
+    r = await req(port, "GET", "/status", {});
+    ok(/Магазинов в реестре/.test(r.text), "страница состояния называет число магазинов в реестре");
 
     // пустая выдача — ошибка источника
     await req(port, "POST", "/search", { origin: SITE, type: "application/json",
@@ -254,6 +325,7 @@ async function serverTests(classes){
     const appJs = await req(port, "GET", "/app.js", {});
     ok(appJs.status === 200 && /РЕЖИМ ПРИЛОЖЕНИЯ/.test(appJs.text), "«/app.js» — файл страницы приложения", String(appJs.text).slice(0, 80));
     eq((appJs.headers["content-type"] || "").indexOf("text/javascript"), 0, "файл .js отдаётся как javascript");
+    ok((await req(port, "GET", "/registry.js", {})).status === 200, "«/registry.js» — реестр магазинов для страницы приложения");
     ok((await req(port, "GET", "/index2.html", {})).status === 404, "неизвестный файл страницы — 404");
     r = await req(port, "GET", "/status", {});
     ok(r.status === 200 && /you\.market — локальный помощник работает/.test(r.text), "страница состояния — на /status");
@@ -312,8 +384,8 @@ async function apkTests(sdk){
     const badging = spawnSync(path.join(bt, "aapt2"), ["dump", "badging", apk], { encoding: "utf8" });
     const b = badging.stdout || "";
     ok(/package: name='io\.github\.judgedikirsanovdotcom\.youmarket'/.test(b), "имя пакета");
-    ok(/versionName='3\.5\.0'/.test(b), "versionName = 3.12.0");
-    ok(/versionCode='31200'/.test(b), "versionCode = 31200");
+    ok(/versionName='3\.12\.1'/.test(b), "versionName = 3.12.1");
+    ok(/versionCode='31201'/.test(b), "versionCode = 31201");
     // bt35 пишет minSdkVersion:'24', более старые aapt2 — sdkVersion:'24'
     ok(/(sdkVersion|minSdkVersion):'24'/.test(b) && /targetSdkVersion:'34'/.test(b), "минимальный SDK 24, целевой 34");
     for (const p of ["android.permission.INTERNET", "android.permission.FOREGROUND_SERVICE",
@@ -323,7 +395,7 @@ async function apkTests(sdk){
     ok(/application-label:'you\.market'/.test(b), "название приложения — «you.market»");
     const list = spawnSync("unzip", ["-l", apk], { encoding: "utf8" }).stdout || "";
     for (const f of ["classes.dex", "assets/filter-core.js", "assets/core.js", "assets/bridge-lib.js",
-      "assets/version.json", "AndroidManifest.xml", "resources.arsc"])
+      "assets/planner.js", "assets/registry.js", "assets/version.json", "AndroidManifest.xml", "resources.arsc"])
       ok(list.indexOf(f) >= 0, "в APK есть " + f);
     ok(/res\/mipmap[^ ]*ic_launcher\.png/.test(list), "в APK есть иконка");
     // тестовые классы не должны попадать в приложение
@@ -331,6 +403,14 @@ async function apkTests(sdk){
     ok(dex.indexOf("TestMain") < 0, "тесты не попадают в APK");
     ok(dex.indexOf("ServerMain") < 0, "сервер тестов не попадает в APK");
     ok(dex.indexOf("MainActivity") >= 0, "в classes.dex есть окно приложения");
+    // 3.12: обходчик умеет проверять цены в страницах товаров и находить форму поиска магазина
+    for (const marker of ["pickProductTargets", "productCollect", "detectSearchForm"])
+      ok(dex.indexOf(marker) >= 0, "в classes.dex есть вызов страницы «" + marker + "»");
+    ok(dex.indexOf("WebCrawler") >= 0 && dex.indexOf("PriceHistory") >= 0 && dex.indexOf("Registry") >= 0,
+      "в classes.dex есть обход, история цен и реестр");
+    // окно обхода в окне приложения, метка навигации, пропуск проверки и защита от всплывающих окон
+    for (const marker of ["CrawlLoop", "__fsNavStamp", "stopLoading", "setSupportMultipleWindows", "parkCrawler", "crawlerView", "skipCheck"])
+      ok(dex.indexOf(marker) >= 0, "в classes.dex есть «" + marker + "»");
   } finally {
     try { fs.rmSync(out, { recursive: true, force: true }); } catch (e) { }
   }
@@ -387,6 +467,126 @@ async function apkTests(sdk){
         "источник страницы «" + def.id + "» (" + u.hostname + ") есть в таблице помощника");
     }
     ok(!FB.detectSrcFromHost("example.com"), "example.com — не источник");
+
+    // конверты обхода (CrawlLoop) — в Node vm на настоящих библиотеках страницы:
+    // Android выполняет те же выражения в WebView, что настольный помощник в Chrome
+    console.log("конверты обхода против библиотек страницы");
+    const vm = require("vm");
+    const envLine = t.out.split("\n").filter((l) => l.indexOf("КОНВЕРТЫ ") === 0).pop() || "";
+    let env = {};
+    try { env = JSON.parse(envLine.slice("КОНВЕРТЫ ".length)); } catch (e){ env = {}; }
+    const libText = ["filter-core.js", "core.js", "bridge-lib.js"]
+      .map((f) => fs.readFileSync(path.join(ROOT, "apps", "web", f), "utf8"));
+    ok(env.libsReal && libText.every((s) => env.libsReal.indexOf(s) >= 0),
+      "конверты: библиотеки страницы — целиком, из настоящих файлов");
+    ok(libText.every((s, i) => i === 0 || env.libsReal.indexOf(libText[i - 1]) < env.libsReal.indexOf(s)),
+      "конверты: библиотеки в порядке страницы (filter-core → core → bridge-lib)");
+    ok(/^\(function\(\)\{[\s\S]*\}\)\(\)$/.test(env.libsReal || ""),
+      "конверты: библиотеки обёрнуты в свою область видимости одним выражением");
+    // окно страницы, как в WebView: window, location, navigator, URL
+    function page(){
+      const c = vm.createContext({
+        navigator: { webdriver: false }, URL: URL,
+        location: { href: "https://shop.example/product/1", host: "shop.example", hostname: "shop.example", search: "" },
+      });
+      c.window = c;
+      c.document = { querySelectorAll: () => [] };   // настоящая страница подставляется ниже
+      c.scrollTo = function(x, y){ c.scrolls = (c.scrolls || []).concat([[x, y]]); };
+      return c;
+    }
+    // WebView отвечает JSON-текстом значения — строка в строке; так же разбирает CrawlLoop
+    function answer(c, js){
+      const raw = vm.runInContext(js, c);
+      return JSON.parse(JSON.parse(JSON.stringify(raw)));
+    }
+    const real = page();
+    vm.runInContext(env.libsReal, real);
+    ok(typeof real.FSBridge === "object" && ["collect", "buildPayload", "pickProductTargets", "productCollect", "detectSearchForm", "pageDiag"]
+       .every((k) => typeof real.FSBridge[k] === "function"),
+       "конверты: в окне появляются FSBridge.collect, buildPayload, pickProductTargets, productCollect, detectSearchForm, pageDiag");
+    ok(typeof real.FSCore === "object" && typeof real.FSCore.detectBlock === "function"
+       && typeof real.FSCore.detectEmpty === "function" && typeof real.FilterCore === "object",
+       "конверты: и FSCore (detectBlock, detectEmpty) с FilterCore — как на странице");
+    // страница-заглушка: экран антибота, форма поиска, JSON-LD товара
+    const html = "<html><head><title>Just a moment…</title></head><body><a href=\"/x\">ссылка</a></body></html>";
+    const ld = { textContent: JSON.stringify({ "@context": "https://schema.org", "@type": "Product", name: "Велосипед Stella",
+      offers: { "@type": "Offer", price: 4242, priceCurrency: "RUB" } }) };
+    const searchForm = { className: "", id: "",
+      getAttribute: (n) => ({ role: "search", method: "get", action: "/search" })[n] || null,
+      querySelectorAll: () => [{ getAttribute: (n) => ({ name: "q", type: "search" })[n] || null }] };
+    real.document = {
+      title: "Just a moment…",
+      location: { href: "https://shop.example/product/1", hostname: "www.shop.example" },
+      baseURI: "https://www.shop.example/product/1",
+      documentElement: { outerHTML: html, scrollHeight: 6000 },
+      body: { scrollHeight: 5000 },
+      querySelector: () => null,
+      querySelectorAll: (sel) => sel === "script[type=\"application/ld+json\"]" ? [ld]
+        : sel === "form" ? [searchForm]
+        : sel === "a[href]" ? [{ href: "/x", hostname: "shop.example", getAttribute: () => null }] : [],
+    };
+    const col = answer(real, env.collect);
+    eq([col.ok, col.n, col.ai, col.wd, col.st, col.url, col.hl], [1, 0, false, false, -1, "https://shop.example/product/1", html.length],
+       "конверт «сбор»: ok, товаров 0, адрес страницы, метка −1 (новый документ), длина html");
+    ok(/^проверка «человек или робот»/.test(col.b || "") && col.e === "" && col.d
+       && col.d.t === "Just a moment…" && col.d.a === 1 && col.d.h3 === 0 && col.d.st === 0,
+       "конверт «сбор»: без товаров — причина антибота (core.js) и диагноз страницы (заголовок, ссылки, заголовки, статус)");
+    let payload = null;
+    try { payload = JSON.parse(col.p); } catch (e){ payload = null; }
+    ok(payload && payload.host === "shop.example" && Array.isArray(payload.items) && payload.html === html,
+       "конверт «сбор»: отчёт — строка JSON от buildPayload, как в настольном помощнике");
+    const tg = answer(real, env.targets);
+    eq(tg, { ok: 1, t: [{ url: "https://www.ozon.ru/product/111", title: "велосипед" },
+                        { url: "https://shop.example/bike-1", title: "велосипед Stella" }] },
+       "конверт «ссылки за ценами»: маркетплейс без цены — первый, по одной ссылке на магазин (pickProductTargets)");
+    const prod = answer(real, env.product);
+    eq(prod, { ok: 1, url: "https://shop.example/product/1", st: -1,
+               p: { url: "https://shop.example/product/1", title: "Велосипед Stella", price: 4242, currency: "RUB", img: null, via: "jsonld" } },
+       "конверт «страница товара»: цена из JSON-LD страницы (productCollect)");
+    const mark = answer(real, env.mark);
+    eq(mark, { ok: 1, why: "проверка «человек или робот» (антибот сайта) — пройдите её на странице",
+               f: { url: "https://www.shop.example/search?q={q}", host: "www.shop.example" } },
+       "конверт «без цены»: причина антибота и форма поиска магазина (для реестра)");
+    eq([vm.runInContext(env.scroll, real), real.scrolls], ["1", [[0, 6000]]],
+       "конверт «прокрутка»: в самый низ страницы");
+    // кавычки, «ёлочки» и разделитель строк U+2028 в запросе — строковый литерал JS должен уцелеть
+    const stub = page();
+    const tricky = "велосипед «два» \"три\"\u2028х";
+    let seen = null;
+    stub.FSBridge = { pickProductTargets: function(items, doc, limit, q){
+      seen = { items: items, limit: limit, q: q };
+      return [{ url: "https://a.example/1", title: "товар" }];
+    } };
+    eq(answer(stub, env.targetsEsc), { ok: 1, t: [{ url: "https://a.example/1", title: "товар" }] },
+       "конверт «ссылки за ценами»: ответ окну");
+    eq(seen, { items: [{ title: "a\"b", url: "https://a.example/1" }], limit: 2, q: tricky },
+       "конверт «ссылки за ценами»: запрос с кавычками и U+2028 доходит до страницы без искажений");
+    // когда товары есть — антибот и диагноз не спрашивают; метка и ошибки — честно
+    const sem = page();
+    let asked = 0;
+    const built = { items: [{ t: "товар", title: "товар", url: "https://a.example/1" }], ai: { text: "Короткий ответ" }, html: "<html></html>" };
+    sem.FSBridge = {
+      collect: function(){ asked++; return "сырой отчёт"; },
+      buildPayload: () => built,
+      pageDiag: () => ({ t: "Щит сервиса", a: 12, h3: 0, st: 403 }),
+    };
+    sem.FSCore = { detectBlock: () => "капча (антибот)", detectEmpty: () => "ничего не найдено" };
+    const one = answer(sem, env.collect);
+    eq([one.ok, one.n, one.ai, one.hl, one.p], [1, 1, true, 13, JSON.stringify(built)],
+       "конверт «сбор»: товары и ИИ-ответ посчитаны, отчёт — строкой");
+    ok(!("b" in one) && !("e" in one) && !("d" in one) && asked === 1,
+       "конверт «сбор»: с товарами антибот и диагноз не спрашивают — один опрос, один сбор");
+    sem.FSBridge.buildPayload = () => ({ items: [], html: "" });
+    const zero = answer(sem, env.collect);
+    eq([zero.ok, zero.n, zero.hl, zero.b, zero.e, zero.d], [1, 0, 0, "капча (антибот)", "ничего не найдено", { t: "Щит сервиса", a: 12, h3: 0, st: 403 }],
+       "конверт «сбор»: без товаров — причина, «ничего не найдено» и диагноз в одном опросе");
+    sem.__fsNavStamp = 7;
+    eq(answer(sem, env.collect).st, 7, "конверт «сбор»: метка прежнего документа возвращается окну");
+    sem.FSBridge.collect = () => { throw new Error("вёрстка изменилась"); };
+    const broken = answer(sem, env.collect);
+    eq([broken.ok, broken.error], [0, "вёрстка изменилась"], "конверт «сбор»: ошибка страницы — ответ с её текстом");
+    for (const k of ["collect", "targets", "product", "mark", "scroll", "targetsEsc"])
+      ok(typeof env[k] === "string" && env[k].length > 40, "конверт «" + k + "» напечатан");
   }
 
   if (compiler) await serverTests(classes);

@@ -2322,6 +2322,8 @@ function createHelper(opts){
         if (ctl.signal.aborted) break;
         const ts = String(row && row[0] || ""), original = String(row && row[1] || "");
         if (!/^\d{14}$/.test(ts) || !/^https?:/i.test(original)) continue;
+        // префиксный поиск ловит и соседей (/product/1 и /product/10): берём снимки только той же страницы
+        if (priceKey(original) !== key) continue;
         const html = await fetchText(base + "/web/" + ts + "id_/" + original, ARCHIVE_MS);
         const off = coreLib().productHtmlToOffer(original, html, []);
         const price = off ? Number(off.price) : 0;
@@ -2502,10 +2504,11 @@ function createHelper(opts){
       let body = "";
       let over = false;
       req.on("data", (d) => {
-        body += d;
-        // слишком большое тело: отвечаем и остальное просто вычитываем, чтобы
+        // слишком большое тело: отвечаем, остальное просто вычитываем (не копим), чтобы
         // клиент получил ответ, а не обрыв соединения
-        if (body.length > MAX_BODY && !over){ over = true; reply(413, { error: "тело запроса больше 64 КБ" }); req.resume(); }
+        if (over) return;
+        body += d;
+        if (body.length > MAX_BODY){ over = true; body = ""; reply(413, { error: "тело запроса больше 64 КБ" }); req.resume(); }
       });
       req.on("error", () => {});
       req.on("end", async () => {
@@ -2672,7 +2675,7 @@ async function getJson(port, p){
 async function postJson(port, p, body){
   try {
     await fetch("http://127.0.0.1:" + port + p, { method: "POST",
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}),
+      headers: { "Content-Type": "application/json", "Origin": "http://127.0.0.1:" + port }, body: JSON.stringify(body || {}),
       signal: AbortSignal.timeout(4000) });
   } catch (e){}
 }

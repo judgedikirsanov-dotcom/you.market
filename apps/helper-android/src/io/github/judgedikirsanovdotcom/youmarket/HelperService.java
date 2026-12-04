@@ -9,7 +9,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.webkit.WebView;
 
 import java.io.ByteArrayOutputStream;
@@ -98,7 +100,8 @@ public final class HelperService extends Service {
         HelperCore.Logger logger = new HelperCore.Logger() {
             public void log(String message, boolean warn) { HelperService.this.log(message, warn); }
         };
-        WebCrawler crawler = new WebCrawler(this, logger, libs);
+        WebCrawler crawler = new WebCrawler(this, logger, libs, humanWindow());
+        crawlerRef = crawler;
         HelperCore.Browser browser = new HelperCore.Browser() {
             public boolean ok() { return true; }
 
@@ -123,36 +126,105 @@ public final class HelperService extends Service {
         HelperCore.Stopper stopper = new HelperCore.Stopper() {
             public void shutdown() { stopHelper(); stopSelf(); }
         };
-        core = new HelperCore(fVersion, PORT, SITE, crawler, browser, logger, uiFiles, stopper);
+        // реестр магазинов и история цен живут между запусками в папке данных
+        // приложения (те же файлы, что у настольного помощника); архив — настоящий
+        HelperCore.DataStore store = new HelperCore.FileStore(getFilesDir());
+        core = new HelperCore(fVersion, PORT, SITE, crawler, browser, logger, uiFiles, stopper,
+                store, null, null);
+        // «передний план» — сразу: после startForegroundService у службы есть несколько
+        // секунд на startForeground, иначе система останавливает её с ошибкой —
+        // поэтому уведомление раньше, чем попытка занять порт
+        if (!startInForeground()) {
+            stopHelper();
+            stopSelf();
+            return;
+        }
         try {
             server = new ServerLoop(PORT, core);
             server.start();
         } catch (Exception e) {
             lastStatus = "не удалось слушать 127.0.0.1:" + PORT + " — " + e.getMessage() + " (помощник уже запущен?)";
             log(lastStatus, true);
-            core = null;
+            stopHelper();
             stopSelf();
             return;
         }
         running = true;
         lastStatus = "слушает http://127.0.0.1:" + PORT;
         log("помощник you.market " + fVersion + " работает — поиск и карточки в приложении, с этого устройства", false);
-        startInForeground();
+        // реестр магазинов освежается при запуске: свежие магазины по последнему
+        // запросу и городу (не чаще раза в неделю; пользовательский поиск его прерывает)
+        core.refreshRegistry();
     }
 
     private void stopHelper() {
         running = false;
         lastStatus = "остановлен";
+        checkWhy = "";
         if (server != null) {
             server.stop();
             server = null;
         }
         if (core != null) {
-            core.stop();
+            // остановка ждёт текущий источник (секунды) — не в главном потоке окна
+            final HelperCore stopping = core;
             core = null;
+            new Thread(new Runnable() {
+                public void run() { try { stopping.stop(); } catch (Throwable ignored) { } }
+            }, "you-market-stop").start();
+        }
+        // окно обхода больше не нужно — освобождаем его в главном потоке
+        final WebCrawler crawler = crawlerRef;
+        crawlerRef = null;
+        if (crawler != null && crawler.view() != null) {
+            final WebView view = crawler.view();
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                public void run() {
+                    try { WebCrawler.detach(view); view.destroy(); }
+                    catch (Throwable ignored) { }
+                }
+            });
         }
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) nm.cancel(NOTIF_ID);
+    }
+
+    // ---- антибот: окно проверки ------------------------------------------------------------
+
+    /** пока непусто — обход ждёт, пока человек пройдёт проверку в окне обхода */
+    public static volatile String checkWhy = "";
+    private static volatile WebCrawler crawlerRef;
+    private static volatile int checkId = 0;   // сколько раз просили показать окно проверки
+
+    /** номер текущей просьбы показать окно проверки (приложение помнит, какую из них пользователь закрыл) */
+    public static int checkId() {
+        return checkId;
+    }
+
+    /** пользователь закрыл окно проверки («продолжить поиск»): обход не ждёт человека */
+    public static void skipCheck() {
+        WebCrawler crawler = crawlerRef;
+        if (crawler != null) crawler.skipHuman();
+    }
+
+    /** окно обхода целиком (или null) — MainActivity держит его в окне приложения */
+    public static WebView crawlerView() {
+        WebCrawler crawler = crawlerRef;
+        return crawler == null ? null : crawler.view();
+    }
+
+    /** окно обхода при капче показывается в приложении: MainActivity следит за checkWhy */
+    private static CrawlLoop.Human humanWindow() {
+        return new CrawlLoop.Human() {
+            public void show(String why) {
+                checkWhy = why == null ? "" : why;
+                checkId++;
+            }
+
+            public void hide() {
+                checkWhy = "";
+            }
+        };
     }
 
     // ---- уведомление -----------------------------------------------------------------
@@ -166,10 +238,22 @@ public final class HelperService extends Service {
         }
     }
 
-    private void startInForeground() {
+    /** @return false — система не дала стать «на переднем плане» (тогда помощник
+     *  останавливается: пользователь откроет приложение — и всё запустится снова) */
+    private boolean startInForeground() {
         Notification n = buildNotification("Приложение работает · версия " + coreVersion());
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        else startForeground(NOTIF_ID, n);
+        try {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            else startForeground(NOTIF_ID, n);
+            return true;
+        } catch (Throwable t) {
+            // Android 12+ запрещает поднимать «передний план» из фона — так бывает,
+            // когда система перезапустила убитый процесс: без уведомления службе
+            // не выжить, честнее остановиться
+            lastStatus = "система не дала запустить помощника в фоне: " + t.getMessage();
+            log(lastStatus, true);
+            return false;
+        }
     }
 
     private String coreVersion() {

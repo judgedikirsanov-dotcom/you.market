@@ -17,6 +17,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -27,12 +28,27 @@ import android.widget.TextView;
  * Поиск и карточки работают целиком на телефоне, ничего скачивать не нужно.
  * Ссылки на магазины (карточки) открываются в браузере по умолчанию — покупка
  * проходит там, приложение остаётся целым. Сайт you.market — запасной путь.
+ *
+ * Окно обхода (WebView помощника, в котором открываются поисковики и магазины)
+ * стоит в этом же окне под страницей приложения: сайт видит обычное видимое
+ * окно, как у человека, — отрисовка и подгрузка карточек скриптами работают.
+ *
+ * Антибот: когда поисковик или магазин просит проверку «вы человек», то самое
+ * окно обхода появляется поверх страницы приложения — проверку проходят прямо
+ * в нём, и поиск продолжается сам.
  */
 public final class MainActivity extends Activity {
 
     private static final String APP_URL = "http://127.0.0.1:" + HelperService.PORT + "/";
     private static final int ASK_NOTIF = 7;
+    private static final long CHECK_POLL_MS = 400;   // как часто смотрим, не просит ли кто-нибудь проверку
 
+    private FrameLayout shell;         // окно обхода (снизу) + страница приложения + окно проверки
+    private LinearLayout checkBox;     // окно проверки: окно обхода и подсказка
+    private FrameLayout checkSlot;
+    private TextView checkText;
+    private View checkShown;           // окно обхода, пока оно в окне проверки
+    private int checkSkipped;          // какую просьбу о проверке пользователь закрыл («продолжить поиск»)
     private WebView web;
     private LinearLayout errorBox;
     private TextView errorText;
@@ -40,6 +56,12 @@ public final class MainActivity extends Activity {
         public void run() {
             // служба не поднялась (порт занят) — честный экран с причиной и повтором
             if (!HelperService.running) showError();
+        }
+    };
+    private final Runnable checkWatch = new Runnable() {
+        public void run() {
+            watchCheck();
+            if (shell != null) shell.postDelayed(this, CHECK_POLL_MS);
         }
     };
 
@@ -59,12 +81,16 @@ public final class MainActivity extends Activity {
         super.onResume();
         // старт мог не удаться (порт занят): через полсекунды проверяем и показываем причину
         if (errorBox != null) errorBox.postDelayed(startCheck, 500);
+        // пока приложение на экране — следим за проверкой «вы человек»
+        if (shell != null) shell.post(checkWatch);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         if (errorBox != null) errorBox.removeCallbacks(startCheck);
+        if (shell != null) shell.removeCallbacks(checkWatch);
+        hideCheck();   // окно проверки закрыто; окно обхода остаётся под страницей
     }
 
     @Override
@@ -77,6 +103,11 @@ public final class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        // окно проверки можно закрыть и без проверки — поиск продолжится сам
+        if (checkBox != null && checkBox.getVisibility() == View.VISIBLE) {
+            skipCheck();
+            return;
+        }
         if (web != null && web.canGoBack()) {
             web.goBack();
             return;
@@ -103,6 +134,14 @@ public final class MainActivity extends Activity {
     // ---- интерфейс ----------------------------------------------------------------------
 
     private View buildUi() {
+        shell = new FrameLayout(this);
+        shell.addView(buildPage(), new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        buildCheck();
+        return shell;
+    }
+
+    private ScrollView buildPage() {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(0xfff3f3f3);
         LinearLayout root = new LinearLayout(this);
@@ -190,6 +229,99 @@ public final class MainActivity extends Activity {
         root.addView(errorBox, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT));
         return scroll;
+    }
+
+    // ---- окно проверки «вы человек» --------------------------------------------------------
+
+    /** поверх страницы: подсказка, окно обхода помощника и кнопка «продолжить поиск» */
+    private void buildCheck() {
+        checkBox = new LinearLayout(this);
+        checkBox.setOrientation(LinearLayout.VERTICAL);
+        checkBox.setBackgroundColor(0xfff3f3f3);
+        checkBox.setVisibility(View.GONE);
+
+        checkText = new TextView(this);
+        checkText.setTextSize(15);
+        checkText.setTextColor(0xff2b2b2d);
+        int pad = dp(16);
+        checkText.setPadding(pad, pad, pad, pad);
+        checkBox.addView(checkText, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // сюда кладётся само окно обхода (WebView помощника): страница в нём та, что просит проверку
+        checkSlot = new FrameLayout(this);
+        checkBox.addView(checkSlot, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        Button skip = new Button(this);
+        skip.setText("Продолжить поиск");
+        skip.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { skipCheck(); }
+        });
+        checkBox.addView(skip, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        shell.addView(checkBox, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+    }
+
+    /**
+     * окно обхода живёт в окне приложения. Обычно — снизу, под страницей приложения
+     * (она непрозрачна, окна не видно): для сайта окно как у человека — видимое,
+     * поэтому отрисовка и ленивая подгрузка карточек скриптами работают. Когда
+     * поисковик или магазин просит проверку «вы человек» — то же окно поверх страницы.
+     */
+    private void watchCheck() {
+        WebView view = HelperService.crawlerView();
+        if (view == null || !HelperService.running) {
+            hideCheck();
+            return;
+        }
+        if (!HelperService.checkWhy.isEmpty() && HelperService.checkId() != checkSkipped) {
+            if (checkShown != view) {
+                hideCheck();
+                try {
+                    WebCrawler.detach(view);   // было под страницей — теперь займёт окно проверки
+                    checkSlot.addView(view, new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                    checkShown = view;
+                } catch (Exception e) {
+                    checkShown = null;
+                    return;
+                }
+            }
+            checkText.setText("Поисковик или магазин просит подтверждение, что вы человек.\n" + HelperService.checkWhy
+                    + "\nПройдите проверку в этом окне — поиск продолжится сам.");
+            if (checkBox.getVisibility() != View.VISIBLE) checkBox.setVisibility(View.VISIBLE);
+            return;
+        }
+        hideCheck();
+        if (shell != null && view.getParent() != shell) parkCrawler(view);
+    }
+
+    /** «продолжить поиск»: помощник перестаёт ждать проверки и идёт дальше —
+     *  источник с капчей получит честную «проверка пропущена», окно больше не вернётся */
+    private void skipCheck() {
+        HelperService.skipCheck();
+        checkSkipped = HelperService.checkId();
+        hideCheck();
+    }
+
+    /** окно обхода — под страницей приложения: сайт видит обычное видимое окно */
+    private void parkCrawler(View view) {
+        try {
+            if (view.getParent() != null) WebCrawler.detach(view);
+            shell.addView(view, 0, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        } catch (Exception ignored) { }
+    }
+
+    /** убрать окно проверки; окно обхода возвращается под страницу приложения */
+    private void hideCheck() {
+        if (checkBox != null) checkBox.setVisibility(View.GONE);
+        View view = checkShown;
+        checkShown = null;
+        if (view != null && shell != null) parkCrawler(view);
     }
 
     /**

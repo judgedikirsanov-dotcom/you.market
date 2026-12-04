@@ -51,8 +51,10 @@ public final class ServerLoop implements Runnable {
             try {
                 socket = server.accept();
             } catch (IOException e) {
-                if (running.get()) continue;
-                break;
+                if (!running.get()) break;
+                // ошибка приёма (например, исчерпаны дескрипторы) не должна крутить цикл вхолостую
+                try { Thread.sleep(200); }
+                catch (InterruptedException ie) { break; }
             }
             final Socket s = socket;
             Thread t = new Thread(new Runnable() {
@@ -73,7 +75,7 @@ public final class ServerLoop implements Runnable {
             if (request == null) response = Http.json(400, "{\"error\":\"не понял запрос\"}");
             else {
                 try { response = core.handle(request); }
-                catch (Exception e) { response = Http.json(500, "{\"error\":\"помощник: ошибка «" + e.getMessage() + "\"}"); }
+                catch (Exception e) { response = Http.json(500, "{\"error\":\"помощник: ошибка «" + String.valueOf(e.getMessage()).replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ") + "\"}"); }
             }
             Http.writeResponse(out, response);
         } catch (IOException ignored) {

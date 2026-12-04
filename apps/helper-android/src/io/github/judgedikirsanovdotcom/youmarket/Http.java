@@ -132,6 +132,25 @@ public final class Http {
         catch (java.io.UnsupportedEncodingException e) { return s; }   // UTF-8 всегда есть
     }
 
+    /** значение параметра адреса — как encodeURIComponent в JavaScript (UTF-8) */
+    static String encode(String s) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')'
+                    || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) b.append(c);
+            else if (c <= 0x7f) b.append('%').append(hex(c));
+            else if (c < 0x800) b.append('%').append(hex((char) (0xC0 | (c >> 6)))).append('%').append(hex((char) (0x80 | (c & 0x3f))));
+            else b.append('%').append(hex((char) (0xE0 | (c >> 12)))).append('%').append(hex((char) (0x80 | ((c >> 6) & 0x3f))))
+                    .append('%').append(hex((char) (0x80 | (c & 0x3f))));
+        }
+        return b.toString();
+    }
+
+    private static String hex(char c) {
+        return c < 0x10 ? "0" + Integer.toHexString(c) : Integer.toHexString(c).toUpperCase(Locale.ROOT);
+    }
+
     // ---- запись ответа -----------------------------------------------------------------
 
     public static void writeResponse(OutputStream out, Response r) throws IOException {

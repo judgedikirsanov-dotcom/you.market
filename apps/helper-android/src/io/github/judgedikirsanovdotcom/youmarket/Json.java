@@ -86,7 +86,16 @@ public final class Json {
             i += word.length();
         }
 
+        int depth = 0;
+
         Object value() {
+            // вложенность ограничена: глубокий JSON не должен переполнять стек потока
+            if (++depth > 200) throw new JsonError("JSON: слишком глубокая вложенность");
+            try { return valueAtDepth(); }
+            finally { depth--; }
+        }
+
+        Object valueAtDepth() {
             char c = peek();
             if (c == '{') return object();
             if (c == '[') return array();
