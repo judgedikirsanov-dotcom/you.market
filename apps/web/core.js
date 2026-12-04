@@ -600,8 +600,15 @@ function parseBySource(id, html){
   else if (id === "ozon") r = parseOzonSearch(html);
   else if (id === "ali") r = parseAliRuSearch(html);
   else if (id === "avito") r = parseAvitoSearch(html);
+  // новые площадки (3.11): generic-парсер ссылок — цены им приносит кликовый
+  // проход со страниц товаров (вёрстку площадок не разбираем)
+  else if (id === "wb" || id === "yamarket" || id === "citilink" || id === "dns" ||
+           id === "mvideo" || id === "megamarket" || id === "ebay" || id === "amazon")
+    r = parseGenericHtml(html, null);
   else return [];
-  var market = (id === "ozon" || id === "avito" || id === "ali");
+  var market = (id === "ozon" || id === "avito" || id === "ali" || id === "wb" || id === "yamarket" ||
+                id === "citilink" || id === "dns" || id === "mvideo" || id === "megamarket" ||
+                id === "ebay" || id === "amazon");
   function annotate(list){
     list.forEach(function(it){
       if (it.price != null){ it.priceVia = market ? "market" : null; return; }
@@ -743,6 +750,25 @@ function productHtmlToOffer(url, html, flags){
   if (node && card.available === null) card.available = true;
   if (!price && !og.price) card.notProductPage = true;
   return card;
+}
+
+// отчёт кликового прохода (JSON-LD/OG/текст со СТРАНИЦЫ ТОВАРА, собран
+// помощником по клику на ссылку выдачи) → проверенная карточка-предложение.
+// Цена здесь точная, не «≈ из сниппета»: shopName с хоста, via — источник цены
+function productReportToOffer(po, flags){
+  if (!po || !po.url || !(po.price > 0)) return null;
+  var VIA_RU = { jsonld: "цена из разметки страницы (JSON-LD)", micro: "цена из микро-разметки страницы",
+                 og: "цена из OpenGraph страницы", text: "цена из текста страницы (≈)" };
+  var h = hostOf(po.url) || "web";
+  return {
+    shop: h, shopName: h, platform: "web", priceVia: "page",
+    title: String(po.title || "").slice(0, 300),
+    price: po.price, currency: po.currency || null,
+    url: po.url, image: po.img || null,
+    available: true, vendor: null, tags: [], verified: true,
+    flags: (flags || []).concat([VIA_RU[po.via] || "цена со страницы товара"]),
+    checkedAt: new Date().toISOString()
+  };
 }
 
 // ----------------------------------------------------------------------------
@@ -911,7 +937,26 @@ var ENGINE_DEFS = [
   { id: "avito",  name: "Avito",      market: true,  framable: null,
     url: function(q){ return "https://www.avito.ru/all?q=" + encodeURIComponent(q); } },
   { id: "ali",    name: "AliExpress", market: true,  framable: null,
-    url: function(q){ return "https://aliexpress.ru/wholesale?SearchText=" + encodeURIComponent(q); } }
+    url: function(q){ return "https://aliexpress.ru/wholesale?SearchText=" + encodeURIComponent(q); } },
+  // новые площадки (3.11): парсеров их вёрстки НЕТ намеренно — страницы поиска
+  // разбирает generic-парсер ссылок, а цены с карточек товаров берёт кликовый
+  // проход помощника (JSON-LD/OG на месте товара — стандарты, не классы CSS)
+  { id: "wb",     name: "Wildberries", market: true, framable: null,
+    url: function(q){ return "https://www.wildberries.ru/search?query=" + encodeURIComponent(q); } },
+  { id: "yamarket", name: "Яндекс Маркет", market: true, framable: null,
+    url: function(q){ return "https://market.yandex.ru/search?text=" + encodeURIComponent(q); } },
+  { id: "citilink", name: "Ситилинк", market: true, framable: null,
+    url: function(q){ return "https://www.citilink.ru/search/?text=" + encodeURIComponent(q); } },
+  { id: "dns",    name: "DNS", market: true, framable: null,
+    url: function(q){ return "https://www.dns-shop.ru/search/?q=" + encodeURIComponent(q); } },
+  { id: "mvideo", name: "М.Видео", market: true, framable: null,
+    url: function(q){ return "https://www.mvideo.ru/product-list-page?q=" + encodeURIComponent(q); } },
+  { id: "megamarket", name: "Мегамаркет", market: true, framable: null,
+    url: function(q){ return "https://megamarket.ru/catalog/?q=" + encodeURIComponent(q); } },
+  { id: "ebay",   name: "eBay", market: true, framable: null,
+    url: function(q){ return "https://www.ebay.com/sch/i.html?_nkw=" + encodeURIComponent(q); } },
+  { id: "amazon", name: "Amazon", market: true, framable: null,
+    url: function(q){ return "https://www.amazon.com/s?k=" + encodeURIComponent(q); } }
 ];
 
 function buildEngineUrl(id, q){
@@ -959,7 +1004,7 @@ var FSCore = {
   compareHits: compareHits, hostOf: hostOf, keyOf: keyOf, priceFromText: priceFromText, plural: plural,
   detectSource: detectSource, parseBySource: parseBySource,
   serpCandidateToOffer: serpCandidateToOffer, marketCardToOffer: marketCardToOffer,
-  productHtmlToOffer: productHtmlToOffer,
+  productHtmlToOffer: productHtmlToOffer, productReportToOffer: productReportToOffer,
   // конвейер вкладок + очереди источников + фрейм-панель
   ENGINE_DEFS: ENGINE_DEFS, buildEngineUrl: buildEngineUrl, nextEngine: nextEngine,
   frameFirstQueue: frameFirstQueue, bridgeQueue: bridgeQueue,

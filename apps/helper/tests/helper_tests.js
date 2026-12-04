@@ -314,7 +314,7 @@ console.log("проверка запроса /search");
   eq(err({ sid: "a b", q: "x", sources: [src("yandex")] }), "sid — 1–64 знака [A-Za-z0-9_-]", "sid с пробелом");
   eq(err({ sid: "x".repeat(65), q: "x", sources: [src("yandex")] }), "sid — 1–64 знака [A-Za-z0-9_-]", "sid длиннее 64");
   eq(err({ sid: "a", q: "x", sources: [] }), "sources — непустой массив", "пустой список");
-  eq(err({ sid: "a", q: "x", sources: new Array(13).fill(src("yandex")) }), "источников не больше 12", "13 источников");
+  eq(err({ sid: "a", q: "x", sources: new Array(17).fill(src("yandex")) }), "источников не больше 16", "17 источников");
   eq(err({ sid: "a", q: "x", sources: [{ id: "pornhub", url: "https://example.com/" }] }), "источник «pornhub» помощнику не известен", "неизвестный id");
   eq(err({ sid: "a", q: "x", sources: [{ id: "yandex", url: "not a url" }] }), "yandex: адрес не разбирается", "мусор вместо адреса");
   eq(err({ sid: "a", q: "x", sources: [{ id: "yandex", url: "ftp://yandex.ru/" }] }), "yandex: адрес не http(s)", "ftp");
@@ -330,13 +330,16 @@ console.log("проверка запроса /search");
 
 console.log("таблица источников");
 (function(){
-  const want = ["google", "yandex", "bing", "ddg", "brave", "mojeek", "marginalia", "ozon", "avito", "ali"];
-  eq(H.SOURCE_IDS, want, "источники помощника — 7 поисковиков и 3 маркетплейса, как на странице");
+  const want = ["google", "yandex", "bing", "ddg", "brave", "mojeek", "marginalia",
+                "ozon", "avito", "ali", "wb", "yamarket", "citilink", "dns", "mvideo", "megamarket", "ebay", "amazon"];
+  eq(H.SOURCE_IDS, want, "источники помощника — 7 поисковиков и 11 площадок (3.11), как на странице");
   ok(H.SOURCE_IDS.every((id) => H.SOURCE_NAMES[id]), "у каждого источника есть имя для журнала");
   const bad = H.SOURCE_IDS.filter((id) => !FS.buildEngineUrl(id, "тест") || FB.detectSrcFromHost(new URL(FS.buildEngineUrl(id, "тест")).hostname) !== id);
   ok(bad.length === 0, "адрес каждого источника (core.js) опознаётся таблицей хостов bridge-lib.js как тот же id", bad.join(", "));
-  const unknown = FN.HOSTS.filter((h) => !H.SOURCE_IDS.includes(FB.detectSrcFromHost(h)));
-  ok(unknown.length === 0, "все хосты поддельной сети — известные помощнику источники", unknown.join(", "));
+  // shop-N.example — «магазины» из выдачи (страницы товаров кликового
+  // прохода), не источники поиска: их таблица и не должна знать
+  const unknown = FN.HOSTS.filter((h) => !/^shop-\d+\.example$/.test(h) && !H.SOURCE_IDS.includes(FB.detectSrcFromHost(h)));
+  ok(unknown.length === 0, "все хосты поддельной сети — известные помощнику источники (кроме магазинов выдачи)", unknown.join(", "));
 })();
 
 console.log("свой Chrome: платформы и адреса");
@@ -651,6 +654,28 @@ async function browserTests(){
         const j7 = he.jobs.get("emb7");
         await j7.done_promise;
         eq(j7.done, 1, "поиск своим Chrome после переключений работает");
+
+        // кликовый проход в своём Chrome: по ссылкам выдачи открыты страницы
+        // товаров, цены взяты со страниц (JSON-LD «магазинов»)
+        ok(j7.products > 0, "свой Chrome: кликовый проход принёс цены (" + j7.products + " шт.)",
+           json(j7.results.filter((r) => r.state === "product").slice(0, 2)));
+
+        // антибот в своём Chrome: вкладка показывается человеку, поиск ждёт
+        // проверки и продолжает сам (заглушка перезагружается через 2 с — как
+        // проверка, которую человек прошёл; второй заход — обычная выдача)
+        await search("embv", [src("yandex", "&fsblockonce=1&fsn=4")]);
+        const jv = he.jobs.get("embv");
+        await jv.done_promise;
+        const kinds = jv.results.map((r) => r.state);
+        ok(kinds.indexOf("verify") >= 0, "капча: событие «пройдите проверку» ушло странице (вкладка открыта)", json(kinds));
+        ok(jv.results.some((r) => r.state === "ok" && r.note === "после вашей проверки"),
+           "после проверки выдача подхвачена — поиск продолжился сам", json(kinds));
+        ok(jv.products > 0, "кликовый проход после проверки принёс цены (" + jv.products + " шт.)");
+        const vh = he.ping();
+        ok(vh.engines && vh.engines.yandex && vh.engines.yandex.block >= 1,
+           "статистика: капча Яндекса посчитана (block ≥ 1)", json(vh.engines.yandex));
+        ok(vh.history.length > 0 && vh.history[0].text === Q, "история: запрос записан (" + (vh.history[0] && vh.history[0].text) + ")");
+        ok(fs.existsSync(path.join(embDir, "history.json")), "история — файл в папке данных (переживает перезапуск)");
         await he.stop();
         // главные процессы браузера с профилем папки данных: осиротевших быть
         // не должно (дети убитого тестом процесса замечают смерть родителя
@@ -734,26 +759,44 @@ async function browserTests(){
     ok(mid.status === 200 && mid.json.running === true && mid.json.total === 5, "вид поиска во время обхода: running: true, total: 5", json(mid.json && [mid.json.running, mid.json.total]));
     await job1.done_promise;
     const total = Date.now() - t0;
-    eq(hits(t0), ["yandex.ru", "www.ozon.ru", "www.google.com", "www.bing.com", "lite.duckduckgo.com"], "источники обойдены по одному, по порядку плана");
-    eq(job1.results.map((x) => x.id), ["yandex", "ozon", "google", "bing", "ddg"], "отчёты пришли по порядку источников");
-    ok(job1.results.every((x) => x.state === "ok"), "все пять источников вернули отчёт", json(job1.results.map((x) => [x.id, x.state, x.error])));
+    eq(Array.from(new Set(hits(t0))), ["yandex.ru", "www.ozon.ru", "www.google.com", "www.bing.com", "lite.duckduckgo.com"], "источники обойдены по одному, по порядку плана (без дублей возвратов с товаров)")
+    eq(job1.results.filter((x) => x.state !== "product").map((x) => x.id), ["yandex", "ozon", "google", "bing", "ddg"], "отчёты пришли по порядку источников");
+    // кликовый проход: по ссылкам выдачи открыты страницы товаров, цены взяты
+    // со страниц (JSON-LD «магазинов»), товары — отдельными отчётами product
+    const prods = job1.results.filter((x) => x.state === "product");
+    ok(job1.products === prods.length && prods.length > 0,
+       "кликовый проход: цены со страниц товаров — " + job1.products + " (json(" + prods.length + "))",
+       json(prods.slice(0, 2)));
+    ok(prods.every((p) => p.price > 0 && p.currency === "RUB" && /shop-\d+\.example\/item\//.test(p.url) && p.via === "jsonld"),
+       "товары: цена и валюта из JSON-LD страницы, адрес — «магазин» из выдачи", json(prods[0]));
+    ok(net.hits.some((x) => /shop-\d+\.example/.test(x.host)), "страницы товаров открывались (клики по выдаче)");
     const R = {};
-    job1.results.forEach((x) => { R[x.id] = x; });
-    eq([R.yandex.items, !!(R.yandex.payload.ai && R.yandex.payload.ai.text)], [4, true], "Яндекс: 4 результата и ИИ-ответ");
+    job1.results.forEach((x) => { if (x.state !== "product") R[x.id] = x; });
+    eq([R.yandex.state, R.yandex.items, !!(R.yandex.payload.ai && R.yandex.payload.ai.text)], ["ok", 4, true], "Яндекс: 4 результата и ИИ-ответ");
     eq(R.ozon.items, 6, "Ozon: 6 карточек");
     ok(R.ozon.payload.items.every((it) => it.price > 0 && it.priceVia === "market"), "Ozon: цена каждой карточки — из разметки площадки", json(R.ozon.payload.items[0]));
     eq(R.google.items, 3, "Google: 3 результата");
-    const bingHtml = String(R.bing.payload.html || "");
-    ok(R.bing.items === 0 && /unusual traffic/.test(bingHtml), "Bing с капчей → 0 результатов, html заглушки ушёл странице",
-       "items=" + R.bing.items + ", html " + bingHtml.length + " знаков, адрес " + String(R.bing.payload.url || R.bing.url || "") +
-       ", начало: " + bingHtml.slice(0, 110));
+    // капча — не «0 результатов», а честный отказ с причиной (3.11): без своего
+    // Chrome проверку некому пройти
+    ok(R.bing.state === "err" && /капча \(антибот\)/.test(R.bing.error || ""),
+       "Bing с капчей → честная причина: " + (R.bing.error || "").slice(0, 60));
     eq([R.ddg.items, /Ничего не найдено/.test(R.ddg.payload.html || "")], [0, true], "DuckDuckGo пустой → 0 результатов, html ушёл странице");
-    ok(job1.results.every((x) => FB.validatePayload(x.payload)), "каждый отчёт проходит validatePayload страницы");
-    eq(Array.from(new Set(job1.results.map((x) => x.payload.q))), [Q], "запрос узнаётся на каждом источнике");
-    eq(Array.from(new Set(job1.results.map((x) => x.webdriver))), [false], "для сайтов браузер обычный: navigator.webdriver = false");
-    ok(job1.results.every((x) => x.ms < 15000), "ни один источник не занял больше 15 с", json(job1.results.map((x) => x.ms)));
+    ok(job1.results.filter((x) => x.state === "ok").every((x) => FB.validatePayload(x.payload)), "каждый отчёт проходит validatePayload страницы");
+    eq(Array.from(new Set(job1.results.filter((x) => x.state === "ok").map((x) => x.payload.q))), [Q], "запрос узнаётся на каждом источнике");
+    eq(Array.from(new Set(job1.results.filter((x) => x.state === "ok").map((x) => x.webdriver))), [false], "для сайтов браузер обычный: navigator.webdriver = false");
+    ok(job1.results.every((x) => x.ms < 20000), "ни один источник не занял больше 20 с", json(job1.results.map((x) => x.ms)));
     ok(total < 60000, "весь поиск — быстрее минуты (" + (total / 1000).toFixed(1) + " с)");
-    eq([job1.running, job1.failed, job1.finished > 0], [false, 0, true], "поиск завершён без ошибок");
+    eq([job1.running, job1.failed, job1.finished > 0], [false, 1, true], "поиск завершён; капча посчитана ошибкой с причиной");
+    // вид поиска: цены с товаров — отдельным счётчиком
+    const view1 = (await req(h.port, "GET", "/job/job1", { origin: H.SITE_ORIGIN })).json;
+    ok(view1.products === job1.products, "вид поиска отдаёт счётчик цен с товаров: " + view1.products);
+    // история поисков и статистика источников (самообучение): живут в папке данных
+    const hist = h.ping();
+    ok(hist.history.length > 0 && hist.history[0].text === Q, "история: последний запрос — наш (" + (hist.history[0] && hist.history[0].text) + ")");
+    ok(hist.engines && hist.engines.yandex && hist.engines.yandex.ok >= 1, "статистика: Яндекс отвечал (ok)");
+    ok(hist.engines.bing && hist.engines.bing.err >= 1, "статистика: капча Bing посчитана ошибкой источника");
+    const histFile = JSON.parse(fs.readFileSync(path.join(dataDir, "history.json"), "utf8"));
+    eq(histFile.q[0].text, Q, "история в файле папки данных — переживает перезапуск");
     eq(h.ping().running, false, "браузер закрыт, помощник ждёт");
     ok(fs.existsSync(h.profileDir), "папка профиля создана");
 
@@ -763,24 +806,25 @@ async function browserTests(){
     const L = late.results[0];
     ok(L.state === "ok" && L.items >= 3 && L.loaded === true, "выдача, нарисованная через 0,8 с после загрузки, подобрана", json([L.state, L.items, L.loaded, L.error]));
 
-    // капча, у которой скрипт в голове грузится медленно: парсер стоит на нём,
-    // страница дозревает уже после первых опросов — отчёт должен взять полную
-    // страницу, а не огрызок парсера (так ведёт себя реальная капча на плохом
-    // канале; Chrome 158+ показал ровно этот случай через ORB)
+    // капча, у которой скрипт в голове грузится медленно: страница дозревает
+    // уже после первых опросов — причину «капча» видно только по полной
+    // странице, отчёт обязан дождаться её и честно назвать (3.11: не «0
+    // результатов», а отказ с причиной)
     const sb = run("slowblock", [src("bing", "&fsblock=1&fsscriptslow=2600")]);
     await sb.done_promise;
     const SB = sb.results[0];
-    ok(SB.state === "ok" && SB.items === 0 && /unusual traffic/.test(String(SB.payload.html || "")) &&
-       String(SB.payload.html || "").length > 200,
-       "капча с медленным скриптом в голове — отчёт взял полную страницу, а не огрызок парсера",
-       json([SB.state, SB.items, String(SB.payload.html || "").length, SB.error || ""]));
+    ok(SB.state === "err" && /капча \(антибот\)/.test(SB.error || "") && SB.ms >= 2000,
+       "капча с медленным скриптом в голове — отчёт дождался полной страницы и назвал причину",
+       json([SB.state, SB.error, SB.ms]));
 
     // пауза между источниками
     h.opts.pause = 400;
     t0 = Date.now();
     const pj = run("pause", [src("google", "&fsn=3"), src("bing", "&fsn=3")]);
     await pj.done_promise;
-    const ph = net.hits.filter((x) => x.q === Q && x.at >= t0 && (x.host === "www.google.com" || x.host === "www.bing.com"));
+    const ph = Array.from(new Map(net.hits
+      .filter((x) => x.q === Q && x.at >= t0 && (x.host === "www.google.com" || x.host === "www.bing.com"))
+      .map((x) => [x.host, x])).values());   // первый заход каждого источника: кликовый проход возвращается на выдачу
     h.opts.pause = 0;
     ok(ph.length === 2 && ph[1].at - ph[0].at >= 400, "между источниками — пауза (≥ 400 мс при pause 400)", "заходов " + ph.length + ", интервал " + (ph.length > 1 ? ph[1].at - ph[0].at : -1) + " мс");
 
@@ -804,7 +848,8 @@ async function browserTests(){
     await Promise.all([ja.done_promise, jb.done_promise]);
     ok(ja.cancelled === true && ja.why === "заменён новым поиском", "новый поиск отменяет предыдущий", json([ja.cancelled, ja.why]));
     ok(ja.results.length === 2 && ja.results.every((x) => x.state === "err"), "источники заменённого поиска отмечены ошибкой", json(ja.results.map((x) => x.error)));
-    eq([jb.results.length, jb.results[0].state, jb.results[0].items], [1, "ok", 2], "новый поиск дошёл до конца");
+    const jbSrc = jb.results.filter((r) => r.state !== "product");   // цены кликового прохода — не источники
+    eq([jbSrc.length, jbSrc[0].state, jbSrc[0].items], [1, "ok", 2], "новый поиск дошёл до конца");
     ok(h.current === jb, "текущий поиск — новый");
 
     // сбой сети на одном источнике — остальные обходятся

@@ -33,7 +33,7 @@ console.log("== план по примерам предложения ==");
   ok(p.queries.en === 'SAVA "al pro" bike buy' + MINUS_EN, "Google: " + p.queries.en);
   ok(p.queries.market === "SAVA al pro велосипед", "площадки: " + p.queries.market);
   ok(p.ladder.ru.length === 5 && p.ladder.en.length === 5, "лестница: 5 шагов (" + p.ladder.ru.length + ")");
-  ok(p.sources.join(",") === "yandex,ozon,google", "источники: " + p.sources.join(", "));
+  ok(p.sources.join(",") === "yandex,google,ozon,bing,ddg", "источники: " + p.sources.join(", "));
   ok(p.shoppingUrl === null, "без бюджета адреса Google Shopping нет");
 
   var p2 = FP.buildPlan("sava al pro");
@@ -46,7 +46,7 @@ console.log("== план по примерам предложения ==");
   ok(p3.queries.en === "bike kids buy" + MINUS_EN, "Google: " + p3.queries.en);
   ok(p3.queries.market === "велосипед детский", "площадки: " + p3.queries.market);
   ok(p3.ladder.ru.length === 3, "лестница: 3 шага (" + p3.ladder.ru.length + ")");
-  ok(p3.sources.join(",") === "yandex,ozon,google", "источники: " + p3.sources.join(", "));
+  ok(p3.sources.join(",") === "yandex,google,ozon,bing,ddg", "источники: " + p3.sources.join(", "));
   ok(p3.shoppingUrl === "https://www.google.com/search?q=" + enc("велосипед детский") +
      "&tbm=shop&tbs=mr:1,price:1,ppr_min:0,ppr_max:20000", "Google Shopping с фильтром цены: " + p3.shoppingUrl);
 
@@ -75,11 +75,11 @@ console.log("== намерения и маршрут источников (P10) 
   ok(pc.intent === "choose", "«какой детский велосипед выбрать» → выбрать");
   ok(pc.queries.ru === "какой детский велосипед выбрать" && pc.queries.en === pc.queries.ru,
      "выбрать: вопрос ищется как написан");
-  ok(pc.sources.join(",") === "google,yandex,ddg", "выбрать: Google, Яндекс, DuckDuckGo");
+  ok(pc.sources.join(",") === "google,yandex,bing,ddg", "выбрать: Google, Яндекс, Bing, DuckDuckGo");
   ok(pc.ladder.ru.length === 1 && pc.ladder.ru[0].name === "исходный запрос", "выбрать: один шаг лестницы");
 
   var pr = FP.buildPlan("почему велосипед скрипит");
-  ok(pr.intent === "research" && pr.sources.join(",") === "google,ddg", "«почему …» → изучить: Google, DuckDuckGo");
+  ok(pr.intent === "research" && pr.sources.join(",") === "google,bing,ddg,yandex", "«почему …» → изучить: Google, Bing, DuckDuckGo, Яндекс");
 
   ok(FP.buildPlan("детский велосипед").intent === "choose", "голая категория → выбрать");
   ok(FP.buildPlan("ноутбук 16gb 512gb").intent === "buy", "категория с атрибутами → купить");
@@ -195,26 +195,49 @@ console.log("== бюджет в оценке ==");
 console.log("== адреса источников и «наш» запрос ==");
 (function(){
   var p = FP.buildPlan("велосипед sava al pro");
-  ok(FP.engineUrl(p, "yandex", 0) === "https://yandex.ru/search/?text=" + enc(p.queries.ru), "Яндекс: строгий русский запрос");
-  ok(FP.engineUrl(p, "google", 0) === "https://www.google.com/search?q=" + enc(p.queries.en), "Google: английский запрос");
+  // 3.11: первый заход Яндексу и Google — с именами площадок в запросе:
+  // выдача сразу ведёт на карточки товаров (цены берёт кликовый проход)
+  ok(p.queries.serpRu === "SAVA al pro велосипед ozon wildberries", "Яндексу запрос с площадками: " + p.queries.serpRu);
+  ok(p.queries.serpEn === "SAVA al pro bike amazon", "Google запрос с площадками: " + p.queries.serpEn);
+  ok(FP.engineUrl(p, "yandex", 0) === "https://yandex.ru/search/?text=" + enc(p.queries.serpRu), "Яндекс: первый заход — запрос с площадками");
+  ok(FP.engineUrl(p, "google", 0) === "https://www.google.com/search?q=" + enc(p.queries.serpEn), "Google: первый заход — запрос с площадками");
+  ok(FP.engineUrl(p, "yandex", 1) === "https://yandex.ru/search/?text=" + enc('SAVA "al pro" велосипед купить'), "Яндекс: шаг 1 ослабления — строгий запрос");
   ok(FP.engineUrl(p, "ozon", 0) === "https://www.ozon.ru/search/?text=" + enc("SAVA al pro велосипед"), "Ozon: рыночный запрос");
   ok(FP.engineUrl(p, "avito", 0) === "https://www.avito.ru/all?q=" + enc("SAVA al pro велосипед"), "Авито: рыночный запрос");
-  ok(FP.engineQuery(p, "yandex", 1) === 'SAVA "al pro" велосипед купить', "шаг 1 без минус-слов");
+  ok(FP.engineUrl(p, "wb", 0) === "https://www.wildberries.ru/search?query=" + enc("SAVA al pro велосипед"), "WB: рыночный запрос (новая площадка)");
+  ok(FP.engineUrl(p, "ebay", 0) === "https://www.ebay.com/sch/i.html?_nkw=" + enc("SAVA al pro bike"), "eBay: рыночный запрос по-английски");
+  ok(FP.engineQuery(p, "yandex", 1) === 'SAVA "al pro" велосипед купить', "шаг 1 без минус-слов и площадок");
   ok(FP.engineQuery(p, "yandex", 2) === 'SAVA "al pro" велосипед', "шаг 2 без «купить»");
   ok(FP.engineQuery(p, "yandex", 3) === "SAVA al pro велосипед", "шаг 3 без кавычек");
   ok(FP.engineQuery(p, "yandex", 4) === "SAVA al pro", "шаг 4 без категории");
   ok(FP.engineQuery(p, "yandex", 9) === "SAVA al pro", "за пределами лестницы — последний шаг");
-  ok(FP.engineUrl(p, "bing", 0) === "https://www.bing.com/search?q=" + enc(p.queries.en) + "&count=30", "Bing: английский запрос, count сохранён");
+  ok(FP.engineUrl(p, "bing", 0) === "https://www.bing.com/search?q=" + enc(p.queries.serpEn) + "&count=30", "Bing: английский запрос с площадками, count сохранён");
+  ok(FP.engineQuery(p, "bing", 1) === 'SAVA "al pro" bike buy', "Bing: шаг 1 — строгий без площадок");
   ok(FP.engineQuery(p, "ozon", 3) === "SAVA al pro велосипед", "площадки от лестницы не зависят");
+  var u = FP.buildPlan("велосипед б/у");
+  ok(u.queries.serpRu === "велосипед avito ozon", "б/у: Яндексу подсказки Авито и Ozon: " + u.queries.serpRu);
+  var nr = FP.buildPlan("какой детский велосипед выбрать");
+  ok(!nr.queries.serpRu || nr.queries.serpRu === nr.queries.market, "«выбрать»: без подсказок площадок (обзоры, не магазины)");
 
   ok(FP.isKnownQuery(p, "велосипед sava al pro"), "исходная строка — наш запрос");
   ok(FP.isKnownQuery(p, p.queries.ru), "строгий запрос — наш");
+  ok(FP.isKnownQuery(p, p.queries.serpRu), "запрос с площадками — наш");
   ok(FP.isKnownQuery(p, "SAVA al pro велосипед"), "переписанный поисковиком запрос — наш");
   ok(FP.isKnownQuery(p, 'SAVA "al pro" велосипед купить'), "запрос с кавычками — наш");
   ok(!FP.isKnownQuery(p, "купить iphone 15"), "чужой запрос не наш");
   ok(!FP.isKnownQuery(p, ""), "пустой запрос не наш");
-  var u = FP.buildPlan("велосипед бу до 15 тысяч");
-  ok(FP.isKnownQuery(u, "велосипед б/у купить"), "б/у с наклонной чертой — наш");
+  var u2 = FP.buildPlan("велосипед бу до 15 тысяч");
+  ok(FP.isKnownQuery(u2, "велосипед б/у купить"), "б/у с наклонной чертой — наш");
+})();
+
+console.log("== голый бренд — это покупка (3.11) ==");
+(function(){
+  var p = FP.buildPlan("iphone");
+  ok(p.intent === "buy", "«iphone» без модели → купить: " + p.intent);
+  ok(p.sources.join(",") === "yandex,google,ozon,bing,ddg", "источники: " + p.sources.join(", "));
+  ok(/iphone ozon wildberries/i.test(p.queries.serpRu), "Яндексу: «" + p.queries.serpRu + "»");
+  var p2 = FP.buildPlan("sava");
+  ok(p2.intent === "buy", "«sava» без модели → купить");
 })();
 
 console.log("== журнал и обучение ==");

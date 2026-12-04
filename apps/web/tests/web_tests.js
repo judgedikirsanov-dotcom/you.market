@@ -444,6 +444,92 @@ console.log("== формы слова после числа (строки ста
   ok(flag === "ссылку независимо показали 2 источника: yandex, google", "флаг карточки: «показали 2 источника: …»", flag);
 })();
 
+console.log("== мост: цена со страницы товара (кликовый проход, 3.11) ==");
+(function(){
+  var FB = require("../bridge-lib.js");
+  // фейковый DOM: только те вызовы, что делает productCollect
+  function ldDoc(json, title){
+    return { location: { href: "https://shop.example/item/9" }, title: title || "магазин",
+      querySelector: function(){ return null; },
+      querySelectorAll: function(sel){
+        return sel === 'script[type="application/ld+json"]' ? [{ textContent: json }] : [];
+      } };
+  }
+  var p = FB.productCollect(ldDoc(JSON.stringify(
+    { "@type": "Product", name: "Смартфон Apple iPhone 15 128Gb", image: "https://img.example/1.jpg",
+      offers: { "@type": "Offer", price: 69990, priceCurrency: "RUB" } })));
+  ok(p.price === 69990 && p.currency === "RUB" && p.via === "jsonld" && p.title.indexOf("iPhone 15") >= 0 &&
+     p.img === "https://img.example/1.jpg", "JSON-LD: цена, валюта, название, картинка", JSON.stringify(p));
+  // @graph и список оферов: первый с ценой
+  var p2 = FB.productCollect(ldDoc(JSON.stringify({ "@graph": [
+    { "@type": "WebSite", name: "магазин" },
+    { "@type": "Product", name: "Велосипед", offers: { price: 19900, priceCurrency: "RUB" } }] })));
+  ok(p2.price === 19900 && p2.via === "jsonld", "JSON-LD в @graph: цена найдена", JSON.stringify(p2));
+  // микро-разметка (Avito-стиль): itemprop=price/content
+  function microDoc(){
+    var bySel = { '[itemprop="price"]': { getAttribute: function(){ return "8500"; }, textContent: "8500" },
+                  '[itemprop="priceCurrency"]': { getAttribute: function(){ return "RUB"; }, textContent: "" },
+                  '[itemprop="name"]': { getAttribute: function(){ return null; }, textContent: "Велосипед горный" } };
+    return { location: { href: "https://avito.ru/item_9" }, title: "Авито",
+      querySelector: function(sel){ return bySel[sel] || null; }, querySelectorAll: function(){ return []; } };
+  }
+  var p3 = FB.productCollect(microDoc());
+  ok(p3.price === 8500 && p3.currency === "RUB" && p3.via === "micro", "микро-разметка itemprop: цена и валюта", JSON.stringify(p3));
+  // OpenGraph: product:price:amount + og:title/og:image
+  function ogDoc(){
+    var metas = {
+      'meta[property="product:price:amount"]': { getAttribute: function(k){ return k === "content" ? "129.99" : null; } },
+      'meta[property="product:price:currency"]': { getAttribute: function(k){ return k === "content" ? "USD" : null; } },
+      'meta[property="og:title"]': { getAttribute: function(k){ return k === "content" ? "Road Bike 27.5" : null; } },
+      'meta[property="og:image"]': { getAttribute: function(k){ return k === "content" ? "https://img.example/bike.jpg" : null; } }
+    };
+    return { location: { href: "https://shop.example/bike" }, title: "shop",
+      querySelector: function(sel){ return metas[sel] || null; }, querySelectorAll: function(){ return []; } };
+  }
+  var p4 = FB.productCollect(ogDoc());
+  ok(p4.price === 129.99 && p4.currency === "USD" && p4.via === "og" &&
+     p4.title === "Road Bike 27.5" && p4.img === "https://img.example/bike.jpg",
+     "OpenGraph: цена со страницы, название и картинка", JSON.stringify(p4));
+  // текст — последнее средство: цена в заголовке страницы
+  function textDoc(){
+    return { location: { href: "https://shop.example/x" }, title: "Велосипед горный — 12 500 ₽",
+      querySelector: function(){ return null; }, querySelectorAll: function(){ return []; } };
+  }
+  var p5 = FB.productCollect(textDoc());
+  ok(p5.price === 12500 && p5.currency === "RUB" && p5.via === "text", "текст страницы: цена из заголовка", JSON.stringify(p5));
+  // разворот редиректов выдач в anchorRealUrl — чтобы якорь нашёлся по адресу из отчёта
+  ok(FB.anchorRealUrl({ href: "https://www.google.com/url?q=https%3A%2F%2Fshop.example%2Fa&sa=U" }) === "https://shop.example/a",
+     "anchorRealUrl: Google /url?q=");
+  ok(FB.anchorRealUrl({ href: "//duckduckgo.com/l/?uddg=https%3A%2F%2Fshop.example%2Fb" }) === "https://shop.example/b",
+     "anchorRealUrl: DDG uddg");
+  ok(FB.anchorRealUrl({ href: "https://shop.example/c" }) === "https://shop.example/c", "anchorRealUrl: прямая ссылка");
+  // выбор целей клика: без цены — приоритет, маркетплейсы — выше, один клик на магазин
+  function anchor(href, host){
+    return { href: href, hostname: host, getAttribute: function(){ return null; },
+             setAttribute: function(){}, removeAttribute: function(){},
+             scrollIntoView: function(){}, click: function(){ this.clicked = true; } };
+  }
+  var a1 = anchor("https://www.ozon.ru/product/111", "www.ozon.ru"),
+      a2 = anchor("https://shop.example/bike-1", "shop.example"),
+      a3 = anchor("https://shop.example/bike-2", "shop.example");
+  var serpDoc = { querySelectorAll: function(sel){ return sel === "a[href]" ? [a1, a2, a3] : []; } };
+  var items = [
+    { url: "https://shop.example/bike-1", title: "велосипед с ценой уже в выдаче", price: 100 },
+    { url: "https://shop.example/bike-2", title: "велосипед без цены в выдаче", price: null },
+    { url: "https://www.ozon.ru/product/111", title: "велосипед на Ozon без цены", price: null }
+  ];
+  var targets = FB.pickProductTargets(items, serpDoc, 2);
+  ok(targets.length === 2 &&
+     targets.some(function(t){ return /ozon\.ru/.test(t.url); }) &&
+     targets.some(function(t){ return /bike-2/.test(t.url); }) &&
+     !targets.some(function(t){ return /bike-1/.test(t.url); }),
+     "кликаем: без цены + маркетплейс, один клик на магазин", JSON.stringify(targets.map(function(t){ return t.url; })));
+  // сам клик: по адресу из отчёта, target нормализуется в _self
+  ok(FB.clickByRealUrl("https://shop.example/bike-2", serpDoc) === true && a3.clicked === true,
+     "клик по адресу из отчёта — настоящий click() на якорь");
+  ok(FB.clickByRealUrl("https://no-such.example/x", serpDoc) === false, "якоря нет — честный false");
+})();
+
 console.log("");
 if (failed){ console.log("ПРОВАЛЕНО: " + failed); process.exit(1); }
 console.log("ВСЕ КЛИЕНТСКИЕ ТЕСТЫ ЗЕЛЁНЫЕ (" + passed + " проверок)");

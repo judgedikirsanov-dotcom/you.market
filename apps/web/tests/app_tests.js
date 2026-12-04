@@ -102,6 +102,10 @@ function startServer(){
                               browser: { ok: true, name: "поддельный Edge", version: "1.0" },
                               browsers: [{ name: "поддельный Edge", path: "/x/msedge" },
                                          { name: "поддельный Chrome", path: "/x/chrome" }],
+                              // история поисков и статистика источников (3.11): чипы
+                              // истории на странице, капченные — в конец очереди
+                              history: [{ ts: Date.now(), text: "старый запрос для чипов" }],
+                              engines: { yandex: { ok: 3, err: 0, block: 0 }, bing: { ok: 1, err: 2, block: 3 } },
                               running: false, update: null });
         }
         if (u.pathname.indexOf("/img/") === 0){
@@ -117,10 +121,22 @@ function startServer(){
         }
         if (/^\/job\/[A-Za-z0-9_-]{1,64}$/.test(u.pathname)){
           const sid = u.pathname.slice("/job/".length);
-          return json(200, { sid: sid, running: false, total: 1, done: 1, failed: 0, finished: true,
-                            current: "", results: [{ seq: 1, id: "yandex", state: "ok", payload: yandexPayload(),
-                                                     url: "https://yandex.ru/search/?text=x", items: 3, ms: 120,
-                                                     loaded: true, webdriver: false }] });
+          return json(200, { sid: sid, running: false, total: 1, done: 1, failed: 0, products: 1,
+                            finished: true, current: "",
+                            results: [
+                              // антибот: событие «пройдите проверку» до отчёта (3.11)
+                              { seq: 1, id: "yandex", state: "verify", error: "капча (антибот)", ms: 2100 },
+                              { seq: 2, id: "yandex", state: "ok", payload: yandexPayload(),
+                                url: "https://yandex.ru/search/?text=x", items: 3, ms: 120,
+                                loaded: true, webdriver: false, note: "после вашей проверки" },
+                              // кликовый проход: цена со СТРАНИЦЫ ТОВАРА по ссылке
+                              // выдачи (не «≈ из сниппета»)
+                              { seq: 3, id: "yandex", state: "product",
+                                url: "https://shop-1.example/products/sava-a7l-1",
+                                title: Q + " — вариант 1, велосипед горный Stels 27,5 (страница товара)",
+                                price: 51990, currency: "RUB",
+                                img: IMG_URL + "1.jpg", via: "jsonld", ms: 900 }
+                            ] });
         }
         return sendFile();
       }
@@ -258,6 +274,24 @@ async function run(){
       return n > 0 ? n : null;
     }, 15000);
     ok(!!cards, "карточки товаров собраны (" + cards + " шт.)");
+    // кликовый проход (3.11): цена со страницы товара влитa в карточку — она
+    // показывает точную цену с меткой «со страницы», а не «≈ из сниппета»
+    const pagePrice = await until(async () => {
+      const v = await evalJs("(function(){var s=document.querySelector(\"#out .ec-src[href*='shop-1.example']\");" +
+        "return s&&/51 990/.test(s.textContent)&&/со страницы/.test(s.textContent);})()");
+      return v ? v : null;
+    }, 10000);
+    ok(!!pagePrice, "цена со страницы товара (51 990 ₽, метка «со страницы») — у источника в карточке");
+    // антибот: страница просит пройти проверку (событие verify из /job)
+    const verifyAsked = await evalJs("(function(){return document.body.textContent.indexOf('пройдите проверку')>=0;})()");
+    ok(verifyAsked === true, "сообщение «пройдите проверку» показано (событие антибота)");
+    // история поисков (3.11): чипы под строкой поиска, клик — тот же запрос
+    const hist = await until(async () => {
+      const v = await evalJs("(function(){var h=document.getElementById('hist');" +
+        "return h&&!h.hidden&&/старый запрос для чипов/.test(h.textContent);})()");
+      return v ? v : null;
+    }, 12000);
+    ok(!!hist, "чип истории поисков показан под строкой поиска (клик — тот же запрос)");
     // по завершении поиска лента уходит, остаётся результат по карточкам
     const dashGone = await until(async () => {
       const v = await evalJs("(function(){var d=document.getElementById('helperRun');return d?!d.classList.contains('open'):null;})()");

@@ -34,7 +34,15 @@ const { spawnSync } = require("child_process");
 const HOSTS = ["yandex.ru", "ya.ru", "www.google.com", "google.com", "www.bing.com", "bing.com",
                "lite.duckduckgo.com", "html.duckduckgo.com", "duckduckgo.com", "search.brave.com", "brave.com",
                "www.mojeek.com", "mojeek.com", "marginalia-search.com", "www.ozon.ru", "ozon.ru",
-               "www.avito.ru", "avito.ru", "aliexpress.ru"];
+               "www.avito.ru", "avito.ru", "aliexpress.ru",
+               // новые площадки (3.11): страницы поиска разбирает generic-парсер,
+               // цены с карточек берёт кликовый проход
+               "www.wildberries.ru", "wildberries.ru", "market.yandex.ru", "www.citilink.ru", "citilink.ru",
+               "www.dns-shop.ru", "dns-shop.ru", "www.mvideo.ru", "mvideo.ru", "megamarket.ru",
+               "www.ebay.com", "ebay.com", "www.amazon.com", "amazon.com",
+               // «магазины» из выдачи: страницы товаров для кликового прохода
+               "shop-1.example", "shop-2.example", "shop-3.example", "shop-4.example",
+               "shop-5.example", "shop-6.example"];
 const SITE_HOST = "judgedikirsanov-dotcom.github.io";
 const SITE_PREFIX = "/you.market";
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -144,14 +152,34 @@ function page(host, q, o){
 
 // страница-заглушка «антибот поисковика». fsscriptslow=N — скрипт капчи в
 // голове грузится N миллисекунд (медленная сеть): парсер стоит на нём, и
-// страница «дозревает» только потом — как настоящая капча на плохом канале
-function blockPage(host, q, slow){
+// страница «дозревает» только потом — как настоящая капча на плохом канале.
+// refresh=true — заглушка сама перезагружается через 2 с (как проверка,
+// которую «прошёл» человек): помощник должен подхватить выдачу после неё
+function blockPage(host, q, slow, refresh){
   const yandex = /yandex\.ru$|ya\.ru$/.test(host);
   return "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>Подтверждение</title>" +
+         (refresh ? "<meta http-equiv='refresh' content='5'>" : "") +
          (yandex ? "" : "<script src='https://www.google.com/recaptcha/api.js" + (slow ? "?fsscriptslow=" + slow : "") + "'></script>") + "</head><body>" +
          (yandex ? "<div class='SmartCaptcha'>Подтвердите, что запросы отправлял человек</div>" :
                   "<h1>Our systems have detected unusual traffic from your computer network</h1><div class='g-recaptcha'></div>") +
          "</body></html>";
+}
+
+// страница товара в «магазине» из выдачи — то, что открывает кликовый проход:
+// цена в JSON-LD (schema.org) и OpenGraph-картинка. Без классов CSS — как
+// настоящие карточки: productCollect читает только стандарты
+function productPage(i){
+  const brand = ["Stels", "Forward", "Stark", "Merida", "Trek", "Giant"][i % 6];
+  const price = 12990 + (i % 6) * 750;
+  const name = "Велосипед горный " + brand + " 27,5 — карточка товара";
+  const ld = { "@type": "Product", name: name,
+              image: "https://cdn.example/product-" + (i % 6) + ".jpg",
+              offers: { "@type": "Offer", price: price, priceCurrency: "RUB" } };
+  return "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>" + name + "</title>" +
+         "<meta property='og:title' content='" + name + "'>" +
+         "<meta property='og:image' content='https://cdn.example/product-" + (i % 6) + ".jpg'>" +
+         "</head><body><h1>" + name + "</h1><p>Цена: " + price + " ₽</p>" +
+         "<script type='application/ld+json'>" + JSON.stringify(ld) + "</script></body></html>";
 }
 
 // страница сайта из папки apps/web (+ version.json рядом) — по настоящему
@@ -186,12 +214,23 @@ async function startFakeNet(opts){
   const creds = makeCert(dir, hosts);
   const site = opts.siteDir ? path.resolve(opts.siteDir) : null;
   const hits = [];
+  // «капча, которую прошёл человек» (fsblockonce): первый заход — заглушка с
+  // авто-перезагрузкой, второй — обычная выдача (как после проверки)
+  const seenOnce = new Map();
   const server = https.createServer(creds, (req, res) => {
     const u = new URL(req.url, "https://" + (req.headers.host || "yandex.ru"));
-    const host = String(req.headers.host || "").split(":")[0];
+    const host = String(req.headers.host || "yandex.ru").split(":")[0];
     if (site && host === SITE_HOST){
       hits.push({ host: host, path: u.pathname, q: "", at: Date.now(), site: true });
       return serveSite(req, res, u, site);
+    }
+    // «магазин» из выдачи: страница товара (кликовый проход открывает её)
+    if (/^shop-\d+\.example$/.test(host)){
+      hits.push({ host: host, path: u.pathname, q: "", at: Date.now() });
+      const n = parseInt((u.pathname.match(/item\/(\d+)/) || [])[1] || "1", 10) || 1;
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(productPage(n));
+      return;
     }
     const q = u.searchParams.get("text") || u.searchParams.get("q") || u.searchParams.get("query") || u.searchParams.get("SearchText") || "";
     hits.push({ host: host, path: u.pathname + u.search, q: q, at: Date.now() });
@@ -211,6 +250,17 @@ async function startFakeNet(opts){
       return;
     }
     const send = () => {
+      // капча, которую «прошёл» человек (fsblockonce): первый заход — заглушка,
+      // которая сама перезагружается, второй — обычная выдача
+      if (u.searchParams.get("fsblockonce")){
+        const key = host + u.pathname + u.search;
+        const n = (seenOnce.get(key) || 0) + 1;
+        seenOnce.set(key, n);
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(n === 1 ? blockPage(host, q, 0, true) :
+                 page(host, q, { n: parseInt(u.searchParams.get("fsn") || "6", 10) || 6, late: 0 }));
+        return;
+      }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(u.searchParams.get("fsblock") ? blockPage(host, q, parseInt(u.searchParams.get("fsscriptslow") || "0", 10) || 0) :
               u.searchParams.get("fsblank") ? "<!doctype html><html><body><h1>Ничего не найдено</h1></body></html>" :

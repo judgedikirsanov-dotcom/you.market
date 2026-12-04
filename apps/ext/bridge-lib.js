@@ -263,6 +263,15 @@ function parseBySrc(src, html, doc){
     if (FS && typeof FS.parseBySource === "function") return FS.parseBySource(src, html);
     return [];
   }
+  // новые площадки (3.11): парсера вёрстки НЕТ намеренно — вёрстка меняется;
+  // страница поиска отдаёт ссылки generic-парсером, а цену с карточки товара
+  // берёт кликовый проход помощника (JSON-LD/OG — стандарты, не классы CSS)
+  var GENERIC_HOST = {
+    wb: "wildberries.ru", yamarket: "market.yandex.ru", citilink: "citilink.ru",
+    dns: "dns-shop.ru", mvideo: "mvideo.ru", megamarket: "megamarket.ru",
+    ebay: "ebay.com", amazon: "amazon.com"
+  };
+  if (GENERIC_HOST[src]) return parseGeneric(html, GENERIC_HOST[src]);
   return [];
 }
 
@@ -337,6 +346,7 @@ function extractAi(src, html, doc){
 // ----------------------------------------------------------------------------
 var SRC_HOSTS = [
   [/(^|\.)google\.[a-z.]+$/i, "google"],
+  [/^market\.yandex\.[a-z.]+$/i, "yamarket"],          // до «yandex»: это отдельный источник
   [/(^|\.)yandex\.[a-z.]+$|(^|\.)ya\.ru$/i, "yandex"],
   [/(^|\.)bing\.com$/i, "bing"],
   [/(^|\.)duckduckgo\.com$/i, "ddg"],           // html./lite. — тоже DDG
@@ -346,7 +356,16 @@ var SRC_HOSTS = [
   // маркетплейсы: скрипт-мост работает и на них — цены в рублях летят сами
   [/(^|\.)ozon\.ru$/i, "ozon"],
   [/(^|\.)avito\.ru$/i, "avito"],
-  [/(^|\.)aliexpress\.ru$/i, "ali"]
+  [/(^|\.)aliexpress\.ru$/i, "ali"],
+  // новые площадки (3.11): страница поиска — без парсера вёрстки, ссылки берёт
+  // generic, цену с карточки товара берёт кликовый проход (JSON-LD/OG на месте)
+  [/(^|\.)wildberries\.ru$/i, "wb"],
+  [/(^|\.)citilink\.ru$/i, "citilink"],
+  [/(^|\.)dns-shop\.ru$/i, "dns"],
+  [/(^|\.)mvideo\.ru$/i, "mvideo"],
+  [/(^|\.)megamarket\.ru$/i, "megamarket"],
+  [/(^|\.)ebay\.[a-z.]+$/i, "ebay"],
+  [/(^|\.)amazon\.[a-z.]+$/i, "amazon"]
 ];
 function detectSrcFromHost(host){
   for (var i = 0; i < SRC_HOSTS.length; i++)
@@ -417,6 +436,179 @@ function collect(){
   var ai = src ? extractAi(src, html, document) : null;
   return { src: src, q: q, items: items, ai: ai, html: html };
 }
+
+// ----------------------------------------------------------------------------
+// кликовый проход (3.11) — «как человек»: нашли в выдаче ссылки на карточки
+// товаров, КЛИКНУЛИ по ним, на странице товара взяли цену. Работаем только со
+// стандартами (JSON-LD schema.org, микро-разметка itemprop, OpenGraph) и
+// текстом — вёрстку площадок не разбираем и её смены не боимся.
+// ----------------------------------------------------------------------------
+
+// цена/название/картинка со страницы товара: doc передаётся для тестов,
+// по умолчанию — живой документ. via: jsonld | micro | og | text
+function productCollect(doc){
+  doc = doc || document;
+  var out = { url: (doc.location ? doc.location.href : ""), title: "", price: null,
+              currency: null, img: null, via: "" };
+  function metaVal(sel){
+    var el = doc.querySelector(sel);
+    if (!el) return "";
+    return String(el.getAttribute("content") || el.textContent || "").trim();
+  }
+  function imgOf(v){
+    if (!v) return "";
+    if (typeof v === "string") return v;
+    if (Array.isArray(v) && v.length) return imgOf(v[0]);
+    if (v.url) return String(v.url);
+    return "";
+  }
+  // 1) JSON-LD (schema.org): Product с offers → цена; @graph и списки тоже
+  try {
+    var scripts = doc.querySelectorAll('script[type="application/ld+json"]');
+    for (var i = 0; i < scripts.length && out.price == null; i++){
+      var data = null;
+      try { data = JSON.parse(scripts[i].textContent); } catch(e){ continue; }
+      var nodes = [].concat(data || []);
+      if (data && data["@graph"]) nodes = nodes.concat(data["@graph"]);
+      for (var j = 0; j < nodes.length && out.price == null; j++){
+        var n = nodes[j];
+        if (!n || String(n["@type"] || "").toLowerCase().indexOf("product") < 0) continue;
+        var offers = [].concat(n.offers || []);
+        for (var k = 0; k < offers.length; k++){
+          var o = offers[k];
+          if (!o) continue;
+          var p = o.price != null ? o.price : (o.lowPrice != null ? o.lowPrice : null);
+          if (p == null && o.priceSpecification && o.priceSpecification.price != null)
+            p = o.priceSpecification.price;
+          p = parseFloat(p);
+          if (isFinite(p) && p > 0){
+            out.price = p;
+            out.currency = String(o.priceCurrency || "").toUpperCase() || null;
+          }
+        }
+        if (n.name) out.title = String(n.name).replace(/\s+/g, " ").trim().slice(0, 300);
+        var im = imgOf(n.image);
+        if (im && /^https?:/i.test(im)) out.img = im;
+        if (out.price != null) out.via = "jsonld";
+      }
+    }
+  } catch(e){}
+  // 2) микро-разметка itemprop="price" (стандарт schema.org, не классы CSS)
+  if (out.price == null){
+    try {
+      var pe = doc.querySelector('[itemprop="price"]'),
+          ce = doc.querySelector('[itemprop="priceCurrency"]'),
+          ne = doc.querySelector('[itemprop="name"]');
+      if (pe){
+        var mp = parseFloat(String(pe.getAttribute("content") || pe.textContent || "")
+                            .replace(/[\s\u00a0\u202f]/g, "").replace(",", "."));
+        if (isFinite(mp) && mp > 0){
+          out.price = mp;
+          out.currency = ce ? String(ce.getAttribute("content") || ce.textContent || "").trim().toUpperCase() : null;
+          if (ne && !out.title) out.title = String(ne.textContent || "").trim().slice(0, 300);
+          out.via = "micro";
+        }
+      }
+    } catch(e){}
+  }
+  // 3) OpenGraph: og:title, og:image, product:price:amount / og:price:amount
+  if (out.price == null){
+    var op = metaVal('meta[property="product:price:amount"]') || metaVal('meta[property="og:price:amount"]');
+    var oc = metaVal('meta[property="product:price:currency"]') || metaVal('meta[property="og:price:currency"]');
+    var p2 = parseFloat(op.replace(/[\s\u00a0]/g, "").replace(",", "."));
+    if (isFinite(p2) && p2 > 0){
+      out.price = p2;
+      out.currency = (oc || "").toUpperCase() || null;
+      out.via = "og";
+    }
+  }
+  // 4) текст страницы — последнее средство: заголовок + h1 + описание
+  if (out.price == null){
+    var h1 = "";
+    try { h1 = doc.querySelector("h1") ? (doc.querySelector("h1").textContent || "") : ""; } catch(e){}
+    var txt = (doc.title || "") + " " + h1 + " " + metaVal('meta[name="description"]');
+    var pv = priceFromText(txt, "");
+    if (pv){ out.price = pv.price; out.currency = pv.currency; out.via = "text"; }
+  }
+  // название и картинка — из og, если JSON-LD не дал
+  if (!out.title) out.title = (metaVal('meta[property="og:title"]') || doc.title || "").trim().slice(0, 300);
+  if (!out.img){
+    var oi = metaVal('meta[property="og:image"]');
+    if (/^https?:/i.test(oi)) out.img = oi;
+  }
+  return out;
+}
+
+// развёрнутый адрес якоря: выдачи прячут ссылки за своими редиректорами
+// (/url?q= у Google, uddg у DDG, ck у Bing) — разворачиваем теми же правилами,
+// что и парсеры, чтобы якорь на странице нашёлся по адресу из отчёта
+function anchorRealUrl(a){
+  var h = String(a.href || "");
+  var m;
+  if ((m = /[?&](?:q|u)=(https?[^&"']+)/i.exec(h)))
+    { try { return decodeURIComponent(m[1]); } catch(e){ return m[1]; } }
+  if ((m = /[?&]uddg=([^&"']+)/i.exec(h))){ try { return decodeURIComponent(m[1]); } catch(e){ return m[1]; } }
+  if (/duckduckgo\.com\/l\//i.test(h)) { var d = decodeDdgHref(h); if (d) return d; }
+  if (/bing\.com\/(ck|aclick)/i.test(h)) return decodeBingCk(h) || h;
+  var uy = unwrapYandex(h);
+  return uy || h;
+}
+
+// какие ссылки выдачи КЛИКНУТЬ за ценами: карточки товаров (без цены в самой
+// выдаче), маркетплейсы в приоритете, разные магазины — чтобы карточка в итоге
+// получила цены нескольких площадок. limit — сколько кликов максимум
+var MARKET_LINK_RE = /(^|\.)(ozon\.ru|wildberries\.ru|market\.yandex\.[a-z.]+|aliexpress\.[a-z.]+|citilink\.ru|dns-shop\.ru|mvideo\.ru|megamarket\.ru|avito\.ru|amazon\.[a-z.]+|ebay\.[a-z.]+|sbermegamarket\.ru)$/i;
+function pickProductTargets(items, doc, limit){
+  doc = doc || document;
+  limit = limit || 2;
+  var out = [];
+  try {
+    var anchors = doc.querySelectorAll("a[href]");
+    // индекс: адрес → якорь (первый в документе = выше в выдаче)
+    var byUrl = {};
+    for (var i = 0; i < anchors.length; i++){
+      var a = anchors[i];
+      var real = String(anchorRealUrl(a)).split("#")[0];
+      if (real && !byUrl[real]) byUrl[real] = a;
+    }
+    // лучший кандидат КАЖДОГО магазина (один клик — один магазин): без цены в
+    // выдаче (её и идём узнавать) — приоритет, маркетплейс — выше, позиция — выше
+    var byHost = {};
+    (items || []).forEach(function(it, idx){
+      var u = String((it && it.url) || "").split("#")[0];
+      if (!u || !byUrl[u]) return;
+      var host = String((byUrl[u].hostname || hostOf(u) || "")).replace(/^www\./, "");
+      if (!host) return;
+      var score = (it.price == null ? 3 : 0) + (MARKET_LINK_RE.test(host) ? 2 : 0) + (idx < 5 ? 1 : 0);
+      if (!byHost[host] || score > byHost[host].score)
+        byHost[host] = { url: u, title: String((it && it.title) || "").slice(0, 200), score: score };
+    });
+    out = Object.keys(byHost).map(function(k){ return byHost[k]; })
+      .sort(function(x, y){ return y.score - x.score; });
+  } catch(e){}
+  return out.slice(0, limit);
+}
+
+// настоящий клик по ссылке выдачи: прокрутка к ссылке (как человек), клик
+// без открытия новой вкладки (target временно _self), навигация в этой же
+// вкладке. false — якоря на странице нет
+function clickByRealUrl(url, doc){
+  doc = doc || document;
+  try {
+    var anchors = doc.querySelectorAll("a[href]");
+    for (var i = 0; i < anchors.length; i++){
+      var a = anchors[i];
+      if (String(anchorRealUrl(a)).split("#")[0] !== String(url).split("#")[0]) continue;
+      try { a.scrollIntoView({ block: "center" }); } catch(e){}
+      var was = a.getAttribute("target");
+      a.setAttribute("target", "_self");   // открываем в этой же вкладке
+      a.click();
+      if (was != null) { if (was) a.setAttribute("target", was); else a.removeAttribute("target"); }
+      return true;
+    }
+  } catch(e){}
+  return false;
+}
 // цена из текста результата — логика 1:1 с core.js агрегатора (FS.priceFromText)
 function priceFromText(title, snippet){
   var t = String(title || "") + " " + String(snippet || "");
@@ -440,7 +632,8 @@ function priceFromText(title, snippet){
   return (isFinite(v) && v > 0) ? { price: v, currency: cur } : null;
 }
 // честное происхождение цены: market — парсер площадки, snippet — из выдачи (≈)
-var MARKET_IDS = { ozon: 1, avito: 1, ali: 1 };
+var MARKET_IDS = { ozon: 1, avito: 1, ali: 1, wb: 1, yamarket: 1, citilink: 1,
+                   dns: 1, mvideo: 1, megamarket: 1, ebay: 1, amazon: 1 };
 function priceOfItem(it, src){
   if (it.price != null && isFinite(it.price))
     return { price: it.price, currency: it.currency || (MARKET_IDS[src] ? "RUB" : null),
@@ -526,7 +719,7 @@ function validatePayload(p){
 }
 // src в payload — id источника: 7 поисковиков или маркетплейс с ценами
 function isKnownSrc(src){
-  return /^(google|yandex|bing|ddg|brave|mojeek|marginalia|ozon|avito|ali)$/.test(String(src));
+  return /^(google|yandex|bing|ddg|brave|mojeek|marginalia|ozon|avito|ali|wb|yamarket|citilink|dns|mvideo|megamarket|ebay|amazon)$/.test(String(src));
 }
 
 var api = {
@@ -539,6 +732,8 @@ var api = {
   detectSrcFromHost: detectSrcFromHost, detectQueryFromSearch: detectQueryFromSearch,
   collect: collect, buildPayload: buildPayload, legacyCopy: legacyCopy,
   priceFromText: priceFromText, priceOfItem: priceOfItem,
+  productCollect: productCollect, anchorRealUrl: anchorRealUrl,
+  pickProductTargets: pickProductTargets, clickByRealUrl: clickByRealUrl,
   validatePayload: validatePayload, b64url: b64url, relayHash: relayHash,
   RELAY_MAX_URL: RELAY_MAX_URL
 };

@@ -215,6 +215,9 @@ function detectIntent(q, ents){
   if (CHOOSE_RE.test(q)) return "choose";
   if (RESEARCH_RE.test(q)) return "research";
   if (ents.brand && (ents.model || ents.category)) return "buy";
+  // голый бренд («iphone», «sava») — за ним стоят товары: карточки моделей
+  // с ценами полезнее обзоров (3.11: раньше уходил в «изучить» и терялся)
+  if (ents.brand) return "buy";
   // «ноутбук 16gb 512gb», «кроссовки 42» — конфигурация уже выбрана, это покупка
   if (ents.category && ents.attrs.length) return "buy";
   if (ents.category) return "choose";
@@ -274,15 +277,18 @@ function buildLadder(ents, lang, intent){
   return out;
 }
 
-// P10: три-четыре источника по намерению вместо десяти вкладок
+// P10: источники по намерению. Покупка — шире всех: поисковики ведут на
+// карточки товаров (цены берёт кликовый проход), Ozon — прямой площадкой;
+// «выбрать» и «изучить» — поисковики (обзоры важнее цен), б/у — Авито
 function routeSources(intent){
   if (intent === "used") return ["avito", "yandex", "google"];
-  if (intent === "choose") return ["google", "yandex", "ddg"];
-  if (intent === "research") return ["google", "ddg"];
-  return ["yandex", "ozon", "google"];
+  if (intent === "choose") return ["google", "yandex", "bing", "ddg"];
+  if (intent === "research") return ["google", "bing", "ddg", "yandex"];
+  return ["yandex", "google", "ozon", "bing", "ddg"];
 }
 
-var MARKET = { ozon: 1, avito: 1, ali: 1 };
+var MARKET = { ozon: 1, avito: 1, wb: 1, yamarket: 1, citilink: 1, dns: 1, mvideo: 1, megamarket: 1 };
+var MARKET_EN = { ali: 1, ebay: 1, amazon: 1 };   // англоязычные площадки
 var SERP_RU = { yandex: 1 };      // русский запрос — Яндексу, остальным поисковикам — английский
 
 function coreBuildUrl(id, q){
@@ -307,6 +313,11 @@ function buildPlan(raw){
       market: buildQuery(ents, "ru", intent, MARKET_FLAGS),
       marketEn: buildQuery(ents, "en", intent, MARKET_FLAGS)
     };
+    // имена площадок прямо в запросе поисковика (3.11): выдача сразу ведёт на
+    // карточки товаров — кликовому проходу не надо искать их по всей выдаче.
+    // Б/у ищет на Авито, новое — Ozon/WB; Google — по-английски с Amazon
+    queries.serpRu = queries.market + (intent === "used" ? " avito ozon" : " ozon wildberries");
+    queries.serpEn = queries.marketEn + (intent === "used" ? " craigslist" : " amazon");
     ladder = { ru: buildLadder(ents, "ru", intent), en: buildLadder(ents, "en", intent) };
   } else {
     // «выбрать» и «изучить»: вопрос ищется как написан — «какой детский
@@ -336,14 +347,22 @@ function buildPlan(raw){
 }
 
 // текст запроса для источника на шаге лестницы: площадкам — короткий «рыночный»
-// запрос без кавычек, минус-слов и «купить», поисковикам — свой диалект
+// запрос без кавычек, минус-слов и «купить», поисковикам — свой диалект.
+// Первый заход Яндексу и Google — с именами площадок в запросе: выдача сразу
+// с карточками товаров; шаги ослабления — прежние, без подсказок (3.11)
 function engineQuery(plan, id, step){
   if (!plan) return null;
   if (MARKET[id]) return plan.queries.market;
+  if (MARKET_EN[id]) return plan.queries.marketEn;
   var lad = SERP_RU[id] ? plan.ladder.ru : plan.ladder.en;
   if (!lad.length) return null;
   var st = lad[Math.max(0, Math.min(step || 0, lad.length - 1))];
-  return st ? st.q : null;
+  var q = st ? st.q : null;
+  if (!step){
+    if (SERP_RU[id] && plan.queries.serpRu) q = plan.queries.serpRu;
+    else if (!SERP_RU[id] && plan.queries.serpEn) q = plan.queries.serpEn;
+  }
+  return q;
 }
 
 function engineUrl(plan, id, step){
@@ -490,7 +509,8 @@ function isKnownQuery(plan, text){
   var t = qnorm(text);
   if (!t) return false;
   var known = [plan.raw, plan.normalized, plan.layoutFixed, plan.phrase,
-               plan.queries.ru, plan.queries.en, plan.queries.market, plan.queries.marketEn]
+               plan.queries.ru, plan.queries.en, plan.queries.market, plan.queries.marketEn,
+               plan.queries.serpRu, plan.queries.serpEn]
     .concat(plan.ladder.ru.map(function(s){ return s.q; }), plan.ladder.en.map(function(s){ return s.q; }));
   for (var i = 0; i < known.length; i++) if (qnorm(known[i]) === t) return true;
   // поисковик мог переписать запрос (убрать кавыки, переставить слова):

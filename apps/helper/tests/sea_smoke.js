@@ -227,9 +227,13 @@ async function startExe(args, setup, env){
       const after = await req(h.port, "GET", "/ping");
       ok(!!(after.json && after.json.browser && /^\d+/.test(after.json.browser.version || "")), "/ping называет версию браузера", json(after.json && after.json.browser));
       ok(!!(after.json && after.json.running === false), "после поиска помощник свободен", json(after.json));
-      eq(job && job.results.map((r) => r.id + ":" + r.state), ["yandex:ok", "google:ok"], "оба источника обойдены, по порядку", json(job && job.results.map((r) => r.id + ":" + (r.error || r.state))));
-      eq(job && job.results.map((r) => r.items), [3, 2], "число результатов на страницах", json(job && job.results.map((r) => r.items)));
-      ok(!!job && job.results.every((r) => r.webdriver === false), "браузер для источников выглядит как обычный (navigator.webdriver = false)", json(job && job.results.map((r) => r.webdriver)));
+      const srcR = (job && job.results.filter((r) => r.state !== "product")) || [];
+      // кликовый проход (3.11): цены со страниц товаров идут отдельными
+      // отчётами product — источников они не добавляют
+      eq(srcR.map((r) => r.id + ":" + r.state), ["yandex:ok", "google:ok"], "оба источника обойдены, по порядку", json(job && job.results.map((r) => r.id + ":" + (r.error || r.state))));
+      eq(!!job && job.products > 0, true, "кликовый проход принёс цены со страниц товаров (" + ((job && job.products) || 0) + " шт.)");
+      eq(srcR.map((r) => r.items), [3, 2], "число результатов на страницах", json(job && job.results.map((r) => r.items)));
+      ok(srcR.every((r) => r.webdriver === false), "браузер для источников выглядит как обычный (navigator.webdriver = false)", json(job && job.results.map((r) => r.webdriver)));
       const yandex = job && job.results.find((r) => r.id === "yandex");
       ok(!!yandex && /^https:\/\/yandex\.ru\/search\/\?text=/.test(yandex.url), "вкладка была на настоящем адресе источника", yandex && yandex.url);
       ok(!!yandex && yandex.payload.items.length === 3 && /shop-1\.example/.test(yandex.payload.items[0].url), "отчёт собран вшитой библиотекой страницы (FSBridge.collect)", json(yandex && yandex.payload.items[0]));
@@ -308,9 +312,11 @@ async function startExe(args, setup, env){
         const r = await req(h.port, "GET", "/job/sea-embedded");
         return r.json && r.json.finished ? r.json : null;
       }, 90000, 250);
-      eq(job && job.results.map((r) => r.id + ":" + r.state), ["yandex:ok", "google:ok"],
+      const srcE = (job && job.results.filter((r) => r.state !== "product")) || [];
+      eq(srcE.map((r) => r.id + ":" + r.state), ["yandex:ok", "google:ok"],
          "оба источника обойдены фоновыми вкладками сессии своего Chrome", json(job && job.results.map((r) => r.id + ":" + (r.error || r.state))));
-      ok(!!job && job.results.every((r) => r.webdriver === false),
+      eq(!!job && job.products > 0, true, "и кликовый проход принёс цены (" + ((job && job.products) || 0) + " шт.)");
+      ok(srcE.every((r) => r.webdriver === false),
          "свой Chrome для источников выглядит как обычный браузер (webdriver = false)", json(job && job.results.map((r) => r.webdriver)));
       ok(h.out().indexOf("Chrome (свой)") > 0, "журнал собранного файла называет сессию своего Chrome");
       const ex = await h.stop();

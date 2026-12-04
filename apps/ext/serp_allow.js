@@ -42,7 +42,17 @@ var SERP_SITES = [
   // маркетплейсы: скрипт-мост разбирает и их — цены летят сами
   { hosts: ["www.ozon.ru", "ozon.ru"], path: "/search", param: "text" },
   { hosts: ["www.avito.ru", "avito.ru"], path: "/all", param: "q" },
-  { hosts: ["aliexpress.ru"], path: "/wholesale", param: "SearchText" }
+  { hosts: ["aliexpress.ru"], path: "/wholesale", param: "SearchText" },
+  // новые площадки (3.11): парсера вёрстки нет — ссылки берёт generic-парсер,
+  // цены с карточек товаров приносит кликовый проход помощника
+  { hosts: ["www.wildberries.ru", "wildberries.ru"], path: "/search", param: "query" },
+  { hosts: ["market.yandex.ru"], path: "/search", param: "text" },
+  { hosts: ["www.citilink.ru", "citilink.ru"], path: "/search", param: "text" },
+  { hosts: ["www.dns-shop.ru", "dns-shop.ru"], path: "/search", param: "q" },
+  { hosts: ["www.mvideo.ru", "mvideo.ru"], path: "/product-list-page", param: "q" },
+  { hosts: ["megamarket.ru"], path: "/catalog", param: "q" },
+  { hosts: ["www.ebay.com", "ebay.com"], path: "/sch", param: "_nkw" },
+  { hosts: ["www.amazon.com"], path: "/s", param: "k" }
 ];
 
 // URL или null (неразборчивый адрес — не из списка)

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Честный фильтр выдачи — мост",
-  "version": "3.10.0",
+  "version": "3.11.0",
   "description": "Мост для сайта «честный поиск товаров»: открывает вкладки выдачи с запросом сайта, принимает от них отчёты и закрывает ТОЛЬКО свои вкладки. Обычные поиски пользователя расширение не читает и не трогает.",
   "permissions": ["tabs", "storage"],
   "background": { "service_worker": "bg.js" },
@@ -40,7 +40,20 @@
         "https://ozon.ru/search*",
         "https://www.avito.ru/all*",
         "https://avito.ru/all*",
-        "https://aliexpress.ru/wholesale*"
+        "https://aliexpress.ru/wholesale*",
+        "https://www.wildberries.ru/search*",
+        "https://wildberries.ru/search*",
+        "https://market.yandex.ru/search*",
+        "https://www.citilink.ru/search*",
+        "https://citilink.ru/search*",
+        "https://www.dns-shop.ru/search*",
+        "https://dns-shop.ru/search*",
+        "https://www.mvideo.ru/product-list-page*",
+        "https://mvideo.ru/product-list-page*",
+        "https://megamarket.ru/catalog*",
+        "https://www.ebay.com/sch*",
+        "https://ebay.com/sch*",
+        "https://www.amazon.com/s*"
       ],
       "js": ["bridge-lib.js", "content-serp.js"],
       "run_at": "document_idle"
