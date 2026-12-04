@@ -2059,21 +2059,39 @@ function createHelper(opts){
         H.warm = null;
         await w;
       }
-      // обновление реестра прервано этим поиском: его браузер (если был) живёт
-      // на том же профиле — даём ему секунды свернуться, чтобы не спорить о профиле
+      // обновление реестра прервано этим поиском, а его браузер живёт на том
+      // же профиле: два Chrome о профиль спорят (на Windows проигравший молча
+      // умирает и обход падает) — поднимись он уже, забираем его вместе с
+      // профилем; вкладки обновления закроет его уход. Своим Chrome (общая
+      // сессия) вкладки не мешают — просто ищем дальше
       if (registryJob){
-        try { await Promise.race([registryJob.done, new Promise((r) => { setTimeout(r, 3000); })]); } catch (e){}
+        const rb = registryJob.browser;
+        if (!(rb && rb.session)){
+          let take = rb && !rb.dead ? rb : null;
+          if (!take){
+            // браузер ещё поднимается (или обновление уже кончилось): недолго
+            // ждём либо его, либо конца обновления
+            const till = Date.now() + 15000;
+            while (registryJob && !registryJob.browser && Date.now() < till)
+              await new Promise((r) => { setTimeout(r, 100); });
+            const rb2 = registryJob && registryJob.browser;
+            if (rb2 && !rb2.session && !rb2.dead) take = rb2;
+          }
+          if (take){ take.adopted = true; b = job.browser = take; }
+        }
       }
-      if (H.browser.embedded){
-        // один свой Chrome на сессию: окно --app живёт, обход — фоновыми
-        // вкладками; между поисками ничего не перезапускается
-        b = job.browser = await ensureApp();
-      } else {
-        // обход системным браузером — без всплывающих окон: браузер поднимается
-        // невидимым и закрывается сам (окна «открылось-погасло» никому не нужны).
-        // Ключ --headed показывает окна — для отладки
-        b = job.browser = await launchBrowser({ path: H.browser.path, name: H.browser.name, args: H.opts.browserArgs,
-                                                profile: H.profileDir, headless: H.opts.headless !== false, log: log });
+      if (!b){
+        if (H.browser.embedded){
+          // один свой Chrome на сессию: окно --app живёт, обход — фоновыми
+          // вкладками; между поисками ничего не перезапускается
+          b = job.browser = await ensureApp();
+        } else {
+          // обход системным браузером — без всплывающих окон: браузер поднимается
+          // невидимым и закрывается сам (окна «открылось-погасло» никому не нужны).
+          // Ключ --headed показывает окна — для отладки
+          b = job.browser = await launchBrowser({ path: H.browser.path, name: H.browser.name, args: H.opts.browserArgs,
+                                                  profile: H.profileDir, headless: H.opts.headless !== false, log: log });
+        }
       }
       H.browser.version = b.version.replace(/^[^0-9]*/, "") || H.browser.version;
       if (job.cancelled) throw new Error("отменено");
@@ -2306,15 +2324,9 @@ function createHelper(opts){
     } catch (e){ return null; }
   }
   function cancelRegistry(){
-    if (!registryJob) return;
-    registryJob.cancelled = true;
-    // браузер обновления живёт на том же профиле, что и браузер поиска:
-    // убираем именно владельцев профиля — killProc не берёт дерево Chrome на
-    // Windows (убитый запускатель профиль не освобождает). Со своим Chrome
-    // (общая сессия) вкладки закроет сам уход обновления
-    const b = registryJob.browser;
-    if (b && !b.session && H.profileDir && H.browser)
-      try { killProfileOwners(H.profileDir, H.browser.path); } catch (e){}
+    // только флаг: браузер обновления не убиваем — поиск заберёт его себе
+    // (runJob), а вкладки обновления закроет его собственный уход
+    if (registryJob) registryJob.cancelled = true;
   }
   // обновление реестра при запуске: по последней теме поисков пользователя
   // (плюс регион) поисковики показывают, кто продаёт; новые магазины помощник
@@ -2386,7 +2398,7 @@ function createHelper(opts){
       if (b && !b.cdp.closed){
         for (const t of pool){ try { await b.cdp.send("Target.closeTarget", { targetId: t.targetId }, null, 2000); } catch (e){} }
       }
-      if (b && !b.session){ try { await b.close(); } catch (e){} }
+      if (b && !b.session && !b.adopted){ try { await b.close(); } catch (e){} }
       job.running = false; job.finished = Date.now();
       registryJob = null;
       log("реестр магазинов: всего " + reg.stores.length + " магазинов (" + ((Date.now() - t0) / 1000).toFixed(1) + " с)");
