@@ -2269,7 +2269,11 @@ function createHelper(opts){
         })();
       };
       const takeTab = async function(){
-        const t = freeTabs.pop() || await openTab(b);
+        while (freeTabs.length){
+          const t = freeTabs.pop();
+          if (!t.bad) return t;   // вкладка с транзитным сбоем не переиспользуется
+        }
+        const t = await openTab(b);
         if (!tabs.some((x) => x.targetId === t.targetId)) tabs.push(t);
         return t;
       };
@@ -2283,18 +2287,23 @@ function createHelper(opts){
           active.add(key);
           job.current = Array.from(active).join(",");
           r = await visitSource(b, tab.sessionId, src, job);
-          // сессия умерла на этом источнике (браузер убили/закрыли): флаг dead
-          // ставится замыканием сокета — чуть позже отказа, поэтому сначала
-          // даём ему установиться. Мигнул сокет, CDP не ответил за таймаут или
-          // сеть отменила переход (ERR_ABORTED — нагрузка, не сайт) — источник
-          // вернётся в очередь на одну попытку; настоящий уход браузера — в
-          // очередь после перезапуска (или честная ошибка в системном, ниже).
-          // Живой тест: под нагрузкой Google получал транзитный отказ и источник
-          // терял результаты, хотя браузер был жив
-          if (r.state === "err" && (b.dead || /браузер закрыл соединение|браузер закрылся|не ответил за|net::ERR_ABORTED/i.test(r.error || ""))){
+          // сбой источника при живом браузере — транзитный или настоящий —
+          // по тексту не отличить (сокет мигнул, CDP не ответил, вкладка умерла
+          // под нагрузкой, сеть отменила переход — или сайт правда недоступен).
+          // Поэтому ЛЮБОЙ первый сбой — одна повторная попытка в очереди:
+          // транзитный пройдёт, настоящий повторится и отчитается честно.
+          // Вкладка при этом помечается плохой и не переиспользуется. Уход
+          // браузера (флаг dead ставится замыканием сокета — чуть позже отказа,
+          // даём установиться) — источник в очередь после перезапуска (или
+          // честная ошибка в системном браузере, ниже)
+          if (r.state === "err" && !/отменено/.test(r.error || "")){
             await sleep(300);
             if (b.dead) return { state: "err", error: r.error || "браузер закрылся", dead: true };
-            if (!src.requeued){ src.requeued = 1; return { state: "err", error: r.error, requeue: true }; }
+            if (!src.requeued && tab){
+              src.requeued = 1;
+              tab.bad = 1;   // вкладка с транзитным сбоем подозрительна — новая попытка откроет свежую
+              return { state: "err", error: r.error, requeue: true };
+            }
           }
           if (r.state === "blocked") r = await unblock(job, b, tab, src, r);
           log("  " + srcLabel(src) + ": " + describeResult(r));
@@ -2327,15 +2336,18 @@ function createHelper(opts){
             }
           }
         } catch (e){
-          // исключение среди обхода (вкладка не открылась — соединение умерло):
-          // флаг dead ставится закрытием сокета — даём ему установиться;
-          // браузер жив, а сбой транзитный (сокет, таймаут CDP, отмена сети) —
-          // источник в очередь на одну попытку; иначе — честная ошибка
+          // исключение среди обхода (вкладка не открылась и т. п.): как и со
+          // сбоем visitSource — живой браузер даёт одну повторную попытку,
+          // умерший — источник в очередь после перезапуска; иначе — честная ошибка
           const msg = String(e && e.message || e);
-          if (b.dead || /браузер закрыл соединение|браузер закрылся|не ответил за|net::ERR_ABORTED/i.test(msg)){
+          if (!/отменено/.test(msg)){
             await sleep(300);
             if (b.dead) return { state: "err", error: msg, dead: true };
-            if (!src.requeued){ src.requeued = 1; return { state: "err", error: msg, requeue: true }; }
+            if (!src.requeued){
+              src.requeued = 1;
+              if (tab) tab.bad = 1;
+              return { state: "err", error: msg, requeue: true };
+            }
           }
           r = { state: "err", ms: 0, error: msg.slice(0, 200) };
           log("  " + srcLabel(src) + ": " + describeResult(r));

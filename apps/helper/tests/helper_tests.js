@@ -814,9 +814,15 @@ async function browserTests(){
        "проверка цен идёт и по ссылкам выдачи, и по карточкам площадки (Ozon)", json(prods.map((p) => p.url).slice(0, 8)));
     ok(net.hits.some((x) => /shop-\d+\.example/.test(x.host)), "страницы товаров открывались (фоновые вкладки проверки)");
     const R = {};
-    job1.results.forEach((x) => { if (x.state !== "product") R[x.id] = x; });
-    eq([R.yandex.state, R.yandex.items, !!(R.yandex.payload.ai && R.yandex.payload.ai.text)], ["ok", 4, true], "Яндекс: 4 результата и ИИ-ответ");
-    eq(R.ozon.items, 6, "Ozon: 6 карточек");
+    // отчёты ИСТОЧНИКОВ (ok/err): события проверки цен — checked (страница
+    // товара без цены) и verify — несут id источника, но исходом источника
+    // не являются и не должны затирать его отчёт с выдачей (в конвейере
+    // «checked» Яндекса затирал ok, payload становился undefined — TypeError)
+    job1.results.forEach((x) => { if (x.state === "ok" || x.state === "err") R[x.id] = x; });
+    eq([R.yandex.state, R.yandex.items, !!(R.yandex.payload && R.yandex.payload.ai && R.yandex.payload.ai.text)],
+       ["ok", 4, true], "Яндекс: 4 результата и ИИ-ответ");
+    ok(R.ozon && R.ozon.items === 6, "Ozon: 6 карточек",
+       json(job1.results.map((r) => [r.id, r.state, (r.error || "").slice(0, 60)])));
     ok(R.ozon.payload.items.every((it) => it.price > 0 && it.priceVia === "market"), "Ozon: цена каждой карточки — из разметки площадки", json(R.ozon.payload.items[0]));
     ok(R.google && R.google.items === 3, "Google: 3 результата",
        json(job1.results.map((r) => [r.id, r.state, (r.error || "").slice(0, 60)])));
@@ -906,7 +912,9 @@ async function browserTests(){
     eq([cr.status, cr.json.cancelled], [200, true], "POST /cancel подтверждает отмену");
     await cj.done_promise;
     ok(Date.now() - tc < 3000, "отмена останавливает поиск сразу, не дожидаясь медленной страницы", (Date.now() - tc) + " мс");
-    eq(cj.results.map((x) => [x.id, x.state, x.error]), [["yandex", "err", "отменено"], ["google", "err", "отменено"]], "все источники отменённого поиска — «отменено»");
+    eq(cj.results.map((x) => [x.id, x.state, x.error]).sort(),
+       [["google", "err", "отменено"], ["yandex", "err", "отменено"]].sort(),
+       "все источники отменённого поиска — «отменено» (порядок отчётов — параллельный)");
     ok(cj.browser === null && h.ping().running === false, "браузер отменённого поиска закрыт");
 
     // новый поиск заменяет предыдущий
@@ -921,11 +929,15 @@ async function browserTests(){
     eq([jbSrc.length, jbSrc[0].state, jbSrc[0].items], [1, "ok", 2], "новый поиск дошёл до конца");
     ok(h.current === jb, "текущий поиск — новый");
 
-    // сбой сети на одном источнике — остальные обходятся
+    // сбой сети на одном источнике — остальные обходятся; по идам, а не по
+    // порядку: параллельный обход и повторная попытка сбойного источника
+    // меняют порядок отчётов
     const nj = run("neterr", [src("yandex", "&fsdrop=1"), src("mojeek", "&fsn=3")]);
     await nj.done_promise;
-    ok(nj.results[0].state === "err" && /^сеть: net::/.test(nj.results[0].error), "обрыв соединения → отчёт об ошибке «сеть: …»", json(nj.results[0].error));
-    eq([nj.results[1].id, nj.results[1].state, nj.results[1].items], ["mojeek", "ok", 3], "после сбойного источника поиск идёт дальше");
+    const NY = nj.results.find((r) => r.id === "yandex");
+    const NM = nj.results.find((r) => r.id === "mojeek");
+    ok(NY && NY.state === "err" && /^сеть: net::/.test(NY.error || ""), "обрыв соединения → отчёт об ошибке «сеть: …» (после одной повторной попытки)", json(NY && NY.error));
+    eq([NM.id, NM.state, NM.items], ["mojeek", "ok", 3], "после сбойного источника поиск идёт дальше");
     eq([nj.done, nj.failed], [1, 1], "счётчики: один отчёт, одна ошибка");
 
     // браузер закрыли снаружи — поиск не виснет, следующий работает
