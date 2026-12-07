@@ -2285,11 +2285,13 @@ function createHelper(opts){
           r = await visitSource(b, tab.sessionId, src, job);
           // сессия умерла на этом источнике (браузер убили/закрыли): флаг dead
           // ставится замыканием сокета — чуть позже отказа, поэтому сначала
-          // даём ему установиться. Соединение мигнуло, а браузер жив —
-          // источник вернётся в очередь на одну попытку; настоящий уход
-          // браузера — источник в очередь после перезапуска (или честная
-          // ошибка в системном браузере, ниже)
-          if (r.state === "err" && (b.dead || /браузер закрыл соединение|браузер закрылся/.test(r.error || ""))){
+          // даём ему установиться. Мигнул сокет, CDP не ответил за таймаут или
+          // сеть отменила переход (ERR_ABORTED — нагрузка, не сайт) — источник
+          // вернётся в очередь на одну попытку; настоящий уход браузера — в
+          // очередь после перезапуска (или честная ошибка в системном, ниже).
+          // Живой тест: под нагрузкой Google получал транзитный отказ и источник
+          // терял результаты, хотя браузер был жив
+          if (r.state === "err" && (b.dead || /браузер закрыл соединение|браузер закрылся|не ответил за|net::ERR_ABORTED/i.test(r.error || ""))){
             await sleep(300);
             if (b.dead) return { state: "err", error: r.error || "браузер закрылся", dead: true };
             if (!src.requeued){ src.requeued = 1; return { state: "err", error: r.error, requeue: true }; }
@@ -2327,10 +2329,10 @@ function createHelper(opts){
         } catch (e){
           // исключение среди обхода (вкладка не открылась — соединение умерло):
           // флаг dead ставится закрытием сокета — даём ему установиться;
-          // браузер жив, а соединение мигнуло — источник в очередь на одну
-          // попытку; иначе — источник честно отчитывается ошибкой
+          // браузер жив, а сбой транзитный (сокет, таймаут CDP, отмена сети) —
+          // источник в очередь на одну попытку; иначе — честная ошибка
           const msg = String(e && e.message || e);
-          if (b.dead || /браузер закрыл соединение|браузер закрылся/.test(msg)){
+          if (b.dead || /браузер закрыл соединение|браузер закрылся|не ответил за|net::ERR_ABORTED/i.test(msg)){
             await sleep(300);
             if (b.dead) return { state: "err", error: msg, dead: true };
             if (!src.requeued){ src.requeued = 1; return { state: "err", error: msg, requeue: true }; }
@@ -2355,7 +2357,7 @@ function createHelper(opts){
             const src = queue.shift();
             const r = await crawlSource(src);
             if (r.dead) failed.push(src);
-            else if (r.requeue) queue.push(src);   // соединение мигнуло — одна попытка заново
+            else if (r.requeue) queue.push(src);   // транзитный сбой — одна попытка заново
           }
         };
         await Promise.all(Array.from({ length: Math.min(SRC_PARALLEL, queue.length) }, () => worker()));
