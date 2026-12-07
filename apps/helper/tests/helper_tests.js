@@ -1177,7 +1177,8 @@ async function embeddedTests(){
     let err = null; try { await nowhere.install(); } catch (e){ err = e.message; }
     ok(/своего Chrome нет/.test(err || ""), "установка без поддержки системы — понятная ошибка", err);
 
-    // windows: полный цикл через Chrome for Testing (прямой zip, своя распаковка)
+    // windows: обычный Chrome (MSI) — основной канал, здесь его нет (404);
+    // полный цикл проходит запасной — Chrome for Testing (прямой zip)
     const cftSrv = http.createServer(function(req, res){
       if (req.url === "/cft.json"){
         res.setHeader("content-type", "application/json");
@@ -1210,19 +1211,20 @@ async function embeddedTests(){
     ok(cftLogs.some((s) => s.indexOf("Chrome for Testing") >= 0 && s.indexOf("прямой zip") >= 0),
        "Chrome for Testing: журнал называет канал", json(cftLogs.slice(0, 3)));
     ok(cftLogs.some((s) => s.indexOf("установлен в папку помощника") >= 0), "Chrome for Testing: журнал называет итог");
-    ok(cftLogs.every((s) => s.indexOf("пробую официальный MSI") < 0), "Chrome for Testing: до MSI не дошло — канал сработал");
+    ok(cftLogs.some((s) => s.indexOf("официальный MSI не получился") >= 0 && s.indexOf("пробую Chrome for Testing") >= 0),
+       "MSI пробовался первым (404) — журнал назвал откат на Chrome for Testing", json(cftLogs.slice(0, 2)));
     ok(fs.existsSync(path.join(cftEnv.dir, r3.version, "Google", "Chrome", "Application", "locales", "ru.pak")),
        "Chrome for Testing: подкаталоги zip переехали вместе с браузером");
     ok(noJunk(cftEnv), "Chrome for Testing: служебных файлов не осталось", json(fs.readdirSync(cftEnv.dir)));
-    // канал недоступен — запасной MSI тоже не вышел: честная ошибка, папка чистая
+    // оба канала недоступны (MSI и Chrome for Testing): честная ошибка, папка чистая
     const badLogs = [];
     const cftBad = H.createBrowserEnv({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-cftbad-")),
                                         os: "win32", arch: "x64", log: (m) => badLogs.push(m),
                                         urlBase: "http://127.0.0.1:1", minBytes: 0, maxBytes: 1024 * 1024 });
     let err3 = null; try { await cftBad.install(null, null, async () => true); } catch (e){ err3 = e.message || String(e); }
-    ok(!!err3, "канал недоступен и MSI не спас — установка не удалась честно", err3);
-    ok(badLogs.some((s) => s.indexOf("Chrome for Testing не получился") >= 0 && s.indexOf("пробую официальный MSI") >= 0),
-       "журнал: попытка Chrome for Testing и запасной MSI названы", json(badLogs));
+    ok(!!err3, "канал недоступен и запасной не спас — установка не удалась честно", err3);
+    ok(badLogs.some((s) => s.indexOf("официальный MSI не получился") >= 0 && s.indexOf("пробую Chrome for Testing") >= 0),
+       "журнал: основной MSI и откат на Chrome for Testing названы", json(badLogs));
     ok(!fs.existsSync(cftBad.dir) || noJunk(cftBad),
        "после неудачи служебных файлов нет (могла не создаться и папка)", cftBad.dir);
     cftSrv.close();

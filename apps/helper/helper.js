@@ -118,7 +118,9 @@ const VERIFY_BUDGET_MS = 40000;      // и не дольше этого на о�
 const VERIFY_HUMAN_MS = 45000;       // антибот на странице товара: столько ждём человека (один раз за поиск)
 const VERIFY_MS = 120000;            // сколько ждать, пока пользователь пройдёт капчу
 const AFTER_LOAD_MS = 5000;          // после загрузки ждём появления результатов
+const AFTER_FEED_MS = 9000;          // …у площадок — дольше: каталог дорисовывается на клиенте
 const STILL_MS = 1200;               // …но не дольше, чем страница стоит на месте без результатов
+const STILL_FEED_MS = 3500;          // …у площадок — щедрее: выдача дорисовывается рывками
 const SETTLE_MS = 600;               // результатов достаточно — даём договориться странице
 const POLL_MS = 350;
 const GOOD_ITEMS = 3;                // «достаточно» результатов у источника
@@ -775,9 +777,10 @@ const CHROME_WIN_URL = "https://dl.google.com/dl/chrome/install/googlechromestan
 const CHROME_LINUX_URL = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb";
 // канал Chrome for Testing: официальный прямой zip (googlechromelabs →
 // storage.googleapis.com) — плоская упаковка, без msiexec и вложенных архивов.
-// Основной путь установки на Windows: MSI с 2025 года не отдаёт файлы через
-// msiexec /a (добывается только цепочкой вложенных архивов своим 7z) — MSI
-// остаётся запасным путём, Linux — по-прежнему deb
+// Запасной путь установки на Windows, когда официальный MSI не получился:
+// обычный Chrome — основной канал (договорённость с 3.9), а MSI с 2025 года
+// не отдаёт файлы через msiexec /a — добывается цепочкой вложенных архивов
+// своим 7z. Linux — по-прежнему deb
 const CFT_JSON_URL = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 const BROWSER_DIR = "browser";                    // подпапка своего Chrome в папке данных
 const DL_MAX_BYTES = 400 * 1024 * 1024;            // дистрибутив Chrome меньше 400 МБ
@@ -1220,8 +1223,11 @@ function createBrowserEnv(o){
   // Прежняя версия остаётся запасной (на случай обновления при живом окне —
   // папки работающего Chrome на Windows не удалить, prune оставит её на потом).
   // onPhase — «download | unpack | verify» для настроек приложения.
-  // Windows: сначала Chrome for Testing (прямой zip, канал стабильнее) —
-  // не вышло, официальный MSI, как раньше
+  // Windows: обычный Chrome — основной канал, как в 3.9–3.12 и как
+  // договорились: официальный MSI (msiexec /a, при отказе — свой 7z из архива
+  // приложения, MSI с 2025 года не отдаёт файлы административной установкой).
+  // Не вышел — Chrome for Testing: тот же официальный Chrome той же версии
+  // прямым zip (запасной канал). Linux — deb, как раньше
   async function install(onProgress, onPhase, probe){
     if (!platform) throw new Error("для этой системы своего Chrome нет — остаются системные браузеры");
     const phase = function(p){ if (onPhase) onPhase(p); };
@@ -1233,48 +1239,58 @@ function createBrowserEnv(o){
           try { fs.rmSync(path.join(dir, n), { recursive: true, force: true }); } catch (x){}
       }
     } catch (x){}
-    if (osName === "win32"){
+    // обычный Chrome: официальный дистрибутив dl.google.com (Windows — MSI,
+    // Linux — deb) → распаковка → приёмочный запуск → атомарная замена
+    async function installPackage(){
+      phase("download");
+      const url = chromePackageUrl(platform, o.urlBase);
+      const pkgPath = path.join(dir, osName === "win32" ? ".download.msi" : ".download.deb");
+      const tmpDir = path.join(dir, ".unpack-" + Date.now());
       try {
-        return await installCft(onProgress, onPhase, probe);
-      } catch (e){
-        log("браузер приложения: Chrome for Testing не получился (" +
-            String(e && e.message || e).slice(0, 160) + ") — пробую официальный MSI", "warn");
+        log("браузер приложения: скачиваю Google Chrome (" + (osName === "win32" ? "MSI" : "deb") + ") с dl.google.com…");
+        const d = await downloadFile(url, pkgPath, {
+          maxBytes: o.maxBytes || DL_MAX_BYTES,
+          minBytes: o.minBytes != null ? o.minBytes : DL_MIN_BYTES,
+          onProgress: onProgress, fetchImpl: o.fetchImpl, timeoutMs: o.timeoutMs
+        });
+        log("браузер приложения: скачал " + Math.round(d.bytes / 1048576) + " МБ");
+        phase("unpack");
+        const exe = extractPackage(pkgPath, tmpDir, osName, log);
+        phase("verify");
+        log("браузер приложения: проверяю приёмочным запуском…");
+        const okRun = await (probe || o.probe || probeBrowser)(exe, { log: log });
+        if (!okRun) throw new Error("скачанный Chrome не прошёл приёмочный запуск — попробуйте ещё раз");
+        const version = browserVersion(exe) || "";
+        if (!/^[\w.+-]{2,40}$/.test(version)) throw new Error("не удалось понять версию Chrome (" + JSON.stringify(version) + ")");
+        const dst = path.join(dir, version);
+        try { fs.rmSync(dst, { recursive: true, force: true }); } catch (e){}
+        fs.renameSync(tmpDir, dst);
+        const s = readState();
+        const prev = (s.current && s.current !== version && hasVersion(s.current)) ? s.current : "";
+        writeState({ current: version, previous: prev, currentAt: Date.now() });
+        prune();
+        log("браузер приложения: Google Chrome " + version + " установлен в папку помощника" +
+            (prev ? " (прежний " + prev + " — запасной)" : ""));
+        return { version: version, exe: exeOf(version) };
+      } finally {
+        try { fs.unlinkSync(pkgPath); } catch (e){}
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e){}
       }
     }
-    phase("download");
-    const url = chromePackageUrl(platform, o.urlBase);
-    const pkgPath = path.join(dir, osName === "win32" ? ".download.msi" : ".download.deb");
-    const tmpDir = path.join(dir, ".unpack-" + Date.now());
-    try {
-      log("браузер приложения: скачиваю Google Chrome (" + (osName === "win32" ? "MSI" : "deb") + ") с dl.google.com…");
-      const d = await downloadFile(url, pkgPath, {
-        maxBytes: o.maxBytes || DL_MAX_BYTES,
-        minBytes: o.minBytes != null ? o.minBytes : DL_MIN_BYTES,
-        onProgress: onProgress, fetchImpl: o.fetchImpl, timeoutMs: o.timeoutMs
-      });
-      log("браузер приложения: скачал " + Math.round(d.bytes / 1048576) + " МБ");
-      phase("unpack");
-      const exe = extractPackage(pkgPath, tmpDir, osName, log);
-      phase("verify");
-      log("браузер приложения: проверяю приёмочным запуском…");
-      const okRun = await (probe || o.probe || probeBrowser)(exe, { log: log });
-      if (!okRun) throw new Error("скачанный Chrome не прошёл приёмочный запуск — попробуйте ещё раз");
-      const version = browserVersion(exe) || "";
-      if (!/^[\w.+-]{2,40}$/.test(version)) throw new Error("не удалось понять версию Chrome (" + JSON.stringify(version) + ")");
-      const dst = path.join(dir, version);
-      try { fs.rmSync(dst, { recursive: true, force: true }); } catch (e){}
-      fs.renameSync(tmpDir, dst);
-      const s = readState();
-      const prev = (s.current && s.current !== version && hasVersion(s.current)) ? s.current : "";
-      writeState({ current: version, previous: prev, currentAt: Date.now() });
-      prune();
-      log("браузер приложения: Google Chrome " + version + " установлен в папку помощника" +
-          (prev ? " (прежний " + prev + " — запасной)" : ""));
-      return { version: version, exe: exeOf(version) };
-    } finally {
-      try { fs.unlinkSync(pkgPath); } catch (e){}
-      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e){}
+    if (osName === "win32"){
+      try {
+        return await installPackage();
+      } catch (e){
+        log("браузер приложения: официальный MSI не получился (" +
+            String(e && e.message || e).slice(0, 160) + ") — пробую Chrome for Testing", "warn");
+        try {
+          return await installCft(onProgress, onPhase, probe);
+        } catch (e2){
+          throw e;   // в ошибке показываем причину основного канала (MSI)
+        }
+      }
     }
+    return await installPackage();
   }
   // удалить свой Chrome целиком (версии и решение) — сессию и окно закрывает
   // вызывающий: окружение про процессы не знает
@@ -1436,6 +1452,12 @@ async function visitSource(b, sessionId, src, job){
   if (nav.errorText) return { state: "err", error: "сеть: " + nav.errorText, ms: Date.now() - t0 };
   let best = null, bestUrl = "", goodSince = 0, lastErr = "", diag = null;
   let prevLen = -1, stillSince = 0, wd = null, scrolls = 0, scrollAt = 0;
+  // выдача площадки (Ozon, Яндекс Маркет, Авито…) рисуется на клиенте дольше
+  // выдачи поисковика: каталог дорисовывается и через пару секунд после load —
+  // ждём щедрее, как человек, у которого лента «крутится»
+  const feed = src.id === "shop" || FEED_IDS.indexOf(src.id) >= 0;
+  const stillMs = feed ? STILL_FEED_MS : STILL_MS;
+  const afterMs = feed ? AFTER_FEED_MS : AFTER_LOAD_MS;
   // листаем витрину или выдачу, где мало результатов: остальные строки выдачи
   // ведёт отдельная страница (src.page2), её не скроллируем
   const scrolling = function(){ return !!src.feed || score(best) < GOOD_ITEMS; };
@@ -1466,10 +1488,10 @@ async function visitSource(b, sessionId, src, job){
       else stillSince = 0;
       prevLen = len;
       const more = loadedAt && scrolls < SCROLLS && scrolling();   // листание не закончено
-      if (stillSince && Date.now() - stillSince >= STILL_MS && !more) break;
+      if (stillSince && Date.now() - stillSince >= stillMs && !more) break;
     }
     if (goodSince && Date.now() - goodSince >= SETTLE_MS && !(loadedAt && scrolls < SCROLLS && scrolling())) break;
-    if (loadedAt && Date.now() - loadedAt > AFTER_LOAD_MS) break;
+    if (loadedAt && Date.now() - loadedAt > afterMs) break;
     await sleep(POLL_MS);
   }
   const ms = Date.now() - t0;
@@ -1856,6 +1878,24 @@ function createHelper(opts){
     return s;
   }
 
+  // слепок страницы с нераспознанной вёрсткой: html уже лежит в payload — при
+  // «0 результатов» сохраняем его на диск, чтобы по живой странице починить
+  // разбор (без догадок). Держим последние десять, только страницы без результатов
+  function saveSnapshot(job, src, r){
+    try {
+      if (r.state !== "ok" || r.items || !r.payload || !r.payload.html) return;
+      const snapDir = path.join(dataDir(), "snapshots");
+      fs.mkdirSync(snapDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 16);
+      const file = path.join(snapDir, (src.id || "src") + "-p" + (src.page || 1) + "-" + stamp + ".html");
+      fs.writeFileSync(file, String(r.payload.html).slice(0, 512 * 1024), "utf8");
+      const names = fs.readdirSync(snapDir).sort();
+      for (const n of names.slice(0, Math.max(0, names.length - 10)))
+        try { fs.unlinkSync(path.join(snapDir, n)); } catch (x){}
+      log("  вёрстка не распознана — сохранил слепок страницы: " + file + " (пришлите его — починю разбор)", "warn");
+    } catch (e){}
+  }
+
   // фоновая вкладка обхода в живом браузере сессии (свой) или в браузере
   // поиска (системный): одна вкладка на поиск, закрывается после
   async function openTab(b){
@@ -2119,7 +2159,8 @@ function createHelper(opts){
           continue;
         }
         if (r.state === "blocked") r = await unblock(job, b, tab, src, r);
-        log("  " + srcLabel(src) + ": " + describeResult(r) + (r.note ? " (" + r.note + ")" : ""));
+        log("  " + srcLabel(src) + ": " + describeResult(r));
+        saveSnapshot(job, src, r);
         // самопроверка: поисковики не должны видеть в помощнике автоматику
         if (i === 0 && typeof r.webdriver === "boolean")
           log(r.webdriver ? "браузер для сайтов выглядит как автоматизация (navigator.webdriver = true)" :
@@ -2137,7 +2178,8 @@ function createHelper(opts){
             const two = Object.assign({}, src, { url: src.page2, page: 2, page2: "", retried: false });
             let r2 = await visitSource(b, tab.sessionId, two, job);
             if (r2.state === "blocked") r2 = await unblock(job, b, tab, two, r2);
-            log("  " + srcLabel(two) + ": " + describeResult(r2) + (r2.note ? " (" + r2.note + ")" : ""));
+            log("  " + srcLabel(two) + ": " + describeResult(r2));
+            saveSnapshot(job, two, r2);
             if (r2.state === "err") r2.error = r2.error.slice(0, 200);
             pushResult(job, two, r2);
             if (r2.state === "ok" && !job.cancelled && !b.dead) await verifyPrices(b, pool, two, r2.payload, job);

@@ -277,17 +277,18 @@ function buildLadder(ents, lang, intent){
   return out;
 }
 
-// P10: источники по намерению. Покупка — шире всех: поисковики ведут на
-// карточки товаров (цены берёт проход по страницам), три площадки — напрямую
-// (Ozon, Wildberries, Яндекс Маркет: выдача не всегда ставит их в топ, а
-// прямая страница поиска гарантированно даёт карточки площадки), магазины из
-// реестра (plan.stores) — дополнительно. «Выбрать» и «изучить» — поисковики
-// (обзоры важнее цен), б/у — Авито
+// P10: источники по намерению. Покупка — площадок больше всех: именно на них
+// предложения с ценами (Ozon, Wildberries, Яндекс Маркет, Авито, AliExpress —
+// прямая страница поиска гарантированно даёт карточки площадки), а поисковики
+// (Яндекс и Google) ведут на карточки остальных магазинов. Bing и DuckDuckGo
+// при покупке не обходим: двух поисковиков хватает для перекрытия, а обход
+// каждого — это минута-другая поиска. Магазины из реестра (plan.stores) —
+// дополнительно. «Выбрать» и «изучить» — поисковики (обзоры важнее цен), б/у — Авито
 function routeSources(intent){
   if (intent === "used") return ["avito", "yandex", "google"];
   if (intent === "choose") return ["google", "yandex", "bing", "ddg"];
   if (intent === "research") return ["google", "bing", "ddg", "yandex"];
-  return ["yandex", "google", "ozon", "wb", "yamarket", "bing", "ddg"];
+  return ["yandex", "google", "ozon", "wb", "yamarket", "avito", "ali"];
 }
 
 var MARKET = { ozon: 1, avito: 1, wb: 1, yamarket: 1, citilink: 1, dns: 1, mvideo: 1, megamarket: 1 };

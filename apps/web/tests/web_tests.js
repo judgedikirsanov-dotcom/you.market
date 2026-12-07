@@ -148,6 +148,19 @@ console.log("== сниппеты выдач: цены доходят до пре
   ok(ya.every(function(x){ return x.price != null ? x.priceVia === "snippet" : true; }), "Яндекс: происхождение цены — snippet");
 })();
 
+console.log("== Яндекс Маркет: карточки выдачи относительными ссылками ==");
+(function(){
+  // выдача площадки ссылается на свои карточки путями без домена
+  // (/product--…): без разрешения против адреса выдачи разбиралось в ноль
+  var ym = FS.parseBySource("yamarket", fixture("yamarket_search.html"));
+  var cards = ym.filter(function(x){ return /^https:\/\/market\.yandex\.ru\/product--/.test(x.url); });
+  ok(cards.length === 3, "ЯМ: три карточки площадки увидены (" + ym.length + " ссылок всего)");
+  ok(ym.every(function(x){ return /^https:\/\//.test(x.url); }), "ЯМ: относительные ссылки разрешены против адреса выдачи");
+  ok(cards.every(function(x){ return x.title.length >= 12 && /SAVA|Велосипед/.test(x.title); }), "ЯМ: названия карточек на месте");
+  var nav = ym.filter(function(x){ return /\/(help|legal|my)\//.test(x.url); });
+  ok(nav.length <= 1, "ЯМ: служебные ссылки не выглядят карточками (" + nav.length + ")");
+})();
+
 console.log("== JSON-LD / OpenGraph ==");
 (function(){
   var ld = FS.extractJsonLd(fixture("product_page.html"));

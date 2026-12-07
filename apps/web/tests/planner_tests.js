@@ -33,7 +33,7 @@ console.log("== план по примерам предложения ==");
   ok(p.queries.en === 'SAVA "al pro" bike buy' + MINUS_EN, "Google: " + p.queries.en);
   ok(p.queries.market === "SAVA al pro велосипед", "площадки: " + p.queries.market);
   ok(p.ladder.ru.length === 5 && p.ladder.en.length === 5, "лестница: 5 шагов (" + p.ladder.ru.length + ")");
-  ok(p.sources.join(",") === "yandex,google,ozon,wb,yamarket,bing,ddg", "источники: " + p.sources.join(", "));
+  ok(p.sources.join(",") === "yandex,google,ozon,wb,yamarket,avito,ali", "источники покупки: " + p.sources.join(", "));
   ok(p.shoppingUrl === null, "без бюджета адреса Google Shopping нет");
 
   var p2 = FP.buildPlan("sava al pro");
@@ -46,7 +46,7 @@ console.log("== план по примерам предложения ==");
   ok(p3.queries.en === "bike kids buy" + MINUS_EN, "Google: " + p3.queries.en);
   ok(p3.queries.market === "велосипед детский", "площадки: " + p3.queries.market);
   ok(p3.ladder.ru.length === 3, "лестница: 3 шага (" + p3.ladder.ru.length + ")");
-  ok(p3.sources.join(",") === "yandex,google,ozon,wb,yamarket,bing,ddg", "источники: " + p3.sources.join(", "));
+  ok(p3.sources.join(",") === "yandex,google,ozon,wb,yamarket,avito,ali", "источники покупки: " + p3.sources.join(", "));
   ok(p3.shoppingUrl === "https://www.google.com/search?q=" + enc("велосипед детский") +
      "&tbm=shop&tbs=mr:1,price:1,ppr_min:0,ppr_max:20000", "Google Shopping с фильтром цены: " + p3.shoppingUrl);
 
@@ -234,7 +234,7 @@ console.log("== голый бренд — это покупка (3.11) ==");
 (function(){
   var p = FP.buildPlan("iphone");
   ok(p.intent === "buy", "«iphone» без модели → купить: " + p.intent);
-  ok(p.sources.join(",") === "yandex,google,ozon,wb,yamarket,bing,ddg", "источники: " + p.sources.join(", "));
+  ok(p.sources.join(",") === "yandex,google,ozon,wb,yamarket,avito,ali", "источники: " + p.sources.join(", "));
   ok(/iphone ozon wildberries/i.test(p.queries.serpRu), "Яндексу: «" + p.queries.serpRu + "»");
   var p2 = FP.buildPlan("sava");
   ok(p2.intent === "buy", "«sava» без модели → купить");

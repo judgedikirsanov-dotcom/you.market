@@ -251,19 +251,30 @@ function parseDdgLite(html){
 
 var JUNK_HOST = /(^|\.)(duckduckgo\.com|brave\.com|bing\.com|google\.[a-z.]+|yandex\.[a-z.]+|ya\.ru|searx\.[a-z]+|marginalia\.nu|mojeek\.com|github\.com|mozilla\.org|wikipedia\.org|accounts\.|support\.|help\.|policies\.|privacy\.|login\.|signin\.|settings|preferences|consent)/i;
 var JUNK_TEXT = /^(назад|далее|ещё|more|next|previous|sign in|log in|register|settings|privacy|terms|about|help|support|feedback|careers|blog|home)\b/i;
-function parseGenericHtml(html, selfHost){
+function parseGenericHtml(html, selfHost, base){
   var out = [], seen = {};
+  // страницы площадок ссылаются на свои карточки относительными путями
+  // (/product--…): разрешаем их против адреса выдачи, если он известен
+  var origin = base ? (/^https?:\/\/[^\/]+/i.exec(String(base)) || [])[0] : "";
   eachAnchor(html, function(attrs, text){
     if (out.length >= 25) return;
     var href = attrGet(attrs, "href");
     if (!/^https?:\/\//i.test(href)){
-      if (href.indexOf("//") === 0) href = "https:" + href; else return;
+      if (href.indexOf("//") === 0) href = "https:" + href;
+      else if (origin && href.charAt(0) === "/") href = origin + href;
+      else return;
     }
     var title = stripTags(text);
-    if (title.length < 25 || JUNK_TEXT.test(title)) return;
+    // ссылка на карточку товара допускает короткое название — планка в 25
+    // знаков для обычных ссылок режет «SAVA A7L Pro» и подобные
+    var productLink = /\/(product--|products?|item|offer|goods)\//i.test(href);
+    if (title.length < (productLink ? 12 : 25) || JUNK_TEXT.test(title)) return;
     var hm = href.match(/^https?:\/\/([^\/"']+)/);
     var host = hm ? hm[1].replace(/^www\./, "") : "";
-    if (!host || JUNK_HOST.test(host)) return;
+    // ссылки самой площадки — это её выдача, а не мусор поисковика:
+    // JUNK_HOST роняет market.yandex.ru как «яндекс», пропускаем свой хост
+    var ownHost = origin ? String((/^https?:\/\/([^\/]+)/i.exec(origin) || [])[1] || "").replace(/^www\./, "") : "";
+    if (!host || (JUNK_HOST.test(host) && host !== ownHost)) return;
     if (selfHost && host === selfHost) return;
     if (seen[href]) return;
     seen[href] = 1;
@@ -271,6 +282,15 @@ function parseGenericHtml(html, selfHost){
   });
   return out;
 }
+
+// адрес выдачи площадки: относительные ссылки её карточек (/product--…)
+// разрешаются против него — вставленная страница сама домена не знает
+var GENERIC_ORIGIN = {
+  wb: "https://www.wildberries.ru", yamarket: "https://market.yandex.ru",
+  citilink: "https://www.citilink.ru", dns: "https://www.dns-shop.ru",
+  mvideo: "https://www.mvideo.ru", megamarket: "https://megamarket.ru",
+  ebay: "https://www.ebay.com", amazon: "https://www.amazon.com"
+};
 
 function parseMojeek(html){
   var out = [];
@@ -634,10 +654,13 @@ function parseBySource(id, html){
   else if (id === "ali") r = parseAliRuSearch(html);
   else if (id === "avito") r = parseAvitoSearch(html);
   // новые площадки (3.11): generic-парсер ссылок — цены им приносит кликовый
-  // проход со страниц товаров (вёрстку площадок не разбираем)
+  // проход со страниц товаров (вёрстку площадок не разбираем). Свои ссылки
+  // площадки НЕ выкидываем (selfHost годится поисковикам): у неё на странице
+  // поиска её товары и есть результаты; относительные пути карточек
+  // разрешаем против адреса выдачи площадки
   else if (id === "wb" || id === "yamarket" || id === "citilink" || id === "dns" ||
            id === "mvideo" || id === "megamarket" || id === "ebay" || id === "amazon")
-    r = parseGenericHtml(html, null);
+    r = parseGenericHtml(html, null, GENERIC_ORIGIN[id] || null);
   else return [];
   var market = (id === "ozon" || id === "avito" || id === "ali" || id === "wb" || id === "yamarket" ||
                 id === "citilink" || id === "dns" || id === "mvideo" || id === "megamarket" ||

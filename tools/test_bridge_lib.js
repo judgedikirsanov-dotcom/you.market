@@ -115,6 +115,62 @@ check("relayHash: без html ничего не режется", FB.relayHash(no
 check("relayHash: кавычки, обратный слэш, переносы и эмодзи проходят туда-обратно",
       decodeHash(FB.relayHash({ a: 'q"uote \\ <b>&amp;</b> ✓ 😀', s: "строка\nвторая" }, false).hash).p.a === 'q"uote \\ <b>&amp;</b> ✓ 😀');
 
+// ---- площадки: относительные ссылки карточек (3.14) ----------------------------
+const ymFixture = `
+<nav><a href="/catalog">Каталог</a><a href="/help">Помощь</a></nav>
+<a href="/product--velosiped-sava-al-pro-karbonovyi/108622213531">Велосипед SAVA A7L / A7L Pro карбоновый, 24 скорости</a>
+<a href="/product--velosiped-sava-a7l-pro-alyuminii/108622213532">Велосипед шоссейный SAVA A7L-PRO, алюминий/карбон</a>
+<a href="https://yandex.ru/legal/oferta">Оферта Яндекс Маркета, условия использования сервиса</a>`;
+r = FB.parseGeneric(ymFixture, null, "https://market.yandex.ru/search?text=sava+al+pro");
+check("parseGeneric: относительные ссылки карточек разрешаются против адреса страницы",
+      r.length === 2 && r[0].url === "https://market.yandex.ru/product--velosiped-sava-al-pro-karbonovyi/108622213531",
+      r.map(x => x.url.slice(0, 60)).join("; "));
+check("parseGeneric: без адреса страницы относительные ссылки не годятся",
+      FB.parseGeneric(ymFixture).length === 0);
+
+// ---- страховка выдачи по живому DOM (3.14) --------------------------------------
+function fakeAnchor(href, text){
+  return {
+    getAttribute: function(n){ return n === "href" ? href : null; },
+    querySelector: function(){ return null; },
+    textContent: text
+  };
+}
+const googleSkip = /(^|\.)(google\.[a-z.]+|gstatic\.com|youtube\.com|blogger\.com|googleads|consent\.google|accounts\.google|support\.google|policies\.google)$/i;
+const fakeGoogleDoc = {
+  location: { href: "https://www.google.com/search?q=sava+al+pro" },
+  querySelectorAll: function(sel){
+    if (sel !== "a[href]") return [];
+    return [
+      fakeAnchor("/url?q=https%3A%2F%2Fbike-shop.example.ru%2Fsava-a7l-pro&sa=U", "Велосипед SAVA A7L PRO карбоновый 24 скорости"),
+      fakeAnchor("https://www.google.com/search?q=other", "Похожие запросы, которые искали другие пользователи"),
+      fakeAnchor("https://bike-shop.example.ru/sava-al-pro-price", "SAVA al pro — цена и наличие в магазине")
+    ];
+  }
+};
+r = FB.domAnchors(fakeGoogleDoc, googleSkip);
+check("domAnchors: якоря живого DOM, свёрнутая и прямая ссылки",
+      r.length === 2 && r[0].url === "https://bike-shop.example.ru/sava-a7l-pro" &&
+      r[1].url === "https://bike-shop.example.ru/sava-al-pro-price",
+      r.map(x => x.url).join("; "));
+
+// ---- выбор целей для проверки цен (3.14): дедуп, мусор, пересечение --------------
+var targets = FB.pickProductTargets([
+  { url: "https://www.ozon.ru/product/sava-a7l-pro/1", title: "Sava Велосипед Шоссейный, A7L-PRO" },
+  { url: "https://www.ozon.ru/product/sava-a7l-pro/1", title: "Sava Велосипед Шоссейный, A7L-PRO" },             // дубль ссылки
+  { url: "https://www.ozon.ru/product/sava-a7l-pro/1?utm=serp", title: "Sava Велосипед Шоссейный, A7L-PRO" },    // та же карточка
+  { url: "https://www.ozon.ru/context/detail/id/2", title: "Условия обработки персональных данных" },            // непродуктовая
+  { url: "https://vk.com/video", title: "VK Видео — смотреть онлайн бесплатно" },                                // без слов запроса
+  { url: "https://www.wildberries.ru/catalog/3/detail.aspx", title: "Магний хелат глицинат В6, VitaMeal" },      // чужой товар
+  { url: "https://www.avito.ru/i/12345", title: "Велосипед SAVA Al Pro, б/у, карбон" }                           // годится
+], null, 6, "sava al pro велосипед");
+var targetUrls = targets.map(function(t){ return t.url; });
+check("pickProductTargets: одна карточка — одна проверка, мусор и чужие товары отсеяны",
+      targets.length === 2 &&
+      targetUrls.some(function(u){ return /ozon\.ru\/product\/sava-a7l-pro\/1$/.test(u); }) &&
+      targetUrls.some(function(u){ return /avito\.ru\/i\/12345/.test(u); }),
+      targets.map(t => t.title.slice(0, 32)).join(" | "));
+
 // ---- реальный HTML от Bing через прокси (сохранён ранее, если жив) ---------------
 try {
   const real = require("fs").readFileSync("/tmp/r_bing.html", "utf8");

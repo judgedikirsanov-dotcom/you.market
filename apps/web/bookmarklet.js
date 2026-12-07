@@ -251,18 +251,29 @@ function parseDdg(html, doc){
 
 var JUNK_HOST = /(^|\.)(duckduckgo\.com|brave\.com|bing\.com|google\.[a-z.]+|yandex\.[a-z.]+|ya\.ru|marginalia\.nu|mojeek\.com|github\.com|mozilla\.org|wikipedia\.org|accounts\.|support\.|help\.|policies\.|privacy\.|login\.|signin\.|settings|preferences|consent)/i;
 var JUNK_TEXT = /^(назад|далее|ещё|more|next|previous|sign in|log in|register|settings|privacy|terms|about|help|support|feedback|careers|blog|home)\b/i;
-function parseGeneric(html, selfHost){
+function parseGeneric(html, selfHost, base){
   var out = [], seen = {};
+  // страницы площадок ссылаются на свои карточки относительными путями
+  // (/product--…): разрешаем их против адреса страницы поиска, если он есть
+  var origin = base ? (/^https?:\/\/[^\/]+/i.exec(String(base)) || [])[0] : "";
   eachAnchor(html, function(attrs, text){
     if (out.length >= 25) return;
     var href = attrGet(attrs, "href");
     if (!/^https?:\/\//i.test(href)){
-      if (href.indexOf("//") === 0) href = "https:" + href; else return;
+      if (href.indexOf("//") === 0) href = "https:" + href;
+      else if (origin && href.charAt(0) === "/") href = origin + href;
+      else return;
     }
     var title = stripTags(text);
-    if (title.length < 25 || JUNK_TEXT.test(title)) return;
+    // ссылка на карточку товара допускает короткое название — планка в 25
+    // знаков для обычных ссылок режет «SAVA A7L Pro» и подобные
+    var productLink = /\/(product--|products?|item|offer|goods)\//i.test(href);
+    if (title.length < (productLink ? 12 : 25) || JUNK_TEXT.test(title)) return;
     var host = hostOf(href).replace(/^www\./, "");
-    if (!host || JUNK_HOST.test(host)) return;
+    // ссылки самой площадки — это её выдача, а не мусор поисковика:
+    // JUNK_HOST роняет market.yandex.ru как «яндекс», пропускаем свой хост
+    var ownHost = origin ? String((/^https?:\/\/([^\/]+)/i.exec(origin) || [])[1] || "").replace(/^www\./, "") : "";
+    if (!host || (JUNK_HOST.test(host) && host !== ownHost)) return;
     if (selfHost && host === selfHost) return;
     if (seen[href]) return;
     seen[href] = 1;
@@ -271,14 +282,63 @@ function parseGeneric(html, selfHost){
   return out;
 }
 
+// страховка по живому DOM: поисковики уже не раз меняли вёрстку, и регексы по
+// html рвутся на ней. Когда свой разбор выдачи ничего не нашёл, берём якоря
+// прямо из документа: ссылка + заголовок внутри (h3/h4/role=heading) или
+// текст якоря. Для страницы без результатов это ничего не добавит, а выдачу
+// с непривычной вёрсткой — спасёт
+function domAnchors(doc, skipHost){
+  var out = [], seen = {};
+  try {
+    var as = doc.querySelectorAll("a[href]");
+    for (var i = 0; i < as.length && out.length < 60; i++){
+      var a = as[i];
+      var href = String(a.getAttribute("href") || "");
+      if (!href || href.charAt(0) === "#") continue;
+      var url = href;
+      var m = /^\/url\?(?:[^&#]*&)?(?:q|url)=(https?[^&"']+)/i.exec(href);
+      if (m){ try { url = decodeURIComponent(m[1]); } catch (e){ url = m[1]; } }
+      else if (href.indexOf("//") === 0) url = "https:" + href;
+      if (!/^https?:\/\//i.test(url)) continue;
+      var hm = /^https?:\/\/([^\/"']+)/.exec(url);
+      var host = hm ? hm[1].replace(/^www\./, "") : "";
+      if (!host || skipHost.test(host)) continue;
+      var t = "";
+      var h = a.querySelector ? a.querySelector("h3, h4, [role='heading']") : null;
+      if (h) t = String(h.textContent || "");
+      if (!t) t = String(a.getAttribute("aria-label") || "");
+      if (!t) t = String(a.textContent || "");
+      t = t.replace(/[\s\u00a0\u202f]+/g, " ").trim();
+      if (t.length < 8 || JUNK_TEXT.test(t)) continue;
+      if (seen[url]) continue;
+      seen[url] = 1;
+      out.push({ title: t.slice(0, 200), url: url, snippet: "" });
+    }
+  } catch (e){}
+  return out;
+}
+
 function parseBySrc(src, html, doc){
-  if (src === "google") return parseGoogle(html, doc);
+  // адрес открытой страницы: площадки дают ссылки карточек без домена —
+  // относительные пути разрешаем против него
+  var pageUrl = (doc && doc.location && doc.location.href) || "";
+  if (src === "google"){
+    var g = parseGoogle(html, doc);
+    if (!g.length && doc && doc.querySelectorAll)
+      g = domAnchors(doc, /(^|\.)(google\.[a-z.]+|gstatic\.com|youtube\.com|blogger\.com|googleads|consent\.google|accounts\.google|support\.google|policies\.google)$/i);
+    return g;
+  }
   if (src === "yandex") return parseYandex(html, doc);
   if (src === "bing") return parseBingHtml(html, doc);
-  if (src === "ddg") return parseDdg(html, doc);
-  if (src === "brave") return parseGeneric(html, "search.brave.com");
-  if (src === "mojeek") return parseGeneric(html, "www.mojeek.com");
-  if (src === "marginalia") return parseGeneric(html, "marginalia-search.com");
+  if (src === "ddg"){
+    var d = parseDdg(html, doc);
+    if (!d.length && doc && doc.querySelectorAll)
+      d = domAnchors(doc, /(^|\.)duckduckgo\.com$/i);
+    return d;
+  }
+  if (src === "brave") return parseGeneric(html, "search.brave.com", pageUrl);
+  if (src === "mojeek") return parseGeneric(html, "www.mojeek.com", pageUrl);
+  if (src === "marginalia") return parseGeneric(html, "marginalia-search.com", pageUrl);
   // маркетплейсы: парсеры (JSON-LD Ozon, JSON-блоб Ali, data-marker Avito)
   // живут в core.js — юзерскрипт подключает его рядом через @require
   var items = [];
@@ -289,13 +349,16 @@ function parseBySrc(src, html, doc){
   }
   // новые площадки (3.11): парсера вёрстки НЕТ намеренно — вёрстка меняется;
   // страница поиска отдаёт ссылки generic-парсером, а цену с карточки товара
-  // берёт кликовый проход помощника (JSON-LD/OG — стандарты, не классы CSS)
+  // берёт кликовый проход помощника (JSON-LD/OG — стандарты, не классы CSS).
+  // Свои ссылки площадки НЕ выкидываем: у неё на странице поиска товары
+  // и есть результаты (selfHost годится поисковикам, не площадкам) — иначе
+  // карточки собственной выдачи терялись, а сторонних ссылок там почти нет
   var GENERIC_HOST = {
     wb: "wildberries.ru", yamarket: "market.yandex.ru", citilink: "citilink.ru",
     dns: "dns-shop.ru", mvideo: "mvideo.ru", megamarket: "megamarket.ru",
     ebay: "ebay.com", amazon: "amazon.com"
   };
-  if (GENERIC_HOST[src]) items = parseGeneric(html, GENERIC_HOST[src]);
+  if (GENERIC_HOST[src]) items = parseGeneric(html, null, pageUrl);
   // на живой странице площадки карточки ищем по цене и ссылке (parseShop):
   // вёрстку не разбираем, поэтому способ один для всех площадок
   if (MARKET_IDS[src] && doc && doc.querySelectorAll)
@@ -960,25 +1023,41 @@ function queryTokens(q){
   });
   return out;
 }
+// непродуктовые страницы: политики, служебные и справочные разделы — цены на
+// них не бывает, а проверка только тратит время поиска
+var NON_PRODUCT_RE = /^(политика|условия|правила|оферта|оферты|соглашение|вакансии|контакты|помощь|поддержка|вопросы|доставка|оплата|возврат|гарантия|гарантии|отзывы|алгоритмы|сведения|о магазине|о компании|личный кабинет|регистрация|войти|корзина|избранное|акции|блог|новости)(\s|$)/i;
+
 function pickProductTargets(items, doc, limit, q){
-  doc = doc || document;
+  doc = doc || (typeof document !== "undefined" ? document : null);
   limit = limit || 2;
   var qt = queryTokens(q), qn = Object.keys(qt).length;
-  var byHost = {}, hosts = [];
+  var byHost = {}, hosts = [], seenUrl = {}, seenCard = {};
   (items || []).forEach(function(it, idx){
     var u = String((it && it.url) || "").split("#")[0];
     if (!u || !/^https?:/i.test(u)) return;
     var host = String(hostOf(u) || "").replace(/^www\./, "");
     if (!host) return;
-    var title = String((it && it.title) || "").toLowerCase();
+    var title = String((it && it.title) || "");
+    var low = title.toLowerCase();
+    // одна страница товара — одна проверка: выдача повторяет одну и ту же
+    // карточку по несколько раз (в логах Ozon одна встречалась трижды)
+    if (seenUrl[u]) return;
+    var cardKey = host + " " + low.replace(/[\s\u00a0]+/g, " ").trim();
+    if (seenCard[cardKey]) return;
+    // без единого слова запроса открывать нечего: чужой товар, статья или
+    // служебная страница — цена там не про наш запрос. Слово должно
+    // встретиться целиком, а не внутри другого («al» в «VitaMeal»)
+    var hay = " " + (low + " " + String((it && it.snippet) || "").toLowerCase())
+      .replace(/[^a-zа-яё0-9]+/gi, " ").replace(/\s+/g, " ").replace(/^ | $/g, "") + " ";
     var overlap = 0;
-    if (qn){
-      Object.keys(qt).forEach(function(w){ if (title.indexOf(w) >= 0) overlap++; });
-    }
+    if (qn) Object.keys(qt).forEach(function(w){ if (hay.indexOf(" " + w + " ") >= 0) overlap++; });
+    if (qn && !overlap) return;
+    if (NON_PRODUCT_RE.test(low)) return;
     var score = (it.price == null ? 3 : 0) + (MARKET_LINK_RE.test(host) ? 2 : 0) +
                 (qn ? 2 * overlap / qn : 0) + (idx < 10 ? 1 : 0);
+    seenUrl[u] = 1; seenCard[cardKey] = 1;
     if (!byHost[host]){ byHost[host] = []; hosts.push(host); }
-    byHost[host].push({ url: u, title: String((it && it.title) || "").slice(0, 200), score: score, idx: idx });
+    byHost[host].push({ url: u, title: title.slice(0, 200), score: score, idx: idx });
   });
   // раунд = место кандидата внутри своего магазина: 0 — лучший, 1 — следующий
   var all = [];
@@ -1143,6 +1222,7 @@ var api = {
   priceFromText: priceFromText, priceOfItem: priceOfItem,
   productCollect: productCollect, anchorRealUrl: anchorRealUrl,
   pickProductTargets: pickProductTargets, clickByRealUrl: clickByRealUrl,
+  domAnchors: domAnchors,
   validatePayload: validatePayload, b64url: b64url, relayHash: relayHash,
   RELAY_MAX_URL: RELAY_MAX_URL
 };
