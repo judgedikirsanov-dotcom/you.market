@@ -40,7 +40,7 @@ var LEXICON = [
   ["клавиатур", "keyboard"], ["механическ", "mechanical"], ["кейкап", "keycaps"],
   ["кроссовк", "sneakers"], ["обув", "shoes"], ["ботинк", "boots"], ["сандали", "sandals"],
   ["куртк", "jacket"], ["футболк", "t-shirt"], ["худи", "hoodie"],
-  ["кофе", "coffee"], ["наушник", "headphones"], ["часы", "watch"],
+  ["кофе", "coffee"], ["капсул", "capsules"], ["наушник", "headphones"], ["часы", "watch"],
   ["рюкзак", "backpack"], ["чехол", "case"], ["кабел", "cable"], ["зарядн", "charger"],
   ["стол", "desk"], ["стул", "chair"], ["кресл", "chair"], ["лампа", "lamp"],
   ["гантел", "dumbbell"], ["мыш", "mouse"], ["монитор", "monitor"], ["ноутбук", "laptop"]

@@ -282,12 +282,16 @@ function buildLadder(ents, lang, intent){
 // прямая страница поиска гарантированно даёт карточки площадки), а поисковики
 // (Яндекс и Google) ведут на карточки остальных магазинов. Bing и DuckDuckGo
 // при покупке не обходим: двух поисковиков хватает для перекрытия, а обход
-// каждого — это минута-другая поиска. Магазины из реестра (plan.stores) —
-// дополнительно. «Выбрать» и «изучить» — поисковики (обзоры важнее цен), б/у — Авито
+// каждого — это минута-другая поиска. Любой запрос — запрос товара (живой
+// тест 3.14: «капсулы для кофемашины» ушёл только в поисковики, хотя это
+// такой же товар, как телефон): маркетплейсы в наборе при любом намерении —
+// «выбрать» и «изучить» начинают с поисковиков (обзоры), но и площадкам
+// запрос уходит. Б/у — Авито первым. Магазины из реестра (plan.stores) —
+// дополнительно.
 function routeSources(intent){
-  if (intent === "used") return ["avito", "yandex", "google"];
-  if (intent === "choose") return ["google", "yandex", "bing", "ddg"];
-  if (intent === "research") return ["google", "bing", "ddg", "yandex"];
+  if (intent === "used") return ["avito", "yandex", "google", "ozon", "wb", "ali"];
+  if (intent === "choose" || intent === "research")
+    return ["google", "yandex", "ozon", "wb", "yamarket", "avito", "ali"];
   return ["yandex", "google", "ozon", "wb", "yamarket", "avito", "ali"];
 }
 
@@ -351,7 +355,7 @@ function buildPlan(raw, opts){
     // глубина обхода: страниц выдачи на поисковик (вторая — если первая дала
     // достаточно результатов) и магазины реестра для прямого обхода
     pages: SERP_PAGES,
-    stores: (FR && opts.registry && intent === "buy") ? FR.pick(opts.registry, { sources: sources, entities: ents }, STORE_BUDGET) : []
+    stores: (FR && opts.registry) ? FR.pick(opts.registry, { sources: sources, entities: ents }, STORE_BUDGET) : []
   };
   // адрес поиска магазина — с рыночным текстом запроса (без кавычек и «купить»)
   plan.stores.forEach(function(s){ s.url = FR.searchUrl(s, queries.market); });

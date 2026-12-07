@@ -111,6 +111,7 @@ const JOBS_KEEP = 4;                 // сколько последних пои
 const JOB_TTL_MS = 10 * 60 * 1000;   // и как долго страницу ещё ждут отчёты
 const START_MS = 20000;              // браузер должен открыть порт отладки
 const NAV_MS = 20000;                // предельное время на один источник
+const SRC_PARALLEL = 3;              // сколько источников обходим одновременно — вкладки, как у человека
 const VERIFY_PAGE_MS = 12000;        // …и на одну страницу товара
 const VERIFY_TABS = 3;               // сколько страниц товара проверяем одновременно
 const VERIFY_PER_SOURCE = 6;         // сколько ссылок одного источника открываем за ценами
@@ -1605,7 +1606,8 @@ function validateSearch(body){
   // регион пользователя («город, область») — реестр обновляется по нему:
   // поисковики показывают магазины, которые продают рядом
   const region = String(body.region == null ? "" : body.region).replace(/\s+/g, " ").trim().slice(0, 60);
-  return { sid: sid, q: q, region: region, sources: sources };
+  // noEarlyStop — обойти все источники, даже когда подтверждённых цен достаточно
+  return { sid: sid, q: q, region: region, sources: sources, noEarlyStop: body.noEarlyStop === true };
 }
 
 // ---- помощник: HTTP API + очередь поисков ------------------------------------------
@@ -1865,12 +1867,6 @@ function createHelper(opts){
     return src.id === "shop" ? (src.name || src.host) :
            sourceName(src.id) + ((src.page || 1) > 1 ? " (страница " + src.page + ")" : "");
   }
-  // пауза между источниками — с небольшой непостоянной добавкой, чтобы заходы
-  // не шли строго по расписанию; отмена прерывает паузу
-  async function pause(job){
-    let ms = H.opts.pause + (H.opts.pause ? Math.floor(Math.random() * 600) : 0);
-    while (ms > 0 && !job.cancelled){ await sleep(Math.min(200, ms)); ms -= 200; }
-  }
   function summarize(job){
     let s = "отчётов " + job.done + ", ошибок " + job.failed + " из " + job.sources.length;
     if (job.products) s += ", цен с товаров " + job.products;
@@ -1897,45 +1893,61 @@ function createHelper(opts){
   }
 
   // фоновая вкладка обхода в живом браузере сессии (свой) или в браузере
-  // поиска (системный): одна вкладка на поиск, закрывается после
-  async function openTab(b){
-    // окно приложения открыто: обход — в ОТДЕЛЬНОМ окне, созданном в фоне (не
-    // крадёт фокус у окна приложения) и сразу свёрнутом: пользователь видит
-    // только анимацию «идёт поиск». При антиботе окно разворачивается
-    // (waitHuman) и просит пройти проверку; после — сворачивается обратно.
-    // Без окна (headless-фолбэк своего Chrome) прятать нечего — обычная вкладка
+  // поиска (системный): вкладка берётся из пула свободных, открывается при
+  // нехватке. Создание вкладок сериализовано цепочкой: при параллельном
+  // обходе несколько источников зовут openTab одновременно — создание
+  // вкладок не должно спорить между собой
+  let openTabChain = Promise.resolve();
+  function openTab(b){
+    const run = openTabChain.then(() => openTabOne(b));
+    openTabChain = run.catch(() => {});
+    return run;
+  }
+  async function openTabOne(b){
+    // окно приложения открыто: обход — фоновыми ВКЛАДКАМИ ТОГО ЖЕ ОКНА. В
+    // режиме --app у окна нет панели вкладок — вкладки обхода невидимы и не
+    // мелькают окнами (живой тест 3.14: окна поиска, особенно проверки цен,
+    // постоянно открывались на экран и мешали). Антибот: вкладка активируется —
+    // проверка показывается в окне приложения, после — окно возвращается
+    // странице приложения (showCrawlWindow/hideCrawlWindow ниже). Свёрнутое с
+    // рождения окно в CDP не создаётся, а созданное видимым успевает мелькнуть
     const hidden = !!(H.browser && H.browser.embedded && appWindow);
-    const create = hidden ? { url: "about:blank", newWindow: true, background: true }
-                          : { url: "about:blank" };
+    const create = hidden ? { url: "about:blank", background: true } : { url: "about:blank" };
     const targetId = (await b.cdp.send("Target.createTarget", create, null, 15000)).targetId;
     const sessionId = (await b.cdp.send("Target.attachToTarget", { targetId: targetId, flatten: true }, null, 15000)).sessionId;
     await b.cdp.send("Page.enable", {}, sessionId);
     await b.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: H.inject }, sessionId);
-    let windowId = 0;
-    if (hidden){
-      try {
-        const w = await b.cdp.send("Browser.getWindowForTarget", { targetId: targetId }, null, 5000);
-        windowId = w.windowId || 0;
-        if (windowId) await b.cdp.send("Browser.setWindowBounds",
-          { windowId: windowId, bounds: { windowState: "minimized" } }, null, 5000);
-      } catch (e){}   // сворачивание не удалось — окно просто останется фоновым
-    }
-    return { targetId: targetId, sessionId: sessionId, windowId: windowId };
+    return { targetId: targetId, sessionId: sessionId, windowId: 0 };
   }
-  // показать обходное окно (антибот — просим человека) и спрятать обратно
-  async function showCrawlWindow(b, tab){
-    if (!tab || !tab.windowId) return;
+  // вкладка самого приложения (страница по адресу помощника) — чтобы после
+  // показанной человеку проверки вернуть окно приложению
+  let appTabId = "";
+  async function findAppTab(b){
+    if (appTabId) return appTabId;
     try {
-      await b.cdp.send("Browser.setWindowBounds",
-        { windowId: tab.windowId, bounds: { windowState: "normal" } }, null, 5000);
+      const ts = (await b.cdp.send("Target.getTargets", {}, null, 5000)).targetInfos;
+      for (const t of ts){
+        if (t.type === "page" && (t.url || "").indexOf("http://127.0.0.1:") === 0){
+          appTabId = t.targetId;
+          break;
+        }
+      }
+    } catch (e){}
+    return appTabId;
+  }
+  // показать обходную вкладку человеку (антибот) и вернуть окно приложению:
+  // активация вкладки поднимает её страницу на экран окна --app (панели
+  // вкладок нет), после проверки активируется страница приложения
+  async function showCrawlWindow(b, tab){
+    if (!tab) return;
+    try {
       await b.cdp.send("Target.activateTarget", { targetId: tab.targetId }, null, 5000);
     } catch (e){}
   }
   async function hideCrawlWindow(b, tab){
-    if (!tab || !tab.windowId) return;
     try {
-      await b.cdp.send("Browser.setWindowBounds",
-        { windowId: tab.windowId, bounds: { windowState: "minimized" } }, null, 5000);
+      const app = await findAppTab(b);
+      if (app) await b.cdp.send("Target.activateTarget", { targetId: app }, null, 5000);
     } catch (e){}
   }
 
@@ -2011,6 +2023,17 @@ function createHelper(opts){
       appendPrice(url, p.title || t.title || "", p.price, p.currency || "", src.id);
       pushResult(job, src, { state: "product", of: t.url, url: url, title: p.title || t.title || "", price: p.price,
                              currency: p.currency || null, img: p.img || null, via: p.via || "", ts: Date.now(), ms: r.ms });
+      // ранняя остановка: подтверждённых цен достаточно, когда их дали хотя бы
+      // три источника и не меньше шести штук — остальные источники не запускаем,
+      // идущие проверки дозаканчивают текущую страницу и останавливаются
+      job.priced = (job.priced || 0) + 1;
+      job.pricedBySrc = job.pricedBySrc || {};
+      job.pricedBySrc[src.id] = (job.pricedBySrc[src.id] || 0) + 1;
+      if (!job.pricedEnough && Object.keys(job.pricedBySrc).length >= 3 && job.priced >= 6){
+        job.pricedEnough = true;
+        log("  подтверждённых цен достаточно (" + job.priced + " от " +
+            Object.keys(job.pricedBySrc).length + " источников) — остальные источники не обхожу", "");
+      }
     } else {
       log("  " + label + ": страница товара без цены" + (p.title ? " («" + String(p.title).slice(0, 40) + "»)" : "") +
           (r.error ? " — " + r.error : "") + (r.why ? " — " + r.why : ""), "warn");
@@ -2025,45 +2048,119 @@ function createHelper(opts){
 
   // какие ссылки выдачи открыть за ценами: до VERIFY_PER_SOURCE ссылок на
   // источник, VERIFY_TABS вкладок одновременно, не дольше VERIFY_BUDGET_MS.
-  // pool — вкладки проверки: живут весь поиск и закрываются в его конце
-  async function verifyPrices(b, pool, src, payload, job){
+  // pool — вкладки проверки: живут весь поиск и закрываются в его конце.
+  // sessionId — вкладка ВЫДАЧИ этого источника: при параллельном обходе у
+  // каждого источника она своя, выбирать ссылки надо на его странице.
+  // Когда подтверждённых цен уже достаточно (job.pricedEnough), проверка
+  // останавливается — человек перестаёт искать, когда ответ найден
+  // вкладки проверки цен — общий пул НА ПОИСК: при параллельном обходе
+  // несколько источников проверяют цены одновременно, и вкладка выдаётся
+  // работнику ИСКЛЮСИВНО (до VERIFY_TABS вкладок); освобождённая возвращается
+  // в пул. Захват — по свободному списку; всё занято и лимит достигнут — ждём
+  function takePoolTab(b, pool){
+    return (async function(){
+      const till = Date.now() + 10000;
+      while (Date.now() < till){
+        if (pool.free.length) return pool.free.pop();
+        if (pool.tabs.length < VERIFY_TABS){
+          const t = await openTab(b);
+          pool.tabs.push(t);
+          return t;
+        }
+        await sleep(100);
+      }
+      return null;   // всё занято — этот поток проверки сворачивается, ссылки доделают другие
+    })();
+  }
+  function releasePoolTab(pool, tab){
+    if (tab && pool.free.indexOf(tab) < 0) pool.free.push(tab);
+  }
+  async function verifyPrices(b, pool, src, payload, job, sessionId){
     if (job.cancelled || b.dead || !payload || !Array.isArray(payload.items) || !payload.items.length) return;
     let targets = [];
     try {
-      const res = await evalJson(b.cdp, job.sessionId, pickExpr(payload.items, VERIFY_PER_SOURCE, job.q));
+      const res = await evalJson(b.cdp, sessionId, pickExpr(payload.items, VERIFY_PER_SOURCE, job.q));
       if (res.ok) targets = res.t || [];
     } catch (e){ return; }
     if (!targets.length) return;
     const queue = targets.slice(), t0 = Date.now(), label = srcLabel(src);
-    const worker = async function(i){
+    const worker = async function(){
       try {
-        while (queue.length && !job.cancelled && !b.dead && Date.now() - t0 < VERIFY_BUDGET_MS){
+        while (queue.length && !job.cancelled && !b.dead && !job.pricedEnough && Date.now() - t0 < VERIFY_BUDGET_MS){
           const t = queue.shift();
-          const tab = pool[i] || (pool[i] = await openTab(b));
-          if (job.cancelled || b.dead) break;
-          const r = await readProduct(b, tab, t.url, job);
-          // страница товара просит проверку: один раз за поиск показываем её
-          // человеку и ждём — остальные вкладки проверки продолжают работать
-          if (r.prod && r.prod.price == null && r.why && !job.humanWaited && H.browser && H.browser.embedded &&
-              !job.cancelled && !b.dead){
-            job.humanWaited = true;
-            log("  " + label + ": страница товара просит проверку (" + r.why + ") — открыл вкладку, пройдите её", "warn");
-            pushResult(job, src, { state: "verify", error: r.why + " — страница товара",
-                                   of: t.url, url: r.prod.pageUrl || t.url, ms: r.ms });
-            const again = await waitHuman(b, tab, job, async function(){
-              try {
-                const x = await evalJson(b.cdp, tab.sessionId, PRODUCT_EXPR);
-                return (x.ok && x.p && x.p.price != null) ? x.p : null;
-              } catch (e){ return null; }
-            }, VERIFY_HUMAN_MS);
-            if (again){ again.pageUrl = r.prod.pageUrl || again.url; r.prod = again; }
+          const tab = await takePoolTab(b, pool);
+          if (!tab) return;
+          try {
+            const r = await readProduct(b, tab, t.url, job);
+            // страница товара просит проверку: один раз за поиск показываем её
+            // человеку и ждём — остальные вкладки проверки продолжают работать
+            if (r.prod && r.prod.price == null && r.why && !job.humanWaited && H.browser && H.browser.embedded &&
+                !job.cancelled && !b.dead){
+              job.humanWaited = true;
+              log("  " + label + ": страница товара просит проверку (" + r.why + ") — открыл вкладку, пройдите её", "warn");
+              pushResult(job, src, { state: "verify", error: r.why + " — страница товара",
+                                     of: t.url, url: r.prod.pageUrl || t.url, ms: r.ms });
+              const again = await waitHuman(b, tab, job, async function(){
+                try {
+                  const x = await evalJson(b.cdp, tab.sessionId, PRODUCT_EXPR);
+                  return (x.ok && x.p && x.p.price != null) ? x.p : null;
+                } catch (e){ return null; }
+              }, VERIFY_HUMAN_MS);
+              if (again){ again.pageUrl = r.prod.pageUrl || again.url; r.prod = again; }
+            }
+            if (job.cancelled || b.dead) break;
+            reportProduct(job, src, t, r);
+          } finally {
+            releasePoolTab(pool, tab);
           }
-          if (job.cancelled || b.dead) break;
-          reportProduct(job, src, t, r);
         }
       } catch (e){ /* вкладка не открылась — браузер закрылся; runJob это увидит */ }
     };
-    await Promise.all(Array.from({ length: Math.min(VERIFY_TABS, queue.length) }, (_, i) => worker(i)));
+    await Promise.all(Array.from({ length: Math.min(VERIFY_TABS, queue.length) }, () => worker()));
+  }
+
+  // согласие cookies Google: с чистого профиля поиск уводит на consent.google.com
+  // и выдачи нет, пока не нажмёшь кнопку. Кука SOCS ставится заранее на весь
+  // браузер — согласие не спрашивают вовсе; автоклик ниже — вторая линия,
+  // когда стена всё же показалась
+  let consentDone = false;
+  async function ensureGoogleConsent(b){
+    if (consentDone) return;
+    consentDone = true;
+    try {
+      await b.cdp.send("Storage.setCookies", { cookies: [
+        { name: "SOCS", value: "CONSENT=YES+cb.20210328-17-p0.en+FX+419",
+          domain: ".google.com", path: "/", secure: true, httpOnly: false, sameSite: "Lax" }
+      ] }, null, 8000);
+    } catch (e){ /* кука не поставилась — согласие примет автоклик */ }
+  }
+  // нажать «Принять все»/«Accept all» на показанной странице согласия и дождаться,
+  // когда страница вернёт выдачу (payload с результатами) — null, если не вышло
+  const CONSENT_CLICK =
+    "(function(){try{" +
+    "var all=Array.prototype.slice.call(document.querySelectorAll('button,input[type=submit],a[role=button]'));" +
+    "var byExact=all.filter(function(x){return /^(принять все|принять всё|согласиться на все|accept all)$/i.test(String(x.textContent||'').trim()+' '+String(x.value||'').trim());})[0];" +
+    "var byPart=all.filter(function(x){return /принять все|принять всё|accept all/i.test(String(x.textContent||'')+String(x.value||''));})[0];" +
+    "var b=byExact||byPart;if(b){b.click();return JSON.stringify({ok:1});}" +
+    "return JSON.stringify({ok:0,n:all.length});" +
+    "}catch(e){return JSON.stringify({ok:0,error:String(e&&e.message||e)});}})()";
+  async function acceptConsent(b, tab, job){
+    let clicked = false;
+    try {
+      const r = await b.cdp.send("Runtime.evaluate",
+        { expression: CONSENT_CLICK, returnByValue: true }, tab.sessionId, 8000);
+      clicked = !!(r && r.result && r.result.value && String(r.result.value).indexOf('"ok":1') >= 0);
+    } catch (e){}
+    if (!clicked) return null;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 12000 && !job.cancelled && !b.dead){
+      try {
+        const j = await evaluate(b.cdp, tab.sessionId);
+        if (score(j.p) > 0) return j.p;
+      } catch (e){}
+      await sleep(700);
+    }
+    return null;
   }
 
   // капча на странице источника: свой Chrome показывает вкладку человеку и
@@ -2073,6 +2170,19 @@ function createHelper(opts){
   async function unblock(job, b, tab, src, r){
     if (!(H.browser && H.browser.embedded) || job.cancelled || b.dead)
       return { state: "err", ms: r.ms, error: r.error + " — выдайте выдачу руками (кнопкой в чипах) или пройдите проверку в браузере" };
+    // согласие cookies (Google с чистого профиля): пробуем принять сами —
+    // кликаем «Принять все»/«Accept all» и ждём возврата на выдачу. Человека
+    // зовём, только если кнопки не нашлось или выдача не вернулась (живой тест
+    // 3.14: Google стабильно уходил в согласие и приходил без результатов)
+    if (/согласие cookies/i.test(String(r.error || ""))){
+      const ok = await acceptConsent(b, tab, job);
+      if (ok){
+        log("  " + srcLabel(src) + ": согласие cookies принял сам — выдача вернулась (" + ok.items.length + " результатов)", "");
+        return { state: "ok", payload: ok, url: src.url, items: ok.items.length, loaded: true,
+                 ms: r.ms, note: "после автопринятия согласия" };
+      }
+      log("  " + srcLabel(src) + ": согласие cookies сам не принял — открыл вкладку, пройдите", "warn");
+    }
     log("  " + srcLabel(src) + ": " + r.error +
         " — открыл вкладку, пройдите проверку (жду до " + Math.round(VERIFY_MS / 1000) + " с)", "warn");
     pushResult(job, src, { state: "verify", error: r.error, ms: r.ms });
@@ -2090,8 +2200,8 @@ function createHelper(opts){
 
   async function runJob(job){
     const t0 = Date.now();
-    let b = null, targetId = null, restarts = 0;
-    const pool = job.pool = [];        // вкладки проверки цен (до VERIFY_TABS)
+    let b = null, restarts = 0;
+    const pool = job.pool = { tabs: [], free: [] };   // вкладки проверки цен (до VERIFY_TABS)
     try {
       if (!H.browser) throw new Error("не найден браузер на Chromium — установите свой Chrome кнопкой на этой странице: обход идёт только в нём");
       if (H.warm){                       // идёт прогрев / открывается окно — дождёмся
@@ -2135,69 +2245,159 @@ function createHelper(opts){
       }
       H.browser.version = b.version.replace(/^[^0-9]*/, "") || H.browser.version;
       if (job.cancelled) throw new Error("отменено");
-      let tab = await openTab(b);
-      targetId = job.targetId = tab.targetId;
-      job.sessionId = tab.sessionId;
-      log("поиск " + job.sid + ": обхожу " + job.sources.map(srcLabel).join(" → "));
-      for (let i = 0; i < job.sources.length; i++){
-        const src = job.sources[i];
-        if (job.cancelled) break;
-        job.current = src.id === "shop" ? "shop:" + src.host : src.id;
-        let r = await visitSource(b, tab.sessionId, src, job);
-        // сессия умерла на источнике (закрыли окно): свой Chrome
-        // перезапускается без головы, источник проходится заново — не более
-        // двух рестартов за поиск; системный — поиск честно падает, как раньше
-        if (b.dead && H.browser.embedded && !job.cancelled && restarts < 2){
-          restarts++;
-          log("  " + srcLabel(src) + ": свой Chrome закрылся — перезапускаю без головы, дохожу источники", "warn");
-          b = job.browser = await ensureApp();
-          tab = await openTab(b);
-          targetId = job.targetId = tab.targetId;
-          job.sessionId = tab.sessionId;
-          pool.length = 0;      // вкладки проверки умерли вместе с браузером
-          i--;       // источник, на котором закрылись, — заново
-          continue;
+      // согласие cookies Google (кука SOCS) — заранее, до первого обхода
+      await ensureGoogleConsent(b);
+      // источники обходим ПАРАЛЛЕЛЬНО — как человек, открывший несколько вкладок
+      // сразу (живой тест 3.14: обход строго по очереди занял четыре минуты).
+      // SRC_PARALLEL вкладок обхода, у каждой свой источник; освободившаяся
+      // вкладка переходит следующему. Порядок очереди сохраняется — как решил
+      // планировщик: поисковики раньше площадок
+      const tabs = job.tabs = [];   // все вкладки обхода — закроются в конце поиска
+      const freeTabs = [];          // освободившиеся вкладки — переиспользуем
+      const active = new Set();      // источники в полёте — строка прогресса
+      let firstSrc = true;           // самопроверка webdriver на первом отчёте
+      let firstStart = true;         // пауза — между источниками, не перед первым
+      // пауза перед источником (кроме первого): с небольшой непостоянной
+      // добавкой, чтобы параллельные вкладки не открывались по расписанию
+      const startPacing = function(){
+        const first = firstStart;
+        firstStart = false;
+        if (first || !H.opts.pause) return Promise.resolve();
+        return (async function(){
+          let ms = H.opts.pause + Math.floor(Math.random() * 600);
+          while (ms > 0 && !job.cancelled){ await sleep(Math.min(200, ms)); ms -= 200; }
+        })();
+      };
+      const takeTab = async function(){
+        const t = freeTabs.pop() || await openTab(b);
+        if (!tabs.some((x) => x.targetId === t.targetId)) tabs.push(t);
+        return t;
+      };
+      async function crawlSource(src){
+        await startPacing();
+        let tab = null;
+        const key = src.id === "shop" ? "shop:" + src.host : src.id;
+        let r;
+        try {
+          tab = await takeTab();
+          active.add(key);
+          job.current = Array.from(active).join(",");
+          r = await visitSource(b, tab.sessionId, src, job);
+          // сессия умерла на этом источнике (браузер убили/закрыли): флаг dead
+          // ставится замыканием сокета — чуть позже отказа, поэтому сначала
+          // даём ему установиться. Соединение мигнуло, а браузер жив —
+          // источник вернётся в очередь на одну попытку; настоящий уход
+          // браузера — источник в очередь после перезапуска (или честная
+          // ошибка в системном браузере, ниже)
+          if (r.state === "err" && (b.dead || /браузер закрыл соединение|браузер закрылся/.test(r.error || ""))){
+            await sleep(300);
+            if (b.dead) return { state: "err", error: r.error || "браузер закрылся", dead: true };
+            if (!src.requeued){ src.requeued = 1; return { state: "err", error: r.error, requeue: true }; }
+          }
+          if (r.state === "blocked") r = await unblock(job, b, tab, src, r);
+          log("  " + srcLabel(src) + ": " + describeResult(r));
+          saveSnapshot(job, src, r);
+          // самопроверка на первом источнике: поисковики не должны видеть
+          // в помощнике автоматику
+          if (firstSrc && typeof r.webdriver === "boolean"){
+            firstSrc = false;
+            log(r.webdriver ? "браузер для сайтов выглядит как автоматизация (navigator.webdriver = true)" :
+                              "браузер для сайтов выглядит как обычный (navigator.webdriver = false)", r.webdriver ? "warn" : "");
+          }
+          if (r.state === "err") r.error = r.error.slice(0, 200);
+          pushResult(job, src, r);
+          if (r.state === "ok" && !job.cancelled && !b.dead){
+            // проверка цен: по ссылкам выдачи открываем страницы товаров (в
+            // фоновых вкладках) и берём цены с самих страниц — карточка получает
+            // цену той страницы, на которую ссылается
+            await verifyPrices(b, pool, src, r.payload, job, tab.sessionId);
+            // вторая страница выдачи: на первой достаточно результатов — идём глубже
+            if (src.page2 && r.items >= PAGE2_MIN_ITEMS && !job.cancelled && !b.dead){
+              const two = Object.assign({}, src, { url: src.page2, page: 2, page2: "", retried: false });
+              let r2 = await visitSource(b, tab.sessionId, two, job);
+              if (r2.state === "blocked") r2 = await unblock(job, b, tab, two, r2);
+              log("  " + srcLabel(two) + ": " + describeResult(r2));
+              saveSnapshot(job, two, r2);
+              if (r2.state === "err") r2.error = r2.error.slice(0, 200);
+              pushResult(job, two, r2);
+              if (r2.state === "ok" && !job.cancelled && !b.dead)
+                await verifyPrices(b, pool, two, r2.payload, job, tab.sessionId);
+            }
+          }
+        } catch (e){
+          // исключение среди обхода (вкладка не открылась — соединение умерло):
+          // флаг dead ставится закрытием сокета — даём ему установиться;
+          // браузер жив, а соединение мигнуло — источник в очередь на одну
+          // попытку; иначе — источник честно отчитывается ошибкой
+          const msg = String(e && e.message || e);
+          if (b.dead || /браузер закрыл соединение|браузер закрылся/.test(msg)){
+            await sleep(300);
+            if (b.dead) return { state: "err", error: msg, dead: true };
+            if (!src.requeued){ src.requeued = 1; return { state: "err", error: msg, requeue: true }; }
+          }
+          r = { state: "err", ms: 0, error: msg.slice(0, 200) };
+          log("  " + srcLabel(src) + ": " + describeResult(r));
+          pushResult(job, src, r);
+          return r;
+        } finally {
+          active.delete(key);
+          job.current = Array.from(active).join(",");
+          if (tab && !job.cancelled && !b.dead && freeTabs.indexOf(tab) < 0) freeTabs.push(tab);
         }
-        if (r.state === "blocked") r = await unblock(job, b, tab, src, r);
-        log("  " + srcLabel(src) + ": " + describeResult(r));
-        saveSnapshot(job, src, r);
-        // самопроверка: поисковики не должны видеть в помощнике автоматику
-        if (i === 0 && typeof r.webdriver === "boolean")
-          log(r.webdriver ? "браузер для сайтов выглядит как автоматизация (navigator.webdriver = true)" :
-                            "браузер для сайтов выглядит как обычный (navigator.webdriver = false)", r.webdriver ? "warn" : "");
-        if (r.state === "err") r.error = r.error.slice(0, 200);
-        pushResult(job, src, r);
-        if (r.state === "ok" && !job.cancelled && !b.dead){
-          // проверка цен: по ссылкам выдачи открываем страницы товаров (в
-          // фоновых вкладках) и берём цены с самих страниц — карточка получает
-          // цену той страницы, на которую ссылается
-          await verifyPrices(b, pool, src, r.payload, job);
-          // вторая страница выдачи: на первой достаточно результатов — идём глубже
-          if (src.page2 && r.items >= PAGE2_MIN_ITEMS && !job.cancelled && !b.dead){
-            await pause(job);
-            const two = Object.assign({}, src, { url: src.page2, page: 2, page2: "", retried: false });
-            let r2 = await visitSource(b, tab.sessionId, two, job);
-            if (r2.state === "blocked") r2 = await unblock(job, b, tab, two, r2);
-            log("  " + srcLabel(two) + ": " + describeResult(r2));
-            saveSnapshot(job, two, r2);
-            if (r2.state === "err") r2.error = r2.error.slice(0, 200);
-            pushResult(job, two, r2);
-            if (r2.state === "ok" && !job.cancelled && !b.dead) await verifyPrices(b, pool, two, r2.payload, job);
+        return r || { state: "err", error: "источник не обошёлся" };
+      }
+      const earlyStop = function(){ return job.pricedEnough && !job.noEarlyStop; };
+      const queue = job.sources.slice();
+      const failed = [];   // источники, на которых закрылся браузер, — заново после рестарта
+      while (queue.length && !job.cancelled && !earlyStop()){
+        const worker = async function(){
+          while (queue.length && !job.cancelled && !b.dead && !earlyStop()){
+            const src = queue.shift();
+            const r = await crawlSource(src);
+            if (r.dead) failed.push(src);
+            else if (r.requeue) queue.push(src);   // соединение мигнуло — одна попытка заново
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(SRC_PARALLEL, queue.length) }, () => worker()));
+        // сессия умерла (закрыли окно): свой Chrome перезапускается без головы,
+        // не прошедшие источники — заново, не более двух рестартов за поиск;
+        // системный — каждый не пройденный источник честно отчитывается ошибкой
+        if (b.dead && !job.cancelled){
+          if (H.browser.embedded && restarts < 2){
+            restarts++;
+            log("свой Chrome закрылся — перезапускаю без головы, дохожу источники", "warn");
+            b = job.browser = await ensureApp();
+            pool.tabs.length = 0;     // вкладки проверки умерли вместе с браузером
+            pool.free.length = 0;
+            freeTabs.length = 0;    // вкладки обхода — тоже
+            tabs.length = 0;
+            queue.push(...failed.splice(0));
+          } else if (!job.cancelled){
+            const rest = queue.splice(0).concat(failed.splice(0));
+            for (const src of rest){
+              const dead = { state: "err", ms: 0, error: "браузер закрылся" };
+              log("  " + srcLabel(src) + ": " + describeResult(dead));
+              pushResult(job, src, dead);
+            }
+            throw new Error("браузер закрылся во время поиска — нажмите «искать» ещё раз");
           }
         }
-        // браузер закрыли снаружи (пользователь, система) — остальные источники не обойти
-        if (b.dead) throw new Error("браузер закрылся во время поиска — нажмите «искать» ещё раз");
-        if (i < job.sources.length - 1 && !job.cancelled) await pause(job);
       }
+      // ранняя остановка: подтверждённых цен достаточно — оставшиеся источники
+      // не обошли, честно отчитываемся причиной (noEarlyStop отключает остановку)
+      if (earlyStop())
+        for (const src of queue.splice(0))
+          pushResult(job, src, { state: "err", ms: 0, error: "не обошёл — подтверждённых цен уже достаточно" });
     } catch (e){
       job.error = String(e && e.message || e).slice(0, 300);
       log("поиск " + job.sid + ": остановлен — " + job.error, "warn");
     } finally {
-      // сессию своего Chrome (окно) не трогаем: закрываем только вкладку
+      // сессию своего Chrome (окно) не трогаем: закрываем только вкладки
       // обхода и вкладки проверки; системный браузер закрываем целиком, как раньше
       if (b && !b.cdp.closed && b.session){
-        const tabs = [targetId].concat(pool.filter(Boolean).map((t) => t.targetId));
-        for (const id of tabs){ try { await b.cdp.send("Target.closeTarget", { targetId: id }, null, 2000); } catch (e){} }
+        const all = (job.tabs || []).map((t) => t.targetId)
+          .concat(pool.tabs.filter(Boolean).map((t) => t.targetId));
+        for (const id of all){ try { await b.cdp.send("Target.closeTarget", { targetId: id }, null, 2000); } catch (e){} }
       }
       if (b && !b.session) await b.close();
       job.browser = null; job.sessionId = ""; job.targetId = ""; job.current = "";
@@ -2219,7 +2419,9 @@ function createHelper(opts){
     const b = job.browser;
     if (b){
       if (b.session){
-        for (const id of [job.targetId].concat((job.pool || []).filter(Boolean).map((t) => t.targetId))){
+        const ids = ((job.tabs || []).map((t) => t.targetId))
+          .concat((job.pool && job.pool.tabs || []).filter(Boolean).map((t) => t.targetId));
+        for (const id of ids){
           try { b.cdp.send("Target.closeTarget", { targetId: id }, null, 2000).catch(() => {}); } catch (e){}
         }
       } else killProc(b.proc);
@@ -2234,7 +2436,10 @@ function createHelper(opts){
     const job = { sid: body.sid, q: body.q, sources: body.sources, seq: 0, results: [], done: 0, failed: 0,
                   running: true, finished: 0, current: "", cancelled: false, why: "", error: "",
                   created: Date.now(), browser: null, sessionId: "", targetId: "", done_promise: null,
-                  region: body.region || "", pool: [], learned: {}, humanWaited: false };
+                  region: body.region || "", pool: [], learned: {}, humanWaited: false,
+                  // noEarlyStop — обойти все источники, даже когда подтверждённых
+                  // цен уже достаточно (по умолчанию ранней остановки — нет)
+                  noEarlyStop: !!body.noEarlyStop, priced: 0, pricedBySrc: null, pricedEnough: false };
     H.jobs.set(job.sid, job); H.order.push(job.sid);
     if (H.current && H.current.running) cancelJob(H.current, "заменён новым поиском");
     H.current = job;

@@ -57,8 +57,14 @@ console.log("== план по примерам предложения ==");
 
 console.log("== намерения и маршрут источников (P10) ==");
 (function(){
+  // любой запрос — запрос товара (живой тест 3.14: «капсулы для кофемашины»
+  // уходил только в поисковики): площадки в наборе при любом намерении
+  var pc2 = FP.buildPlan("капсулы для кофемашины");
+  ok(["ozon", "wb", "yamarket", "avito", "ali"].every(function(id){
+    return pc2.sources.indexOf(id) >= 0;
+  }), "капсулы для кофемашины: маркетплейсы в наборе — " + pc2.sources.join(","));
   ok(FP.buildPlan("велосипед б/у").intent === "used", "«велосипед б/у» → купить б/у");
-  ok(FP.buildPlan("велосипед б/у").sources.join(",") === "avito,yandex,google", "б/у: Авито, Яндекс, Google");
+  ok(FP.buildPlan("велосипед б/у").sources.join(",") === "avito,yandex,google,ozon,wb,ali", "б/у: Авито первым, потом поисковики и площадки");
   var pu = FP.buildPlan("горный велосипед с рук");
   ok(pu.intent === "used", "«с рук» → б/у");
   ok(pu.queries.ru === "велосипед горный б/у купить" + MINUS_RU, "«с рук», Яндекс: " + pu.queries.ru);
@@ -75,11 +81,11 @@ console.log("== намерения и маршрут источников (P10) 
   ok(pc.intent === "choose", "«какой детский велосипед выбрать» → выбрать");
   ok(pc.queries.ru === "какой детский велосипед выбрать" && pc.queries.en === pc.queries.ru,
      "выбрать: вопрос ищется как написан");
-  ok(pc.sources.join(",") === "google,yandex,bing,ddg", "выбрать: Google, Яндекс, Bing, DuckDuckGo");
+  ok(pc.sources.join(",") === "google,yandex,ozon,wb,yamarket,avito,ali", "выбрать: поисковики первыми, площадки следом");
   ok(pc.ladder.ru.length === 1 && pc.ladder.ru[0].name === "исходный запрос", "выбрать: один шаг лестницы");
 
   var pr = FP.buildPlan("почему велосипед скрипит");
-  ok(pr.intent === "research" && pr.sources.join(",") === "google,bing,ddg,yandex", "«почему …» → изучить: Google, Bing, DuckDuckGo, Яндекс");
+  ok(pr.intent === "research" && pr.sources.join(",") === "google,yandex,ozon,wb,yamarket,avito,ali", "«почему …» → изучить: тоже с площадками");
 
   ok(FP.buildPlan("детский велосипед").intent === "choose", "голая категория → выбрать");
   ok(FP.buildPlan("ноутбук 16gb 512gb").intent === "buy", "категория с атрибутами → купить");
@@ -259,9 +265,11 @@ console.log("== реестр магазинов и глубина обхода (
   ok(p.pages === 2, "страниц выдачи на поисковик: 2");
   var d = FP.describePlan(p).map(function(x){ return x[0] + ": " + x[1]; }).join(" | ");
   ok(/магазины из реестра: Веломир/.test(d) && /глубина обхода: страниц выдачи: 2/.test(d), "журнал: " + d);
-  // «выбрать» и «изучить» магазины напрямую не обходят: цены не цель
+  // любой запрос — товарный: магазины реестра напрямую при любом намерении,
+  // и «выбрать» тоже (живой тест 3.14: цены — цель всегда)
   var pc = FP.buildPlan("какой детский велосипед выбрать", { registry: reg });
-  ok(pc.stores.length === 0, "«выбрать» → магазинов напрямую нет");
+  ok(pc.stores.length > 0 && pc.stores.some(function(s){ return s.host === "shop-bike.example"; }),
+     "«выбрать» → магазины реестра тоже напрямую: " + pc.stores.map(function(s){ return s.host; }).join(","));
   // линия модели: бренд + поколение + слова модели + ступени (pro/max/mini…)
   var pi = FP.buildPlan("iphone");
   var l1 = FP.modelLine(pi, "Смартфон Apple iPhone 15 Pro Max 256GB, черный");

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="you.market — честный поиск товаров: строка поиска и карточки. Выдачу приносят ваши собственные вкладки, всё считается в браузере.">
-<meta name="you-market-version" content="3.14.0">
+<meta name="you-market-version" content="3.15.0">
 <title>you.market — честный поиск товаров</title>
 <style>
 /* ============================================================================
@@ -88,7 +88,10 @@ body:has(#out:not(:empty)) .brand{font-size:clamp(15px,1.8vw,18px)}
 .sel{max-width:100%;padding:6px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);font:inherit;font-size:14px}
 
 /* ---- карточки ------------------------------------------------------------ */
-#out{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:clamp(12px,1.6vw,20px)}
+/* карточки — друг под другом: одна колонка (живой тест 3.14: в сетке карточки
+   мелкие и «прыгают»); ширина колонки ограничена — на широком экране строка
+   читается, на узком занимает всю ширину; сама карточка осталась адаптивной */
+#out{display:grid;grid-template-columns:minmax(0,1fr);gap:clamp(12px,1.6vw,20px);max-width:880px;margin:0 auto}
 /* пустой #out остаётся в потоке нулевой высоты: его автоматический отступ снизу
    держит шапку по центру, когда карточек ещё нет */
 #out:empty{display:block;margin-bottom:auto}
@@ -141,7 +144,7 @@ a.t:hover{color:#3a414b;text-decoration:underline}
 .ec-hist circle{fill:#2b3038}
 .ec-hist circle.a{fill:#fff;stroke:#2b3038}
 .ec-hist text{font-size:11px;fill:var(--ink2)}
-.restbox{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:clamp(12px,1.6vw,20px)}
+.restbox{display:grid;grid-template-columns:minmax(0,1fr);gap:clamp(12px,1.6vw,20px)}
 .restbox summary{grid-column:1/-1;justify-self:start;cursor:pointer;list-style:none;padding:11px 18px;border-radius:999px;
   background:var(--btn2);color:var(--ink2);font-size:14px}
 .restbox summary::-webkit-details-marker{display:none}
@@ -649,14 +652,14 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
 
 <div id="relayDash" role="status" aria-live="polite" hidden></div>
 
-<script src="bridge-lib.js?v=3.14.0"></script>
-<script src="filter-core.js?v=3.14.0"></script>
-<script src="core.js?v=3.14.0"></script>
-<script src="registry.js?v=3.14.0"></script>
-<script src="planner.js?v=3.14.0"></script>
-<script src="shuttle.js?v=3.14.0"></script>
-<script src="channels.js?v=3.14.0"></script>
-<script src="app.js?v=3.14.0"></script>
+<script src="bridge-lib.js?v=3.15.0"></script>
+<script src="filter-core.js?v=3.15.0"></script>
+<script src="core.js?v=3.15.0"></script>
+<script src="registry.js?v=3.15.0"></script>
+<script src="planner.js?v=3.15.0"></script>
+<script src="shuttle.js?v=3.15.0"></script>
+<script src="channels.js?v=3.15.0"></script>
+<script src="app.js?v=3.15.0"></script>
 <script>
   // ссылки на скрипт-мост: абсолютные — чтобы работали и с file://
   (function(){

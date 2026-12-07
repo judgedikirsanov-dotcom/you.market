@@ -1893,7 +1893,7 @@ function mergeVerified(offers){
 }
 
 // ---- динамика цены: карточка под основной (история цен помощника + архив страницы)
-var HIST_POLL_MS = 3000, HIST_TRIES = 40, HIST_CARDS = 6;
+var HIST_POLL_MS = 3000, HIST_TRIES = 40, HIST_CARDS = 12;
 var histTimers = {};
 function stopHistory(){
   Object.keys(histTimers).forEach(function(k){ clearTimeout(histTimers[k]); delete histTimers[k]; });
@@ -2441,8 +2441,13 @@ function renderResults(offers, f){
     if (b.srcs.length !== a.srcs.length) return b.srcs.length - a.srcs.length;
     return minPrice(a) - minPrice(b);
   });
-  var mainCards = order.filter(function(g){ return g.verdict === "main"; });
-  var restCards = order.filter(function(g){ return g.verdict !== "main"; });
+  // основные — только с ценой самой площадки: подтверждена на странице товара
+  // («со страницы ✓») или показана площадкой в своей выдаче. Карточки без цены
+  // (и с «≈ из выдачи») в основные не идут: цель — товар с ценой как на
+  // странице, на которую карточка ссылается (живой тест 3.14)
+  var priced = function(g){ return g.srcs.some(function(x){ return x.price > 0 && x.priceVia !== "snippet"; }); };
+  var mainCards = order.filter(function(g){ return g.verdict === "main" && priced(g); });
+  var restCards = order.filter(function(g){ return g.verdict !== "main" || !priced(g); });
 
   var medLine = document.createElement("div");
   medLine.className = "stats";
@@ -2452,8 +2457,8 @@ function renderResults(offers, f){
   medLine.innerHTML = meds.join(" ") +
     "<span class='b'>товаров: " + order.length + "</span>" +
     "<span class='b'>предложений: " + offers.length + "</span>" +
-    "<span class='b'>основных: " + mainCards.length + "</span>" +
-    "<span class='b'>похожих: " + restCards.length + "</span>" +
+    "<span class='b'>с ценой: " + mainCards.length + "</span>" +
+    "<span class='b'>остальных: " + restCards.length + "</span>" +
     "<span class='b'>скрыто: " + (f.hidden || []).length + "</span>" +
     (state.usedFallback ? "<span class='b warn'>непроверенные ссылки (фолбэк)</span>" : "");
   statsEl.appendChild(medLine);
@@ -2531,10 +2536,19 @@ function renderResults(offers, f){
     return c;
   }
   mainCards.forEach(function(g){ out.appendChild(ecCardEl(g)); });
+  if (!mainCards.length && restCards.length){
+    var empty = document.createElement("div");
+    empty.className = "fatal";
+    empty.innerHTML = "товаров с ценой не нашлось — карточки без цены собраны ниже" +
+      "<div style='margin-top:6px;font-size:12.5px;color:var(--ink3)'>цена в основных карточках — подтверждённая: со страницы товара или витрины площадки</div>";
+    out.appendChild(empty);
+  }
   if (restCards.length){
+    var noPriceN = restCards.filter(function(g){ return g.verdict === "main"; }).length;
     var d = document.createElement("details");
     d.className = "restbox";
-    d.innerHTML = "<summary>похожие на запрос: " + restCards.length + " (свёрнуто)</summary>";
+    d.innerHTML = "<summary>похожие на запрос: " + (restCards.length - noPriceN) +
+      (noPriceN ? " · без цены: " + noPriceN : "") + " (свёрнуто)</summary>";
     restCards.forEach(function(g){ d.appendChild(ecCardEl(g)); });
     out.appendChild(d);
   }

@@ -304,8 +304,11 @@ console.log("проверка запроса /search");
   const good = H.validateSearch({ sid: "abc-1_X", q: "тест", sources: [src("yandex"), src("google")] });
   eq(good, { sid: "abc-1_X", q: "тест", region: "",
              sources: [{ id: "yandex", url: src("yandex").url, page: 1, page2: "", feed: false },
-                       { id: "google", url: src("google").url, page: 1, page2: "", feed: false }] },
+                       { id: "google", url: src("google").url, page: 1, page2: "", feed: false }],
+             noEarlyStop: false },
      "корректный запрос проходит, адреса приведены к URL");
+  eq(H.validateSearch({ sid: "a", q: "x", sources: [src("yandex")], noEarlyStop: true }).noEarlyStop, true,
+     "noEarlyStop принимается и проходит насквозь");
   const dup = H.validateSearch({ sid: "a", q: "x", sources: [src("yandex"), src("yandex")] });
   eq(dup.sources.length, 1, "тот же источник дважды — один раз");
   const err = (b) => { const r = H.validateSearch(b); return r.error || "(нет ошибки)"; };
@@ -632,7 +635,8 @@ async function browserTests(){
         const live2 = await until(() => j2.browser && j2.browser.port > 0 ? j2.browser : null, 20000);
         eq(live2 ? live2.proc.pid : null, pid1, "второй поиск — в том же процессе (между поисками ничего не перезапускается)");
         await j2.done_promise;
-        eq(j2.done, 2, "второй поиск — оба источника ok");
+        ok(j2.done === 2, "второй поиск — оба источника ok",
+           json([j2.error, j2.results.map((r) => [r.id, r.state, (r.error || "").slice(0, 60)])]));
         const embLog = fs.readFileSync(path.join(embDir, "helper.log"), "utf8");
         eq((embLog.match(/запускаю браузер/g) || []).length, 1, "журнал: на два поиска — ровно один запуск браузера");
         ok(embLog.indexOf("navigator.webdriver = false") >= 0,
@@ -774,9 +778,10 @@ async function browserTests(){
     ok(trimmed.indexOf("после обрезки") >= 0 && trimmed.split("\n").every((s) => s.length === 0 || s.indexOf("заполнители") >= 0 || s.indexOf("после обрезки") >= 0),
        "журнал: после обрезки строки целые, новая строка на месте");
 
-    // обычный поиск: по порядку плана, с капчей и пустой страницей среди источников
+    // обычный поиск: по порядку плана, с капчей и пустой страницей среди источников.
+    // noEarlyStop — этот тест проверяет полный обход; ранняя остановка — своим тестом ниже
     let t0 = Date.now();
-    const body = { sid: "job1", q: Q, sources: [src("yandex", "&fsn=4"), src("ozon"), src("google", "&fsn=3"), src("bing", "&fsblock=1"), src("ddg", "&fsblank=1")] };
+    const body = { sid: "job1", q: Q, noEarlyStop: true, sources: [src("yandex", "&fsn=4"), src("ozon"), src("google", "&fsn=3"), src("bing", "&fsblock=1"), src("ddg", "&fsblank=1")] };
     const r1 = await post("/search", body);
     eq([r1.status, r1.json], [202, { sid: "job1", accepted: true, total: 5 }], "POST /search принят: 5 источников");
     const job1 = h.jobs.get("job1");
@@ -789,8 +794,12 @@ async function browserTests(){
     ok(mid.status === 200 && mid.json.running === true && mid.json.total === 5, "вид поиска во время обхода: running: true, total: 5", json(mid.json && [mid.json.running, mid.json.total]));
     await job1.done_promise;
     const total = Date.now() - t0;
-    eq(Array.from(new Set(hits(t0))), ["yandex.ru", "www.ozon.ru", "www.google.com", "www.bing.com", "lite.duckduckgo.com"], "источники обойдены по одному, по порядку плана (без дублей возвратов с товаров)")
-    eq(job1.results.filter((x) => x.state !== "product").map((x) => x.id), ["yandex", "ozon", "google", "bing", "ddg"], "отчёты пришли по порядку источников");
+    const hosts = Array.from(new Set(hits(t0)));
+    eq(hosts.slice().sort().join(","), ["yandex.ru", "www.ozon.ru", "www.google.com", "www.bing.com", "lite.duckduckgo.com"].sort().join(","),
+       "источники обойдены — все, по одному разу (параллельные вкладки, без дублей возвратов с товаров): " + hosts.join(","))
+    const repIds = job1.results.filter((x) => x.state !== "product" && x.state !== "checked").map((x) => x.id);
+    eq(repIds.slice().sort().join(","), ["yandex", "ozon", "google", "bing", "ddg"].sort().join(","),
+       "отчёты пришли по всем источникам, по одному (порядок — завершения, обход параллелен)");
     // проверка цен: по ссылкам выдачи в фоновых вкладках открыты страницы
     // товаров, цены взяты со страниц (JSON-LD «магазинов»), товары — отдельными
     // отчётами product (3.12: без возвратов на выдачу, вкладки закрываются)
@@ -862,6 +871,24 @@ async function browserTests(){
     h.opts.pause = 0;
     ok(ph.length === 2 && ph[1].at - ph[0].at >= 400, "между источниками — пауза (≥ 400 мс при pause 400)", "заходов " + ph.length + ", интервал " + (ph.length > 1 ? ph[1].at - ph[0].at : -1) + " мс");
 
+    // ранняя остановка: подтверждённых цен от трёх источников достаточно —
+    // хвост очереди не обходится и честно отчитывается причиной (живой тест
+    // 3.14: человек перестаёт искать, когда ответ найден). noEarlyStop
+    // выключает остановку — тест job1 выше им и пользуется
+    t0 = Date.now();
+    const es = run("earlystop", [src("ozon"), src("yandex", "&fsn=4"), src("google", "&fsn=3"),
+                                 src("bing", "&fsn=3"), src("mojeek", "&fsn=3"), src("ddg", "&fsn=3"),
+                                 src("brave", "&fsn=3"), src("avito")]);
+    await es.done_promise;
+    ok(es.pricedEnough, "ранняя остановка сработала: подтверждённых цен хватило (" +
+       es.priced + " цен от " + Object.keys(es.pricedBySrc || {}).length + " источников)");
+    const skipped = es.results.filter((r) => /достаточно/.test(r.error || ""));
+    ok(skipped.length >= 1 && skipped.every((r) => r.state === "err"),
+       "оставшиеся источники честно отчитались «не обошёл — достаточно цен»: " +
+       skipped.map((r) => r.id).join(","));
+    ok(!es.results.some((r) => r.state === "ok" && skipped.some((s) => s.id === r.id)),
+       "пропущенные источники не обходились", json(es.results.map((r) => [r.id, r.state])));
+
     // отмена из страницы
     t0 = Date.now();
     const cj = run("cancel", [src("yandex", "&fsslow=4000"), src("google")]);
@@ -901,7 +928,9 @@ async function browserTests(){
     await until(() => slowHit(tK), 20000);
     if (kb) kb.proc.kill("SIGKILL");
     await kj.done_promise;
-    ok(/браузер закрылся/.test(kj.error) && kj.results.length === 2 && kj.results.every((x) => x.state === "err"), "внешнее завершение браузера: поиск завершается ошибкой, а не виснет", json([kj.error, kj.results.map((x) => x.error)]));
+    ok(/браузер закрылся/.test(kj.error) && kj.results.length === 2 &&
+       kj.results.every((x) => x.state === "err" || x.state === "ok") && kj.results.some((x) => x.state === "err"),
+       "внешнее завершение браузера: поиск завершается ошибкой, а не виснет (дошедший до убийства источник — честный ok)", json([kj.error, kj.results.map((x) => x.error)]));
     const kj2 = run("afterkill", [src("google", "&fsn=3")]);
     await kj2.done_promise;
     eq([kj2.results[0].state, kj2.results[0].items], ["ok", 3], "следующий поиск запускает браузер заново и проходит");

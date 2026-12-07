@@ -24,3 +24,5 @@ apps/helper/build/
 apps/helper-android/build/
 helper-dist/
 helper-build.log
+
+helper-build/
