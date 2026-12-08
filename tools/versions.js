@@ -5,10 +5,10 @@
 // «собрать» и «проверить» не могут разойтись.
 //
 // Номер хранится один раз — в version.json — вместе с номером формата данных.
-// Сборщик подставляет его в четыре места: параметр ?v= у библиотек страницы,
-// поле @version и адреса @require пользовательского скрипта, поле version
-// обоих манифестов расширения. Для страницы адрес с новым номером —
-// единственный способ обновить библиотеку у посетителя.
+// Сборщик подставляет его в три места: параметр ?v= у библиотек страницы,
+// поле @version и адреса @require пользовательского скрипта (оба живут на
+// сайте и нужны каналу «Шаттл»; с 3.16 расширения в выпуске нет). Для страницы
+// адрес с новым номером — единственный способ обновить библиотеку у посетителя.
 // ============================================================================
 const fs = require("fs");
 const path = require("path");
@@ -18,8 +18,6 @@ const WEB = path.join(ROOT, "apps", "web");
 const FILES = {
   html: path.join(WEB, "index.html"),
   userjs: path.join(WEB, "filter-search.user.js"),
-  manifest: path.join(ROOT, "apps", "ext", "manifest.json"),
-  manifestFirefox: path.join(ROOT, "apps", "ext", "manifest.firefox.json"),
   androidManifest: path.join(ROOT, "apps", "helper-android", "AndroidManifest.xml"),
   bookmarklet: path.join(WEB, "bookmarklet.js")
 };
@@ -64,15 +62,6 @@ function stampUserjs(src, v){
     });
 }
 
-// манифест расширения: поле version; остальной текст файла — как был
-// (форматирование не трогаем, чтобы diff показывал только номер)
-function stampManifest(text, v){
-  JSON.parse(text);   // файл обязан оставаться валидным JSON
-  var re = /("version"\s*:\s*)"[^"]*"/;
-  if (!re.test(text)) throw new Error("манифест расширения не содержит поля version");
-  return text.replace(re, function(_, a){ return a + '"' + v + '"'; });
-}
-
 // первая строка, где два текста расходятся, — для сообщений «пересобрать и сравнить»
 function firstDiff(a, b){
   var la = a.split("\n"), lb = b.split("\n");
@@ -87,4 +76,4 @@ function firstDiff(a, b){
 
 module.exports = { ROOT: ROOT, WEB: WEB, FILES: FILES, SITE: SITE, REPO: REPO, RELEASES: RELEASES,
                    VERSION_RE: VERSION_RE, readVersion: readVersion, stampHtml: stampHtml,
-                   stampUserjs: stampUserjs, stampManifest: stampManifest, firstDiff: firstDiff };
+                   stampUserjs: stampUserjs, firstDiff: firstDiff };

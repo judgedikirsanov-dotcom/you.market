@@ -96,6 +96,24 @@ console.log("== Google: все виды вёрстки и цены из снип
   ok(FS.parseGoogle(fixture("google_serp_rendered.html")).length === 2, "Google рендеренный <h3>: 2 результата");
 })();
 
+console.log("== чистота текста карточек: обрывки разметки и сущности ==");
+(function(){
+  // живой тест 3.15: в текстах карточек встречались обрывки тегов — вырезка
+  // сниппета попадала внутрь тега, а «>» в значении атрибута рвал вырезку
+  var dirty = '<div><h3>Кофемашина <b>Delonghi</b></h3></div>' +
+    '<span class="a">Описание со скидкой > 30%</span>' +
+    '<span cla';
+  var clean = FS.stripTags(dirty);
+  ok(clean.indexOf("<") < 0 && clean.indexOf("<span") < 0 && clean.indexOf("cla") !== clean.length - 3,
+     "stripTags: обрывок тега на границе вырезки убран", JSON.stringify(clean));
+  ok(FS.cleanText('дёшево">Кофемашина Dolce') === "Кофемашина Dolce",
+     "cleanText: хвост разрезанного атрибута убран", JSON.stringify(FS.cleanText('дёшево">Кофемашина Dolce')));
+  ok(FS.cleanText("Кофемашина &amp; капсулы") === "Кофемашина & капсулы",
+     "cleanText: сущности разобраны", JSON.stringify(FS.cleanText("Кофемашина &amp; капсулы")));
+  ok(FS.snippetAfter('<div class="x"><span cla', 0).indexOf("<") < 0,
+     "snippetAfter: сегмент, начатый внутри тега, без обрывка", JSON.stringify(FS.snippetAfter('<div class="x"><span cla', 0)));
+})();
+
 console.log("== цена из текста: форматы ==");
 (function(){
   var cases = [
@@ -266,7 +284,7 @@ console.log("== карточка товара из вставленного HTML
 console.log("== маскированный поток: конструкторы URL поисковиков ==");
 (function(){
   var g = FS.buildEngineUrl("google", "sava a7l carbon");
-  ok(g === "https://www.google.com/search?q=sava%20a7l%20carbon", "Google URL: " + g);
+  ok(g === "https://www.google.com/search?q=sava%20a7l%20carbon&udm=14&hl=ru&num=20", "Google URL (вкладка «Сайты», udm=14): " + g);
   var y = FS.buildEngineUrl("yandex", "sava a7l");
   ok(y === "https://yandex.ru/search/?text=sava%20a7l", "Яндекс URL: " + y);
   var o = FS.buildEngineUrl("ozon", "велосипед");
@@ -378,17 +396,8 @@ console.log("== мост-режим (расширение): очередь bridg
   ok(FS.nextEngine(["google", "yandex"], q) === "bing", "затем запасные (Bing)");
 })();
 
-console.log("== мост-режим: allowlist URL расширения (serp_allow.js) ==");
-(function(){
-  var SA = require("../../ext/serp_allow.js");
-  ok(SA.serpAllowed("https://www.google.com/search?q=bike"), "Google SERP разрешён");
-  ok(SA.serpAllowed("https://yandex.ru/search/?text=bike"), "Яндекс SERP разрешён");
-  ok(SA.serpAllowed("https://www.bing.com/search?q=bike"), "Bing SERP разрешён");
-  ok(!SA.serpAllowed("https://mail.google.com/u/0/"), "Gmail НЕ разрешён (не выдача)");
-  ok(!SA.serpAllowed("https://google.com/settings/security"), "настройки Google НЕ разрешены");
-  ok(!SA.serpAllowed("https://bank.example.com/login"), "произвольный сайт НЕ разрешён");
-  ok(!SA.serpAllowed("https://www.google.com/search/evil?continue=https://evil.com"), "странный путь НЕ разрешён");
-})();
+// (с 3.16 расширения в продукте нет — allowlist SERP уехал вместе с ним;
+// приём отчётов прежних установок остался, см. каналы в channels.js)
 
 console.log("== мост-режим: parseBySource на HTML, принесённом мостом ==");
 (function(){

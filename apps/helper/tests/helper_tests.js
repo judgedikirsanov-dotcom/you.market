@@ -445,6 +445,10 @@ async function apiTests(){
     eq((await req(P, "POST", "/search", {})).status, 403, "POST без origin → 403");
     eq((await req(P, "POST", "/search", { origin: "https://evil.example", type: "application/json", body: "{}" })).status, 403, "POST с чужим origin → 403");
     eq((await req(P, "POST", "/nope", { origin: SITE, type: "application/json", body: "{}" })).status, 404, "неизвестный адрес POST → 404");
+    // геолокация (3.16): координаты страницы → город; проверяем валидацию —
+    // сам Nominatim в тестах недоступен, город узнаёт живое приложение
+    eq((await req(P, "POST", "/geo", { origin: SITE, type: "application/json", body: { lat: 91, lon: 0 } })).status, 400, "POST /geo с широтой за пределами → 400");
+    eq((await req(P, "POST", "/geo", { origin: SITE, type: "application/json", body: {} })).status, 400, "POST /geo без координат → 400");
     eq((await req(P, "PUT", "/search", { origin: SITE, type: "application/json", body: "{}" })).status, 405, "PUT → 405");
     const bad = await req(P, "POST", "/search", { origin: SITE, type: "application/json", body: { sid: "bad", q: "x", sources: [{ id: "yandex", url: "https://evil.example/" }] } });
     eq([bad.status, bad.json.error], [400, "yandex: адрес не принадлежит этому источнику (evil.example)"], "адрес чужого хоста → 400");
@@ -1079,6 +1083,8 @@ async function browserTests(){
         await hw.start();
         const win = await hw.startAppWindow();
         ok(!!win, "окно --app своего Chrome открыто (экран " + disp + ")");
+        ok(win && win.crawlWinId > 0,
+           "окно обхода создано вместе с окном приложения и свёрнуто — вкладки обхода живут в нём, а не в окне --app (у него нет панели вкладок)");
         const wargs = win ? win.proc.spawnargs.join(" ") : "";
         ok(wargs.indexOf("--app=http://127.0.0.1:" + hw.port + "/") >= 0 && wargs.indexOf("about:blank") < 0,
            "окно открыто адресом --app, без пустой вкладки");
@@ -1097,6 +1103,12 @@ async function browserTests(){
            "обход идёт вкладками того же браузера, что окно (один процесс)");
         await wj.done_promise;
         eq(wj.done, 2, "окно и обход в одном браузере: оба источника ok", json(wj.results.map((r) => r.state)));
+        ok(wlive.crawlWinId > 0 && wlive.crawlKeep,
+           "после поиска окно обхода живо (вкладка-держатель), окно приложения не тронуто");
+        try {
+          const gk = await wlive.cdp.send("Browser.getWindowForTarget", { targetId: wlive.crawlKeep }, null, 5000);
+          ok(gk.windowId === wlive.crawlWinId, "вкладка-держатель живёт именно в окне обхода");
+        } catch (e){ ok(false, "вкладка-держатель живёт именно в окне обхода", String(e && e.message || e)); }
 
         // смерть окна в середине поиска: оставшиеся источники доходим без окна
         await req(hw.port, "POST", "/search", { origin: H.SITE_ORIGIN, type: "application/json",

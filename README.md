@@ -31,7 +31,6 @@
 | `apps/web/` | Страница, планировщик запросов (`planner.js`), «Шаттл» (`shuttle.js`), выбор канала сбора (`channels.js`), библиотеки моста, закладка, пользовательский скрипт и их тесты |
 | `apps/helper/` | Локальный помощник для настольных систем (этап 3): программа на Node.js без зависимостей — обходит источники в своём Chrome (обычный Google Chrome в папке помощника; ставится кнопкой, без установки в систему) по CDP, HTTP API на `127.0.0.1`; сборка в один исполняемый файл (`build.js`, шаг 6), тесты и README |
 | `apps/helper-android/` | Помощник для Android (Java, без зависимостей): тот же протокол и та же функция сбора, обход в системном WebView, фоновый сервис с уведомлением; сборка APK без Gradle (`build.js`), тесты и инструкция установки |
-| `apps/ext/` | Расширение-мост для браузеров на Chromium и на Firefox: фон `bg.js` (открывает вкладки выдач только по просьбе страницы сайта и закрывает только свои), список адресов `serp_allow.js`, content-скрипты и тесты — фон на фальшивом браузере и сквозной проход в настоящем Chromium |
 | `apps/api-proxy/` | Прокси с ключами — каталог зарезервирован, кода пока нет |
 | `tools/` | Сборщик закладки (`build_bookmarklet.js`), единая версия и её сверка (`versions.js`, `check_versions.js`), сборка выпуска (`make_release_dist.js`, `release_notes.js`) и тесты |
 | `version.json` | Единственный номер версии продукта и номер формата данных |
@@ -48,8 +47,6 @@ node apps/web/tests/planner_tests.js
 node apps/web/tests/shuttle_tests.js
 node apps/web/tests/app_tests.js
 node tools/test_bridge_lib.js
-node apps/ext/tests/bg_tests.js
-node apps/ext/tests/ext_e2e.js
 node apps/helper/tests/helper_tests.js
 node apps/helper/tests/build_tests.js
 node apps/helper/build.js --out helper-build --smoke
@@ -65,7 +62,7 @@ node tools/check_versions.js
 
 ## Единая версия
 
-Номер хранится один раз — в `version.json` — и проставляется сборщиком в шесть мест: `?v=` у библиотек страницы, метка `you-market-version` в `index.html`, `@version` и `@require` пользовательского скрипта, поле `version` обоих манифестов расширения, `versionName`/`versionCode` Android-манифеста. `node tools/check_versions.js` падает, если где-то остался чужой номер, а заодно сверяет манифесты расширения: разрешения `tabs` и `storage`, content-скрипты против списка адресов `apps/ext/serp_allow.js`, адреса источников страницы и отсутствие шаблонов, которые Chromium не загружает (звёздочка внутри хоста). С ключом `--tag vX.Y.Z` сверяет метку релиза с `version.json`.
+Номер хранится один раз — в `version.json` — и проставляется сборщиком в три места: `?v=` у библиотек страницы и метка `you-market-version` в `index.html`, `@version` и `@require` пользовательского скрипта (инструменты «Шаттла»), `versionName`/`versionCode` Android-манифеста. `node tools/check_versions.js` падает, если где-то остался чужой номер. С ключом `--tag vX.Y.Z` сверяет метку релиза с `version.json`. С 3.16 расширения в продукте нет — канал приложения; страница по-прежнему принимает отчёты прежних установок расширения и скрипта.
 
 ## Выпуск версии
 

@@ -1741,6 +1741,10 @@ function createHelper(opts){
         appWindow = true;
         H.ui.opened = true;
         log("свой Chrome: окно приложения открыто — обход пойдёт вкладками того же браузера");
+        // окно обхода — сразу за окном приложения: его короткое мелькание
+        // совпадает с запуском приложения, а не с первым поиском
+        try { await ensureCrawlWindow(appB); }
+        catch (e){ appB.crawlWinId = 0; log("окно обхода не открылось (" + e.message + ") — создам при первом поиске", "warn"); }
         return appB;
       } catch (e){
         appB = null; appWindow = false;
@@ -1903,20 +1907,48 @@ function createHelper(opts){
     openTabChain = run.catch(() => {});
     return run;
   }
+  // окно обхода: одно на сессию, свёрнуто. У окна --app нет панели вкладок, и
+  // новая вкладка в нём невозможна — Chrome заводит под неё отдельное
+  // нормальное окно (живой тест 3.15: «второй хром» с мелькающими вкладками).
+  // Свёрнутое окно обхода решает всё: новые вкладки открываются фоново в нём
+  // и не мелькают, на экране — только окно приложения. Создание занимает
+  // ~150 мс и окно успевает мелькнуть — создаём вместе с окном приложения,
+  // а не во время первого поиска. Вкладка-держатель не даёт окну закрыться,
+  // когда поиск закрывает свои вкладки
+  async function ensureCrawlWindow(b){
+    if (!b || b.crawlWinId || b.dead) return;
+    const t = await b.cdp.send("Target.createTarget", { url: "about:blank", newWindow: true, background: true }, null, 15000);
+    const g = await b.cdp.send("Browser.getWindowForTarget", { targetId: t.targetId }, null, 5000);
+    await b.cdp.send("Browser.setWindowBounds", { windowId: g.windowId, bounds: { windowState: "minimized" } }, null, 5000);
+    b.crawlWinId = g.windowId;
+    b.crawlKeep = t.targetId;
+    // окно обхода могло перехватить фокус — вернуть его окну приложения
+    const app = await findAppTab(b);
+    if (app) try { await b.cdp.send("Target.activateTarget", { targetId: app }, null, 5000); } catch (e){}
+  }
   async function openTabOne(b){
-    // окно приложения открыто: обход — фоновыми ВКЛАДКАМИ ТОГО ЖЕ ОКНА. В
-    // режиме --app у окна нет панели вкладок — вкладки обхода невидимы и не
-    // мелькают окнами (живой тест 3.14: окна поиска, особенно проверки цен,
-    // постоянно открывались на экран и мешали). Антибот: вкладка активируется —
-    // проверка показывается в окне приложения, после — окно возвращается
-    // странице приложения (showCrawlWindow/hideCrawlWindow ниже). Свёрнутое с
-    // рождения окно в CDP не создаётся, а созданное видимым успевает мелькнуть
+    // окно приложения открыто: обход — фоновыми вкладками свёрнутого окна
+    // обхода (не окна приложения: у --app нет панели вкладок, новая вкладка
+    // в нём невозможна). Антибот: вкладка показывается восстановлением окна
+    // (showCrawlWindow/hideCrawlWindow ниже)
     const hidden = !!(H.browser && H.browser.embedded && appWindow);
+    if (hidden) await ensureCrawlWindow(b);
     const create = hidden ? { url: "about:blank", background: true } : { url: "about:blank" };
     const targetId = (await b.cdp.send("Target.createTarget", create, null, 15000)).targetId;
     const sessionId = (await b.cdp.send("Target.attachToTarget", { targetId: targetId, flatten: true }, null, 15000)).sessionId;
     await b.cdp.send("Page.enable", {}, sessionId);
     await b.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: H.inject }, sessionId);
+    // вкладка обязана попасть в свёрнутое окно обхода; если Chrome завёл
+    // отдельное окно — сворачиваем его и принимаем за окно обхода
+    if (hidden && b.crawlWinId){
+      try {
+        const g = await b.cdp.send("Browser.getWindowForTarget", { targetId: targetId }, null, 5000);
+        if (g.windowId !== b.crawlWinId){
+          await b.cdp.send("Browser.setWindowBounds", { windowId: g.windowId, bounds: { windowState: "minimized" } }, null, 5000);
+          b.crawlWinId = g.windowId;
+        }
+      } catch (e){}
+    }
     return { targetId: targetId, sessionId: sessionId, windowId: 0 };
   }
   // вкладка самого приложения (страница по адресу помощника) — чтобы после
@@ -1935,12 +1967,15 @@ function createHelper(opts){
     } catch (e){}
     return appTabId;
   }
-  // показать обходную вкладку человеку (антибот) и вернуть окно приложению:
-  // активация вкладки поднимает её страницу на экран окна --app (панели
-  // вкладок нет), после проверки активируется страница приложения
+  // показать вкладку обхода человеку (антибот) и вернуть окно приложению:
+  // окно обхода свёрнуто — поднимаем его с вкладкой проверки, после —
+  // сворачиваем снова и активируем страницу приложения
   async function showCrawlWindow(b, tab){
     if (!tab) return;
     try {
+      const g = await b.cdp.send("Browser.getWindowForTarget", { targetId: tab.targetId }, null, 5000);
+      if (g.windowId && g.windowId === b.crawlWinId)
+        await b.cdp.send("Browser.setWindowBounds", { windowId: b.crawlWinId, bounds: { windowState: "normal" } }, null, 5000);
       await b.cdp.send("Target.activateTarget", { targetId: tab.targetId }, null, 5000);
     } catch (e){}
   }
@@ -1948,6 +1983,10 @@ function createHelper(opts){
     try {
       const app = await findAppTab(b);
       if (app) await b.cdp.send("Target.activateTarget", { targetId: app }, null, 5000);
+    } catch (e){}
+    try {
+      if (b.crawlWinId)
+        await b.cdp.send("Browser.setWindowBounds", { windowId: b.crawlWinId, bounds: { windowState: "minimized" } }, null, 5000);
     } catch (e){}
   }
 
@@ -2968,6 +3007,18 @@ function createHelper(opts){
           if (job) cancelJob(job, "отменён страницей");
           return reply(200, { cancelled: !!job });
         }
+        if (u.pathname === "/geo"){
+          // геолокация из окна приложения (разрешение спрашивает сама страница):
+          // координаты → город. Город — в поле «регион»: магазины рядом и выдача
+          // Авито по городу; отказ от геолокации ничего не ломает — город можно
+          // вписать и руками
+          const lat = parseFloat(j && j.lat), lon = parseFloat(j && j.lon);
+          if (!isFinite(lat) || !isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180)
+            return reply(400, { error: "координаты не поняты" });
+          const g = await geoCity(lat, lon);
+          if (g.city) log("геолокация: город — " + g.city);
+          return reply(g.error ? 502 : 200, g);
+        }
         if (u.pathname === "/shutdown"){
           // кнопка «закрыть» в окне приложения: останавливаемся после ответа
           H.ui.stopRequested = true;
@@ -3113,6 +3164,34 @@ async function getJson(port, p){
     const r = await fetch("http://127.0.0.1:" + port + p, { signal: AbortSignal.timeout(1500) });
     return r.ok ? await r.json() : null;
   } catch (e){ return null; }
+}
+
+// координаты → город (страница приложения спросила разрешение геолокации и
+// прислала координаты). Nominatim/OpenStreetMap — без ключа, один запрос на
+// запуск; ответ помним в папке данных (округляем до ~1 км — город не меняется
+// от запуска к запуску, и запрос уходит только при переезде)
+async function geoCity(lat, lon){
+  const key = lat.toFixed(2) + "," + lon.toFixed(2);
+  const file = path.join(dataDir(), "geo.json");
+  let cache = {};
+  try { cache = JSON.parse(fs.readFileSync(file, "utf8")) || {}; } catch (e){}
+  if (cache.key === key && cache.city) return { city: cache.city };
+  try {
+    const r = await fetch("https://nominatim.openstreetmap.org/reverse?lat=" + lat + "&lon=" + lon +
+                          "&format=jsonv2&accept-language=ru&zoom=12",
+                          { headers: { "User-Agent": "you.market-helper/" + version },
+                            signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error("Nominatim ответил " + r.status);
+    const j = await r.json();
+    const a = (j && j.address) || {};
+    const city = [a.city, a.town, a.village, a.city_district, a.state]
+      .map(function(x){ return String(x || "").trim(); }).filter(Boolean)[0] || "";
+    if (!city) return { error: "город по координатам не найден" };
+    try { fs.writeFileSync(file, JSON.stringify({ key: key, city: city, at: Date.now() }, null, 2), "utf8"); } catch (e){}
+    return { city: city };
+  } catch (e){
+    return { error: "не удалось узнать город: " + e.message };
+  }
 }
 async function postJson(port, p, body){
   try {

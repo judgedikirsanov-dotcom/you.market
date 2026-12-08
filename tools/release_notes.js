@@ -94,9 +94,10 @@ function buildNotes(opts){
   catch (e){ throw new Error("в папке выпуска не читается " + dist.LATEST + " — " + e.message); }
   const problems = [];
   if (latest.version !== v) problems.push(dist.LATEST + ": version = «" + latest.version + "», а выпускается " + v);
-  // что ставится из выпуска: архив, скрипт и (если есть) три архива помощника
+  // что ставится из выпуска: файлы помощника (с 3.16 расширения и скрипта
+  // в выпуске нет — они живут на странице как инструменты «Шаттла»)
   const helperFiles = latest.helper && latest.helper.files ? latest.helper.files : {};
-  const installables = [dist.EXT_ZIP, dist.USERJS].concat(Object.keys(helperFiles).sort());
+  const installables = Object.keys(helperFiles).sort();
   installables.forEach(function(n){
     const have = fs.existsSync(path.join(dir, n)) ? dist.sha256(read(n)) : null;
     const f = (latest.files && latest.files[n]) || helperFiles[n];
@@ -104,7 +105,7 @@ function buildNotes(opts){
     else if (!f) problems.push(dist.LATEST + " не описывает " + n);
     else if (f.sha256 !== have || f.size !== read(n).length) problems.push(dist.LATEST + " не совпадает с файлом " + n);
   });
-  const sumLines = read(dist.SUMS).toString("utf8").trim().split("\n").map(function(line){
+  const sumLines = read(dist.SUMS).toString("utf8").trim().split("\n").filter(Boolean).map(function(line){
     const m = /^([0-9a-f]{64})  (\S+)$/.exec(line);
     if (!m){ problems.push(dist.SUMS + ": строка не формата coreutils — «" + line + "»"); return null; }
     const file = path.join(dir, m[2]);
@@ -126,8 +127,6 @@ function buildNotes(opts){
   const commit = git(["rev-parse", "--short", tag + "^{commit}"]);
   const prev = previousTag(tag, v);
   const WHAT = {};
-  WHAT[dist.EXT_ZIP] = "расширение-мост для браузеров на Chromium";
-  WHAT[dist.USERJS] = "скрипт-мост для менеджеров скриптов (Violentmonkey, Tampermonkey)";
   WHAT[dist.SUMS] = "суммы SHA-256 файлов выпуска";
   WHAT[dist.LATEST] = "манифест: номер версии, формат данных, минимальная версия страницы, суммы и размеры файлов";
   const HELPER_ZIP = {
@@ -176,20 +175,10 @@ function buildNotes(opts){
     "",
     "## Установка",
     "",
-    "### Расширение — Chrome, Edge и другие браузеры на Chromium",
-    "",
-    "1. Скачайте `filter-search-ext.zip` и распакуйте в отдельную папку.",
-    "2. Откройте страницу расширений — `chrome://extensions` (в Edge — `edge://extensions`) — и включите «Режим разработчика».",
-    "3. Нажмите «Загрузить распакованное расширение» и выберите распакованную папку.",
-    "",
-    "Расширение ставится только так: в магазинах браузеров его нет. Для обновления распакуйте новый архив вместо старого и нажмите «Обновить» на карточке расширения.",
-    "",
-    "### Скрипт — Firefox, Chrome",
-    "",
-    "1. Поставьте менеджер скриптов: Violentmonkey (Firefox) или Tampermonkey (Chrome).",
-    "2. Откройте [filter-search.user.js из этого выпуска](" + asset(dist.USERJS) + ") и подтвердите установку.",
-    "",
-    "Менеджер скриптов берёт обновления по адресу, записанному в скрипте: сайт публикует текущую версию из ветки `main`.",
+    "С 3.16 в выпуске только файлы приложения (помощника): один канал — приложение, ему не нужны ни расширение, ни закладка.",
+    "Без установки работает канал «Шаттл» — одна вкладка с очередью источников на самой странице. Расширение и скрипт",
+    "для него не выпускаются: закладка осталась кнопкой на странице (перетащите на панель закладок).",
+    "Прежние установки расширения и скрипта продолжают работать — страница принимает их отчёты как раньше.",
     "",
   ].concat(helperInstall).concat([
     "### Страница",
@@ -202,15 +191,15 @@ function buildNotes(opts){
     "",
     "- Linux: `sha256sum -c SHA256SUMS.txt`",
     "- macOS: `shasum -a 256 -c SHA256SUMS.txt`",
-    "- Windows (PowerShell): `Get-FileHash .\\" + dist.EXT_ZIP + " -Algorithm SHA256` — сравните с суммой ниже.",
+    "- Windows (PowerShell): `Get-FileHash .\\" + (dist.HELPER_ZIPS[0] || dist.SUMS) + " -Algorithm SHA256` — сравните с суммой ниже.",
     "",
-    "Аттестат сборки (нужен GitHub CLI): `gh attestation verify " + dist.EXT_ZIP + " --repo " + versions.REPO + "`" +
+    "Аттестат сборки (нужен GitHub CLI): `gh attestation verify " + (dist.HELPER_ZIPS[0] || dist.SUMS) + " --repo " + versions.REPO + "`" +
       (helperFiles[dist.HELPER_APK] ? "; для Android-файла: `gh attestation verify " + dist.HELPER_APK + " --repo " + versions.REPO + "`" : "") + ".",
     "",
     "### Суммы SHA-256",
     "",
     "```",
-    read(dist.SUMS).toString("utf8").trim(),
+    read(dist.SUMS).toString("utf8").trim() || "(в этом выпуске нет файлов для установки)",
     "```",
     "",
     "## Файлы",

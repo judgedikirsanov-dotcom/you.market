@@ -51,7 +51,21 @@ function attrGet(attrs, name){
 }
 function stripTags(s){
   return decodeEntities(String(s || "").replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^<>]*>/g, " ")            // целые теги
+    .replace(/^[^<>]*">/, " ")            // хвост атрибута, разрезанного «>» внутри значения
+    .replace(/<[\/a-z!][^<>]*>?$/i, " ")  // обрывок тега на границе вырезки (с «>» или без)
+    ).replace(/[\s\u00a0\u202f]+/g, " ").trim();
+}
+// дочистка текста из чужой разметки: то же, что stripTags, для уже собранных
+// строк (заголовки/сниппеты), где обрывки тегов остаются после неполной вырезки
+// (живой тест 3.15: в текстах карточек встречались «дёшево">» и «<span cla»)
+function cleanText(s){
+  return decodeEntities(String(s || ""))
+    .replace(/<[\/a-z!][^<>]*>/gi, " ")   // целые теги, если проскочили
+    .replace(/^[^<>]*">/, " ")
+    .replace(/<[\/a-z!][^<>]*$/i, " ")   // обрывок тега в конце строки
+    .replace(/[\s\u00a0\u202f]+/g, " ").trim();
 }
 
 // base64 → utf8 без Buffer (браузер и Node); принимает и base64url без заполнения
@@ -84,10 +98,8 @@ function snippetAfter(html, from){
   var seg = String(html || "").slice(from, from + 1600);
   var cut = seg.indexOf("<a ", 1);   // следующий якорь — граница блока результата
   if (cut > 0) seg = seg.slice(0, cut);
-  var t = seg.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ")
-            .replace(/<[^>]+>/g, " ");
-  t = t.replace(/[\s\u00a0\u202f]+/g, " ").trim();
-  return t.slice(0, 220);
+  // вырезка сегмента может попасть внутрь тега — stripTags дочищает обрывок
+  return stripTags(seg).slice(0, 220);
 }
 
 // Google за последние годы менял вёрстку: классические редиректные ссылки
@@ -116,7 +128,7 @@ function parseGoogle(html, doc){
     if (!u || !t || seen[u]) return;
     if (!/^https?:\/\//i.test(u) || skip.test(hostOf(u))) return;
     seen[u] = 1;
-    out.push({ title: t, url: u, snippet: String(snippet || "").slice(0, 220) });
+    out.push({ title: t, url: u, snippet: cleanText(String(snippet || "")).slice(0, 220) });
   }
   // заголовок внутри якоря-блока: <h3>…</h3> | <h4> | [role="heading"]
   function headingIn(inner){
@@ -152,12 +164,21 @@ function parseGoogle(html, doc){
   // 3) живой DOM (дорисованная выдача): те же правила по элементам
   Array.prototype.forEach.call(doc.querySelectorAll('a[href^="/url?q="], a[href^="http"]'), function(a){
     var h = a.querySelector("h3, h4, [role='heading']");
+    if (!h){
+      // заголовок бывает РЯДОМ с якорем, в том же блоке результата
+      // (блок кликабелен целиком, а h3 — сосед якоря)
+      try {
+        var block = a.closest("[data-hveid]") || a.parentElement;
+        var near = block && block.querySelector("h3");
+        if (near && !a.contains(near) && !near.querySelector("a")) h = near;
+      } catch(e){}
+    }
     var title = h ? h.textContent.trim() : (a.textContent || "").trim().slice(0, 140);
     if (!title) return;
     var snippet = "";
     try {
-      var block = a.closest("[data-hveid]") || a.parentElement;
-      snippet = ((block ? block.textContent : a.textContent) || "").replace(/[\s\u00a0\u202f]+/g, " ").trim().slice(0, 220);
+      var block2 = a.closest("[data-hveid]") || a.parentElement;
+      snippet = ((block2 ? block2.textContent : a.textContent) || "").replace(/[\s\u00a0\u202f]+/g, " ").trim().slice(0, 220);
     } catch(e){}
     push(a.href, title, snippet);
   });
@@ -190,7 +211,7 @@ function parseYandex(html){
     seen[real] = 1;
     // сниппет — текст после органической ссылки до следующей: там описание
     // и цена («71 999 ₽ …»), её подбирает priceFromText
-    out.push({ title: title, url: real, snippet: snippetAfter(html, at) });
+    out.push({ title: cleanText(title), url: real, snippet: snippetAfter(html, at) });
   }
   var re = /<a[^>]*class="[^"]*organic[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g, m;
   while ((m = re.exec(html))) push(m[1], m[2].replace(/<[^>]+>/g, "").trim(), m.index + m[0].length);
@@ -978,7 +999,11 @@ function googleSuggest(q, timeoutMs){
 // ----------------------------------------------------------------------------
 var ENGINE_DEFS = [
   { id: "google", name: "Google",     market: false, framable: false,
-    url: function(q){ return "https://www.google.com/search?q=" + encodeURIComponent(q); } },
+    // udm=14 — вкладка «Сайты»: классический список веб-результатов без
+    // ИИ-обзоров, обсуждений и панелей (живой тест 3.15: «все вкладки»
+    // Google дали вёрстку, которую парсер не узнал). hl=ru — интерфейс и
+    // тексты предсказуемо русские, num=20 — страница щедрее
+    url: function(q){ return "https://www.google.com/search?q=" + encodeURIComponent(q) + "&udm=14&hl=ru&num=20"; } },
   { id: "yandex", name: "Яндекс",     market: false, framable: null,   // пробуем фрейм, фолбэк — вкладка
     url: function(q){ return "https://yandex.ru/search/?text=" + encodeURIComponent(q); } },
   { id: "bing",   name: "Bing",       market: false, framable: true,
@@ -997,6 +1022,9 @@ var ENGINE_DEFS = [
   { id: "ozon",   name: "Ozon",       market: true,  framable: null,
     url: function(q){ return "https://www.ozon.ru/search/?text=" + encodeURIComponent(q); } },
   { id: "avito",  name: "Avito",      market: true,  framable: null,
+    // /all — вся Россия; с городом пользователя поиск сужается до города
+    // (avitoCityUrl ниже): объявления рядом, ссылки карточек открываются без
+    // вопроса «а в моём ли это регионе» (живой тест 3.15)
     url: function(q){ return "https://www.avito.ru/all?q=" + encodeURIComponent(q); } },
   { id: "ali",    name: "AliExpress", market: true,  framable: null,
     url: function(q){ return "https://aliexpress.ru/wholesale?SearchText=" + encodeURIComponent(q); } },
@@ -1027,7 +1055,7 @@ var ENGINE_DEFS = [
 // второй страницы не считается дублем первой. Площадки вместо страниц
 // прокручивают ленту (ленивая подгрузка карточек) — это делает помощник
 var ENGINE_PAGE = {
-  google: function(u, n){ return u + "&start=" + ((n - 1) * 10); },
+  google: function(u, n){ return u + "&start=" + ((n - 1) * 20); },   // num=20 — шаг страницы как раз 20
   yandex: function(u, n){ return u + "&p=" + (n - 1); },
   bing:   function(u, n){ return u + "&first=" + ((n - 1) * 10 + 1); },
   ddg:    function(u, n){ return u + "&s=" + ((n - 1) * 30); },
@@ -1038,6 +1066,31 @@ var ENGINE_PAGE = {
 function enginePageUrl(id, url, page){
   var f = ENGINE_PAGE[id];
   return (f && page > 1) ? f(url, page) : url;
+}
+// город пользователя → адрес Авито города. Слоги сверены с живым Авито
+// (25-12-2026: неизвестный город отвечает 404, известный — 429/439): только
+// проверенные города, остальных Авито честно ищет по всей России (/all)
+var AVITO_SLUGS = {
+  "москва": "moskva", "санкт-петербург": "sankt-peterburg", "новосибирск": "novosibirsk",
+  "екатеринбург": "ekaterinburg", "нижний новгород": "nizhniy_novgorod", "казань": "kazan",
+  "челябинск": "chelyabinsk", "самара": "samara", "омск": "omsk", "ростов-на-дону": "rostov-na-donu",
+  "уфа": "ufa", "красноярск": "krasnoyarsk", "воронеж": "voronezh", "пермь": "perm",
+  "волгоград": "volgograd", "краснодар": "krasnodar", "саратов": "saratov", "тюмень": "tyumen",
+  "тольятти": "tolyatti", "ульяновск": "ulyanovsk", "барнаул": "barnaul", "иркутск": "irkutsk",
+  "хабаровск": "habarovsk", "ярославль": "yaroslavl", "владивосток": "vladivostok", "томск": "tomsk",
+  "оренбург": "orenburg", "кемерово": "kemerovo", "рязань": "ryazan", "пенза": "penza",
+  "тула": "tula", "калининград": "kaliningrad", "брянск": "bryansk", "курск": "kursk",
+  "сочи": "sochi", "тверь": "tver", "иваново": "ivanovo", "белгород": "belgorod",
+  "чебоксары": "cheboksary", "ставрополь": "stavropol", "сургут": "surgut", "архангельск": "arhangelsk",
+  "астрахань": "astrahan", "улан-удэ": "ulan-ude", "великий новгород": "velikiy_novgorod",
+  "махачкала": "mahachkala", "севастополь": "sevastopol", "симферополь": "simferopol",
+  "набережные челны": "naberezhnye_chelny", "стерлитамак": "sterlitamak", "нижний тагил": "nizhniy_tagil",
+  "курган": "kurgan", "липецк": "lipetsk", "орск": "orsk", "мурманск": "murmansk", "смоленск": "smolensk"
+};
+function avitoCityUrl(city, q){
+  var slug = AVITO_SLUGS[String(city || "").replace(/ё/g, "е").toLowerCase().trim()];
+  if (!slug) return "";
+  return "https://www.avito.ru/" + slug + "?q=" + encodeURIComponent(String(q || ""));
 }
 function buildEngineUrl(id, q, page){
   for (var i = 0; i < ENGINE_DEFS.length; i++)
@@ -1078,6 +1131,7 @@ var FSCore = {
   parseGenericHtml: parseGenericHtml, parseAvitoSearch: parseAvitoSearch,
   parseAliRuSearch: parseAliRuSearch, parseOzonSearch: parseOzonSearch,
   detectBlock: detectBlock, detectEmpty: detectEmpty, unwrapYandex: unwrapYandex, decodeDdgHref: decodeDdgHref, b64ToUtf8: b64ToUtf8,
+  stripTags: stripTags, cleanText: cleanText, snippetAfter: snippetAfter,
   // JSON-LD / OG
   extractJsonLd: extractJsonLd, extractOg: extractOg, priceFromLd: priceFromLd,
   availabilityFromLd: availabilityFromLd,
@@ -1088,6 +1142,7 @@ var FSCore = {
   productHtmlToOffer: productHtmlToOffer, productReportToOffer: productReportToOffer,
   // конвейер вкладок + очереди источников + фрейм-панель
   ENGINE_DEFS: ENGINE_DEFS, buildEngineUrl: buildEngineUrl, enginePageUrl: enginePageUrl, nextEngine: nextEngine,
+  avitoCityUrl: avitoCityUrl,
   frameFirstQueue: frameFirstQueue, bridgeQueue: bridgeQueue,
   // каналы
   SHOPS: SHOPS, shopifyChannel: shopifyChannel, shopifySearch: shopifySearch,

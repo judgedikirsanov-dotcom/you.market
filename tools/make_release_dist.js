@@ -1,31 +1,27 @@
 // ============================================================================
-// make_release_dist.js — сборщик папки выпуска dist/: архив расширения,
-// пользовательский скрипт, архивы помощника для трёх систем, суммы SHA-256 и
-// манифест latest.json.
+// make_release_dist.js — сборщик папки выпуска dist/: архивы помощника для
+// всех систем, суммы SHA-256 и манифест latest.json.
 //
 //   node tools/make_release_dist.js                      — собрать в dist/
 //   node tools/make_release_dist.js --out ПАПКА          — собрать в другую папку
 //   node tools/make_release_dist.js --helper-dir ПАПКА   — где лежат архивы помощника
 //        (по умолчанию apps/helper/build/; папки нет — архивы помощника не входят)
-//   node tools/make_release_dist.js --require-helper     — без трёх архивов помощника
+//   node tools/make_release_dist.js --require-helper     — без трёх файлов помощника
 //        выпуск не собирается (код 1)
 //   node tools/make_release_dist.js --check …            — ничего не писать: собрать
 //        в памяти и сравнить с папкой; расхождение → код 1
 //
-// Архив расширения собирается здесь же, без внешнего zip: записи без сжатия и с
-// одной датой у всех файлов, поэтому байты архива зависят только от содержимого.
-// Повторная сборка на другой машине или в другой версии Node даёт тот же
-// файл: суммы из релиза можно проверить, пересобрав выпуск из исходников.
-// Файлы расширения лежат в корне архива — распакованную папку браузер
-// принимает как есть («Загрузить распакованное»).
+// С 3.16 в выпуске нет ни расширения, ни пользовательского скрипта: канал —
+// приложение (помощник); закладка и скрипт живут на странице как инструменты
+// «Шаттла» и выпускаются файлами только сайтом (apps/web).
 //
-// Архивы помощника (шаг 6) собирает apps/helper/build.js на трёх машинах
-// сборки — Windows и Linux (macOS — пауза с 3.7.0) — и приносит сценарий
-// проверяются: состав архива, номер версии в build-info.json и в самом
-// исполняемом файле, право запуска, — чтобы в выпуск не попал устаревший или
-// чужой файл. Эти архивы пересборкой не воспроизводятся (исполняемый файл
-// зависит от сборки Node на машине сборки) — их проверяют по SHA256SUMS.txt
-// и аттестату.
+// Архивы помощника (шаг 6) собирает apps/helper/build.js на машинах сборки
+// — Windows и Linux (macOS — пауза с 3.7.0) — и приносит сценарий release.
+// Перед сборкой архивы проверяются: состав, номер версии в build-info.json и
+// в самом исполняемом файле, право запуска, — чтобы в выпуск не попал
+// устаревший или чужой файл. Эти архивы пересборкой не воспроизводятся
+// (исполняемый файл зависит от сборки Node на машине сборки) — их проверяют
+// по SHA256SUMS.txt и аттестату.
 //
 // Сборка не начинается, если версии в репозитории не согласованы
 // (tools/check_versions.js): в выпуск не может попасть файл со старым номером.
@@ -39,15 +35,6 @@ const versions = require("./versions");
 const checkVersions = require("./check_versions");
 
 const ROOT = versions.ROOT;
-const EXT_DIR = path.join(ROOT, "apps", "ext");
-
-// что из apps/ext уходит в архив расширения — перечислено по именам, чтобы
-// случайный файл из папки (черновик, ключ, резервная копия) не попал в выпуск;
-// тесты сверяют список с содержимым папки
-const EXT_FILES = ["bg.js", "bridge-lib.js", "content-serp.js", "content-site.js",
-                   "manifest.firefox.json", "manifest.json", "serp_allow.js"];
-const EXT_ZIP = "filter-search-ext.zip";
-const USERJS = "filter-search.user.js";
 const SUMS = "SHA256SUMS.txt";
 const LATEST = "latest.json";
 // минимальная версия страницы, которая понимает формат данных с этим номером
@@ -261,13 +248,6 @@ function build(opts){
     throw new Error("версии не согласованы — выпуск не собран:\n  " + res.problems.join("\n  "));
 
   const files = {};
-  const ext = EXT_FILES.map(function(name){
-    const file = path.join(EXT_DIR, name);
-    if (!fs.existsSync(file)) throw new Error("нет файла расширения apps/ext/" + name);
-    return { name: name, data: fs.readFileSync(file) };
-  });
-  files[EXT_ZIP] = zipStored(ext);
-  files[USERJS] = fs.readFileSync(versions.FILES.userjs);
 
   const helperDir = opts.helperDir === undefined ? HELPER_DIR : opts.helperDir;
   const helpers = helperDir ? readHelpers(helperDir, res.version, !!opts.requireHelper) : [];
@@ -277,18 +257,14 @@ function build(opts){
   // суммы в формате coreutils: <сумма>  <имя> — так файл принимает sha256sum -c;
   // строки по алфавиту
   const describe = function(name){ return { sha256: sha256(files[name]), size: files[name].length }; };
-  const installables = [EXT_ZIP, USERJS].concat(helperNames).sort();
-  files[SUMS] = Buffer.from(installables.map(function(n){ return describe(n).sha256 + "  " + n; }).join("\n") + "\n", "utf8");
+  const installables = helperNames.slice().sort();
+  files[SUMS] = Buffer.from(installables.map(function(n){ return describe(n).sha256 + "  " + n; }).join("\n") + (installables.length ? "\n" : ""), "utf8");
 
   const minPage = FORMAT_MIN_PAGE[res.format];
   if (!minPage) throw new Error("для формата данных " + res.format + " не задана минимальная версия страницы (FORMAT_MIN_PAGE)");
-  const manifest = { version: res.version, format: res.format, minPageVersion: minPage, files: {}, sha256sums: SUMS };
-  [EXT_ZIP, USERJS].forEach(function(n){
-    const d = describe(n);
-    manifest.files[n] = { path: n, sha256: d.sha256, size: d.size };
-  });
+  const manifest = { version: res.version, format: res.format, minPageVersion: minPage, sha256sums: SUMS };
   // блок помощника читает сам помощник (checkUpdate: номер версии для обновления);
-  // страница старше HELPER_MIN_PAGE канала помощника не знает
+  // страница старее HELPER_MIN_PAGE канала помощника не знает
   if (helpers.length){
     manifest.helper = { version: res.version, minPageVersion: HELPER_MIN_PAGE, files: {} };
     helpers.forEach(function(h){ manifest.helper.files[h.name] = { path: h.name, sha256: h.sha256, size: h.size }; });
@@ -348,7 +324,7 @@ if (require.main === module){
 
 module.exports = { build: build, zipStored: zipStored, readZip: readZip, crc32: crc32, sha256: sha256, readHelpers: readHelpers,
                    helperFiles: helperFiles, helperNeedle: helperNeedle,
-                   EXT_FILES: EXT_FILES, EXT_ZIP: EXT_ZIP, USERJS: USERJS, SUMS: SUMS, LATEST: LATEST,
+                   SUMS: SUMS, LATEST: LATEST,
                    FORMAT_MIN_PAGE: FORMAT_MIN_PAGE, HELPER_DIR: HELPER_DIR, HELPER_ZIPS: HELPER_ZIPS,
                    HELPER_EXE: HELPER_EXE, HELPER_MIN_PAGE: HELPER_MIN_PAGE, HELPER_APK: HELPER_APK,
                    HELPER_APK_INFO: HELPER_APK_INFO, HELPER_ALL: HELPER_ALL };

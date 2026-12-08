@@ -6,10 +6,12 @@
 // а javascript:-URL закладок CSP не касается — код букмарклета не зависит
 // ни от сети, ни от расширений, работает в Firefox/Chrome/Safari/Edge.
 //
-// Заодно сборщик проставляет номер версии из version.json во все части
-// продукта (правила — в tools/versions.js): ?v= у библиотек страницы, метка
-// you-market-version, @version и @require пользовательского скрипта, поле
-// version обоих манифестов расширения. Номер хранится один раз.
+// Заодно сборщик проставляет номер версии из version.json в части продукта
+// (правила — в tools/versions.js): ?v= у библиотек страницы, метка
+// you-market-version, @version и @require пользовательского скрипта.
+// Номер хранится один раз.
+// С 3.16 закладка и скрипт — инструменты канала «Шаттл» (живут на странице,
+// выпускаться файлами не будут): расширения в выпуске больше нет.
 //
 //   node tools/build_bookmarklet.js           — собрать и записать
 //   node tools/build_bookmarklet.js --check   — ничего не писать: собрать
@@ -47,9 +49,7 @@ const ver = versions.readVersion();
 const targets = [
   [FILES.html, versions.stampHtml(html, ver.version), "страница: закладка, адреса библиотек, метка версии"],
   [FILES.bookmarklet, code, "исходник закладки"],
-  [FILES.userjs, versions.stampUserjs(fs.readFileSync(FILES.userjs, "utf8"), ver.version), "скрипт: @version и @require"],
-  [FILES.manifest, versions.stampManifest(fs.readFileSync(FILES.manifest, "utf8"), ver.version), "манифест расширения (Chromium)"],
-  [FILES.manifestFirefox, versions.stampManifest(fs.readFileSync(FILES.manifestFirefox, "utf8"), ver.version), "манифест расширения (Firefox)"]
+  [FILES.userjs, versions.stampUserjs(fs.readFileSync(FILES.userjs, "utf8"), ver.version), "скрипт: @version и @require"]
 ];
 
 const changed = [];

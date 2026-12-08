@@ -206,7 +206,7 @@ console.log("== адреса источников и «наш» запрос =="
   ok(p.queries.serpRu === "SAVA al pro велосипед ozon wildberries", "Яндексу запрос с площадками: " + p.queries.serpRu);
   ok(p.queries.serpEn === "SAVA al pro bike amazon", "Google запрос с площадками: " + p.queries.serpEn);
   ok(FP.engineUrl(p, "yandex", 0) === "https://yandex.ru/search/?text=" + enc(p.queries.serpRu), "Яндекс: первый заход — запрос с площадками");
-  ok(FP.engineUrl(p, "google", 0) === "https://www.google.com/search?q=" + enc(p.queries.serpEn), "Google: первый заход — запрос с площадками");
+  ok(FP.engineUrl(p, "google", 0) === "https://www.google.com/search?q=" + enc(p.queries.serpEn) + "&udm=14&hl=ru&num=20", "Google: первый заход — запрос с площадками, вкладка «Сайты»");
   ok(FP.engineUrl(p, "yandex", 1) === "https://yandex.ru/search/?text=" + enc('SAVA "al pro" велосипед купить'), "Яндекс: шаг 1 ослабления — строгий запрос");
   ok(FP.engineUrl(p, "ozon", 0) === "https://www.ozon.ru/search/?text=" + enc("SAVA al pro велосипед"), "Ozon: рыночный запрос");
   ok(FP.engineUrl(p, "avito", 0) === "https://www.avito.ru/all?q=" + enc("SAVA al pro велосипед"), "Авито: рыночный запрос");

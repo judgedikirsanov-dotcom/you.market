@@ -46,7 +46,20 @@ function attrGet(attrs, name){
 }
 function stripTags(s){
   return decodeEntities(String(s || "").replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^<>]*>/g, " ")            // целые теги
+    .replace(/^[^<>]*">/, " ")            // хвост атрибута, разрезанного «>» внутри значения
+    .replace(/<[\/a-z!][^<>]*>?$/i, " ")   // обрывок тега на границе вырезки
+    ).replace(/[\s\u00a0\u202f]+/g, " ").trim();
+}
+// дочистка уже собранных строк (названия товаров): обрывки разметки и
+// показанные сущности из JSON-LD/og не должны попадать в карточки (3.15)
+function cleanText(s){
+  return decodeEntities(String(s || ""))
+    .replace(/<[\/a-z!][^<>]*>/gi, " ")
+    .replace(/^[^<>]*">/, " ")
+    .replace(/<[\/a-z!][^<>]*$/i, " ")
+    .replace(/[\s\u00a0\u202f]+/g, " ").trim();
 }
 function b64ToUtf8(b64){
   if (typeof Buffer !== "undefined") return Buffer.from(b64, "base64").toString("utf8");
@@ -937,7 +950,7 @@ function productCollect(doc){
             out.currency = String(o.priceCurrency || "").toUpperCase() || null;
           }
         }
-        if (n.name) out.title = String(n.name).replace(/\s+/g, " ").trim().slice(0, 300);
+        if (n.name) out.title = cleanText(n.name).slice(0, 300);
         var im = imgOf(n.image);
         if (im && /^https?:/i.test(im)) out.img = im;
         if (out.price != null) out.via = "jsonld";
@@ -956,7 +969,7 @@ function productCollect(doc){
         if (isFinite(mp) && mp > 0){
           out.price = mp;
           out.currency = ce ? String(ce.getAttribute("content") || ce.textContent || "").trim().toUpperCase() : null;
-          if (ne && !out.title) out.title = String(ne.textContent || "").trim().slice(0, 300);
+          if (ne && !out.title) out.title = cleanText(ne.textContent || "").slice(0, 300);
           out.via = "micro";
         }
       }
@@ -982,7 +995,7 @@ function productCollect(doc){
     if (pv){ out.price = pv.price; out.currency = pv.currency; out.via = "text"; }
   }
   // название и картинка — из og, если JSON-LD не дал
-  if (!out.title) out.title = (metaVal('meta[property="og:title"]') || doc.title || "").trim().slice(0, 300);
+  if (!out.title) out.title = cleanText(metaVal('meta[property="og:title"]') || doc.title || "").slice(0, 300);
   if (!out.img){
     var oi = metaVal('meta[property="og:image"]');
     if (/^https?:/i.test(oi)) out.img = oi;

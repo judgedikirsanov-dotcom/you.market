@@ -18,10 +18,7 @@ jobs:
       - run: node apps/web/tests/planner_tests.js
       - run: node apps/web/tests/shuttle_tests.js
       - run: node tools/test_bridge_lib.js
-      # расширение-мост: фон на фальшивом chrome (без браузера); манифесты против
-      # списка адресов сверяет check_versions.js ниже
-      - run: node apps/ext/tests/bg_tests.js
-      # сборка и версии: закладка собрана, номер один во всех частях
+      # сборка и версии: закладка «Шаттла» собрана, номер один во всех частях
       - run: node tools/build_bookmarklet.js --check
       - run: node tools/check_versions.js
       # сквозным проверкам нужен Chromium. Помощник системные браузеры больше
@@ -31,11 +28,6 @@ jobs:
         run: |
           b="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)"
           if [ -n "$b" ]; then echo "FS_BROWSER=$b" >> "$GITHUB_ENV"; else echo "на раннере нет Chromium" >&2; fi
-      # сквозной проход расширения в настоящем Chromium: поиск со страницы без
-      # кликов, чужие вкладки не трогает, вкладка переживает засыпание фона
-      - run: node apps/ext/tests/ext_e2e.js
-        env:
-          FS_EXT_REQUIRE_BROWSER: "1"
       # сквозной проход режима приложения: страницу раздал сам помощник
       # (127.0.0.1) — плашка «приложение», канал всегда помощник, карточки из
       # его отчёта, кнопка «закрыть» (POST /shutdown), сердце окна

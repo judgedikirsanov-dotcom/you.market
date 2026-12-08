@@ -81,6 +81,7 @@ function freshState(keep){
     pageOffers: [],       // цены со страниц товаров: проверка цен помощником (3.11–3.12)
     pageOffersBy: {},     // их же по источникам: сколько цен принёс каждый (для ленты)
     pageChecked: {},      // адреса страниц, открытых помощником, где цены в разметке не нашлось
+    checkedOffers: [],    // те же ссылки списком: показываем свёрнутым блоком «без цены» (3.16)
     verifyNotes: 0,       // сколько раз просили пройти антибот-проверку
     stores: {},           // магазины реестра текущего поиска: «shop:<хост>» → {host, name, url, kind}
     registry: null,       // реестр магазинов: из помощника (/registry), без него — встроенный список
@@ -1521,11 +1522,18 @@ function helperResult(r){
     }
     return;
   }
-  // страница открыта, но цены в разметке нет: остаётся цена из выдачи (≈)
+  // страница открыта, но цены в разметке нет: остаётся цена из выдачи (≈), а
+  // ссылка — в свёрнутый блок «без цены»: пользователь может раскрыть и
+  // перейти сам (живой тест 3.15: ссылки без цены пропадали совсем)
   if (r.state === "checked"){
     if (FB) state.pageChecked[FB.urlKey(r.of || r.url, true)] = 1;
+    var chUrl = r.url || r.of || "";
+    if (chUrl && !state.checkedOffers.some(function(x){ return x.url === chUrl; }))
+      state.checkedOffers.push({ url: chUrl, title: r.title || "", src: name,
+                                 block: String(r.block || "").slice(0, 120) });
     detLine(4, "· " + esc(String(r.title || r.url).slice(0, 60)) + " — на странице цена в разметке не нашлась" +
       (r.block ? " (" + esc(String(r.block).slice(0, 40)) + ")" : ""));
+    if (state.finalized) rerunFinal();
     return;
   }
   // антибот: помощник открыл вкладку и просит человека пройти проверку —
@@ -1990,8 +1998,14 @@ function engineQuery(id){
 function engineUrl(id){
   var st = state.stores[id];   // магазин из реестра: его собственный адрес поиска
   if (st) return st.url || ((FR && FR.searchUrl(st, state.plan ? state.plan.queries.market : state.query)) || "");
-  if (state.plan && FP) return FP.engineUrl(state.plan, id, state.ladderStep);
-  return FS.buildEngineUrl(id, engineQuery(id));
+  var u;
+  if (state.plan && FP) u = FP.engineUrl(state.plan, id, state.ladderStep);
+  else u = FS.buildEngineUrl(id, engineQuery(id));
+  // Авито: с городом пользователя поиск по городу, а не по всей России —
+  // объявления рядом, ссылки карточек открываются без региональных сюрпризов
+  if (id === "avito" && u && state.region && FS.avitoCityUrl)
+    u = FS.avitoCityUrl(state.region, engineQuery(id)) || u;
+  return u;
 }
 function cascadeFeatures(i, w, h){
   var aw = (screen && screen.availWidth) || 1280, ah = (screen && screen.availHeight) || 800;
@@ -2553,6 +2567,46 @@ function renderResults(offers, f){
     out.appendChild(d);
   }
 
+  // ссылки без подтверждённой цены — свёрнутым блоком: помощник их открыл,
+  // цена в разметке не нашлась, но перейти можно и вручную (живой тест 3.15:
+  // такие ссылки раньше пропадали совсем)
+  if (state.checkedOffers.length){
+    var co = document.createElement("details");
+    co.className = "restbox checkedbox";
+    co.innerHTML = "<summary>ссылки без цены: " + state.checkedOffers.length +
+      " — открыты, цена на странице не нашлась (показать)</summary>" +
+      state.checkedOffers.map(function(x){
+        var why = /навигация|^сеть/.test(x.block) ? " · ссылка не открылась" :
+                 /капча|антибот/.test(x.block) ? " · антибот на странице" : "";
+        return "<div class='chlink'><a href='" + esc(safeUrl(x.url)) + "' target='_blank' rel='noopener noreferrer'>" +
+          esc(String(x.title || x.url).slice(0, 90)) + "</a><span class='dim'>" + esc(x.src) + why + "</span></div>";
+      }).join("");
+    out.appendChild(co);
+  }
+
+  // мало карточек с ценой — предложить, как собрать больше (живой тест 3.15):
+  // шаги лестницы ослабления и ручные заходы, похожие товары уже показаны выше
+  if (mainCards.length < 3){
+    var p2 = state.plan;
+    var stepsLeft = p2 && p2.ladder && p2.ladder.ru ? p2.ladder.ru.slice(state.ladderStep + 1) : [];
+    var stepBtns = stepsLeft.map(function(st, i){
+      return "<button type='button' class='sbtn' data-act='step' data-step='" + (state.ladderStep + 1 + i) +
+        "' title='" + esc(st.q) + "'>«" + esc(st.name) + "»</button>";
+    }).join(" ");
+    var manual = ["yandex", "google", "ozon"].map(function(id){
+      var q2 = id === "ozon" && p2 ? p2.queries.market : state.query;
+      return "<a class='sbtn ghost' href='" + esc(FS.buildEngineUrl(id, q2)) + "' target='_blank' rel='noopener noreferrer'>" +
+        esc(engineName(id)) + " — самому</a>";
+    }).join(" ");
+    var few = document.createElement("div");
+    few.className = "fewbox";
+    few.innerHTML = "<div class='few-t'>карточек с ценой: " + mainCards.length +
+      " — мало, как собрать больше:</div><div class='few-acts'>" +
+      (stepBtns ? "<span class='b'>запрос шире:</span> " + stepBtns + " " : "") +
+      "<span class='b'>искать самому:</span> " + manual + "</div>";
+    out.appendChild(few);
+  }
+
   renderHidden(f.hidden || []);
   state.lastFilter = { main: mainCards, similar: restCards, hidden: packHidden(f.hidden || []), step: state.ladderStep };
   renderStatus();
@@ -2671,6 +2725,7 @@ function startSearch(){
   state.pages = []; state.pastedIds = []; state.openedIds = []; state.autos = {};
   state.pageOffers = []; state.pageOffersBy = {}; state.verifyNotes = 0;   // проверка цен — заново
   state.pageChecked = {}; state.stores = {}; state.corrected = ""; state.variants = [];
+  state.checkedOffers = [];
   state.followups = []; state.followQueued = false; state.reviewQueued = false;
   state.reviews = {}; state.histCache = {};
   state.region = ($("region") ? $("region").value : "").trim().slice(0, 80);   // город: магазины рядом и уточнение запроса
@@ -3041,6 +3096,29 @@ function appModePossible(){
   var h = location.hostname;
   return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
 }
+// геолокация при запуске приложения (живой тест 3.15: пользователь просил —
+// приложение и есть браузер, разрешение спросить несложно). Страница просит
+// разрешение один раз (Chrome помнит выбор для адреса), координаты помощник
+// превращает в город и заполняет поле «регион»: магазины рядом и Авито по
+// городу. Отказ или ошибка ничего не меняют — город можно вписать и руками
+var geoAsked = false;
+function askGeoCity(){
+  if (geoAsked || state.region || !navigator.geolocation) return;
+  geoAsked = true;
+  navigator.geolocation.getCurrentPosition(function(pos){
+    helperJson("POST", "/geo", { lat: pos.coords.latitude, lon: pos.coords.longitude }).then(function(j){
+      if (!j || !j.city) return;
+      state.region = String(j.city).slice(0, 80);
+      var f = $("region");
+      if (f) f.value = state.region;
+      try { localStorage.setItem("fsRegion", state.region); } catch(e){}
+      addLog("геолокация: город — " + esc(state.region) +
+             " (магазины рядом и выдача Авито по городу; город меняется в поле «регион»)");
+      renderStatus();
+    }, function(){});
+  }, function(){}, { timeout: 15000, maximumAge: 600000 });
+}
+
 function initAppMode(){
   if (!appModePossible()) return;
   fetch("/ping", { cache: "no-store" })
@@ -3054,6 +3132,7 @@ function initAppMode(){
       renderAppBar();
       appHeartbeat();
       renderBrowserUI();
+      askGeoCity();
       logPanelInit();        // журнал для отладки: панель и кнопки
       logPageErrors();       // ошибки страницы — в журнал помощника
       // в приложении настраивать нечего: помощник встроен, скачиваний нет;
@@ -3408,13 +3487,21 @@ $("grabClip").addEventListener("click", grabClipboard);
 (function(){ var g2 = $("grabClip2"); if (g2) g2.addEventListener("click", grabClipboard); })();
 initHistory();     // чипы истории поисков (клик — тот же запрос заново)
 (function(){ var dr = $("dlReport"); if (dr) dr.addEventListener("click", buildReport); })();
-// кнопки внутри строки статуса (шаг лестницы, настройка) — делегированием
-$("courier").addEventListener("click", function(e){
+// кнопки со строкой действия (шаг лестницы, настройка) — делегированием;
+// слушаем документ: такие кнопки есть и в строке статуса, и в панели
+// «мало карточек» среди результатов
+document.addEventListener("click", function(e){
   var t = e.target;
   var b = t && t.closest ? t.closest("button[data-act]") : null;
   if (!b) return;
   var act = b.getAttribute("data-act");
-  if (act === "step") openLadderStep(false);
+  if (act === "step"){
+    // в панели «мало карточек» кнопка несёт конкретный шаг лестницы
+    var n = parseInt(b.getAttribute("data-step"), 10);
+    if (isFinite(n) && state.plan && state.plan.ladder && state.plan.ladder.ru[n] && state.stepOffered == null)
+      state.stepOffered = n;
+    openLadderStep(false);
+  }
   else if (act === "setup") openSetup();
   else if (act === "corrected"){ $("q").value = state.corrected; startSearch(); }   // искать по исправленному запросу
 });
