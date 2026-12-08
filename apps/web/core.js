@@ -556,6 +556,9 @@ function parseOzonSearch(html){
       var of = Array.isArray(n.offers) ? n.offers[0] : n.offers;
       if (!of) return;   /* offers: [] — цены нет, разбирать нечего */
       var p = numPrice(of.price || of.lowPrice);
+      // наличие (3.18): Ozon пишет его в то же предложение JSON-LD; незнакомое
+      // значение — «не знаем», карточка остаётся «в наличии»
+      var av = /^https?:\/\/schema\.org\/(OutOfStock|SoldOut|Discontinued)$/i.test(String(of.availability || "")) ? false : null;
       // картинка товара: "image" в JSON-LD бывает строкой или массивом
       var im = n.image;
       if (Array.isArray(im)) im = im[0];
@@ -563,6 +566,7 @@ function parseOzonSearch(html){
       out.push({ title: n.name,
                  url: typeof n.url === "string" ? n.url : "",
                  price: isFinite(p) ? p : null,
+                 available: av,
                  img: im || null });
     }
   });
@@ -756,6 +760,7 @@ function compareHits(hits, query){
       snippet: best.snippet || "", price: best.price != null ? best.price : null,
       currency: best.currency || null, sourceType: best.sourceType || "serp",
       img: g.img || null,
+      available: best.available === false ? false : true,
       priceVia: best.priceVia ||
         (best.sourceType === "market" && best.price != null ? "market" : null),
       // пометка дополнительного прохода (поправка запроса, вариант модели)
@@ -802,7 +807,9 @@ function marketCardToOffer(card, shopName, currency){
     title: card.title, price: card.price || 0, currency: currency || "RUB",
     url: (card.url && card.url.indexOf("http") === 0) ? card.url :
          ("https://" + shopName.replace(/^www\./, "") + card.url),
-    image: card.img || null, available: true, vendor: null, tags: [], verified: true,
+    image: card.img || null,
+    available: card.available === false ? false : true,   // витрина без признака — «в наличии» (3.18)
+    vendor: null, tags: [], verified: true,
     priceVia: "market",
     flags: card.price ? ["цена из выдачи поиска площадки — с твоего браузера"] : [],
     checkedAt: new Date().toISOString()
@@ -846,7 +853,8 @@ function productReportToOffer(po, flags){
     title: String(po.title || "").slice(0, 300),
     price: po.price, currency: po.currency || null,
     url: po.url, of: po.of || "", image: po.img || null,
-    available: true, vendor: null, tags: [], verified: true,
+    available: po.available === false ? false : true,   // страница сказала «нет» — карточка честно повторит (3.18)
+    vendor: null, tags: [], verified: true,
     priceViaDetail: po.via || "",
     seenAt: po.ts || 0,
     flags: (flags || []).concat([VIA_RU[po.via] || "цена со страницы товара"]),

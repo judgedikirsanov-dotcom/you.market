@@ -564,6 +564,95 @@ console.log("== мост: цена со страницы товара (клик�
   ok(FB.clickByRealUrl("https://shop.example/bike-2", serpDoc) === true && a3.clicked === true,
      "клик по адресу из отчёта — настоящий click() на якорь");
   ok(FB.clickByRealUrl("https://no-such.example/x", serpDoc) === false, "якоря нет — честный false");
+
+  // ---- наличие (3.18, M3): availability со страницы и витрины → в карточку --
+  function avDoc(offers){
+    return ldDoc(JSON.stringify({ "@type": "Product", name: "Велосипед SAVA A7L",
+      image: "https://img.example/a.jpg", offers: offers }));
+  }
+  var pn = FB.productCollect(avDoc({ price: 45000, priceCurrency: "RUB",
+                                     availability: "https://schema.org/InStock" }));
+  ok(pn.available === true, "наличие: JSON-LD InStock → available:true", JSON.stringify(pn.available));
+  var pout = FB.productCollect(avDoc({ price: 45000, priceCurrency: "RUB",
+                                       availability: "https://schema.org/OutOfStock" }));
+  ok(pout.available === false, "наличие: JSON-LD OutOfStock → available:false", JSON.stringify(pout.available));
+  var pold = FB.productCollect(avDoc({ price: 45000, priceCurrency: "RUB",
+                                       availability: "https://schema.org/Discontinued" }));
+  ok(pold.available === false, "наличие: Discontinued (снят с производства) → available:false");
+  var pweird = FB.productCollect(avDoc({ price: 45000, priceCurrency: "RUB",
+                                         availability: "https://schema.org/WhateverNewValue" }));
+  ok(pweird.available === null, "наличие: незнакомое значение — null (не знаем, не врём)", JSON.stringify(pweird.available));
+  // микро-разметка: itemprop="availability" рядом с ценой
+  var pm = FB.productCollect({ location: { href: "https://shop.example/i" }, title: "shop",
+    querySelector: function(sel){
+      if (sel === '[itemprop="availability"]')
+        return { getAttribute: function(k){ return k === "href" ? "https://schema.org/OutOfStock" : (k === "content" ? null : null); },
+                 textContent: "" };
+      if (sel === '[itemprop="price"]')
+        return { getAttribute: function(){ return "12000"; }, textContent: "12000" };
+      if (sel === '[itemprop="priceCurrency"]')
+        return { getAttribute: function(){ return "RUB"; }, textContent: "RUB" };
+      return null;
+    },
+    querySelectorAll: function(){ return []; } });
+  ok(pm.price === 12000 && pm.available === false, "наличие: микро-разметка itemprop=availability (href schema.org)", JSON.stringify([pm.price, pm.available]));
+  // OG: product:availability
+  var po = FB.productCollect({ location: { href: "https://shop.example/o" }, title: "shop",
+    querySelector: function(sel){
+      var m = {
+        'meta[property="product:price:amount"]': { getAttribute: function(){ return "99.9"; } },
+        'meta[property="product:availability"]': { getAttribute: function(){ return "out of stock"; } },
+        'meta[property="og:title"]': { getAttribute: function(){ return "SAVA A7L"; } }
+      };
+      return m[sel] || null;
+    },
+    querySelectorAll: function(){ return []; } });
+  ok(po.price === 99.9 && po.available === false, "наличие: OpenGraph product:availability = out of stock → false", JSON.stringify([po.price, po.available]));
+})();
+
+console.log("== наличие: витрины и отчёты → карточки (3.18, M3) ==");
+(function(){
+  var FS = require("../core.js");
+  var FC = require("../filter-core.js");
+  // Ozon-выдача: availability в том же JSON-LD, что цена
+  var ozOut = FS.parseOzonSearch("<html><head><script type=\"application/ld+json\">" +
+    JSON.stringify([{ "@type": "Product", name: "SAVA A7L", url: "https://www.ozon.ru/product/1/",
+      offers: { price: 45000, priceCurrency: "RUB", availability: "https://schema.org/OutOfStock" } }]) +
+    "</script></head><body></body></html>");
+  ok(ozOut.length === 1 && ozOut[0].available === false, "Ozon-витрина: OutOfStock вынут из JSON-LD", JSON.stringify(ozOut));
+  // кандидат сравнения → карточка: признак доезжает до оффера
+  var cmp = FS.compareHits([{ engine: "ozon", title: "SAVA A7L", url: "https://www.ozon.ru/product/1/",
+    price: 45000, currency: "RUB", sourceType: "market", available: false }], "sava a7l");
+  var offer = FS.marketCardToOffer(cmp.candidates[0], "ozon", "RUB");
+  ok(offer.available === false, "карточка витрины: available:false вместо молчаливого «в наличии»", JSON.stringify(offer.available));
+  // отчёт страницы товара (кликовый проход) → карточка
+  var po = FS.productReportToOffer({ url: "https://shop.example/i", of: "https://serp.example/r",
+    title: "SAVA A7L", price: 44900, currency: "RUB", via: "jsonld", available: false }, []);
+  ok(po.available === false, "карточка из отчёта страницы: available:false доезжает");
+  var po2 = FS.productReportToOffer({ url: "https://shop.example/i2", title: "SAVA A7L",
+    price: 44900, via: "jsonld" }, []);
+  ok(po2.available === true, "отчёт без признака — по-прежнему «в наличии»");
+  // фильтр: «нет в наличии» больше не прячет карточку, а помечает (3.18)
+  var noStock = { title: "SAVA A7L", price: 44900, currency: "RUB",
+                  url: "https://shop.example/i", available: false };
+  var v = FC.checkOffer(noStock, ["sava", "a7l"], "all", true);
+  ok(v.keep === true && v.flags.some(function(f){ return /нет в наличии/.test(f); }),
+     "фильтр: снятый товар остаётся с пометкой «нет в наличии»", JSON.stringify(v));
+  var v2 = FC.checkOffer({ title: "SAVA A7L", price: 44900, currency: "RUB",
+                           url: "https://shop.example/i2", available: true }, ["sava", "a7l"], "all", true);
+  ok(v2.keep === true && !v2.flags.some(function(f){ return /наличии/.test(f); }),
+     "фильтр: доступный товар — без пометки", JSON.stringify(v2));
+  // parseShop: витрина магазина (JSON-LD ItemList) несёт наличие
+  var FB2 = require("../bridge-lib.js");
+  var shopDoc = { location: { href: "https://store.example/search?q=x" }, querySelector: function(){ return null; },
+    querySelectorAll: function(sel){
+      if (sel !== 'script[type="application/ld+json"]') return [];
+      return [{ textContent: JSON.stringify([{ "@type": "Product", name: "SAVA A7L 27.5",
+        url: "/item/1", offers: { price: 45000, priceCurrency: "RUB", availability: "https://schema.org/OutOfStock" } }]) }];
+    } };
+  var shopItems = FB2.parseShop(shopDoc);
+  ok(shopItems.length === 1 && shopItems[0].available === false,
+     "витрина магазина: OutOfStock из JSON-LD → карточка со снятым товаром", JSON.stringify(shopItems));
 })();
 
 console.log("");

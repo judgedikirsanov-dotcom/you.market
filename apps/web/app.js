@@ -726,6 +726,13 @@ function renderStatus(){
       " источников" + (state.plan && state.plan.layoutFixed ? " (раскладка исправлена: «" + esc(state.plan.layoutFixed) + "»)" : ""));
     if (state.channel === "shuttle") parts.push(shuttleLine());
     if (state.channel === "helper") parts.push(helperLine());
+    // авто-шаг лестницы виден в строке статуса и отменяем одной кнопкой
+    // прямо отсюда (3.18): «искал мягче — вот что нашлось» не должен быть
+    // сюрпризом, который нельзя остановить
+    if (state.autoStepped && state.plan && state.plan.ladder && state.plan.ladder.ru[state.ladderStep]){
+      parts.push("мало карточек — искал мягче сам: «" + esc(state.plan.ladder.ru[state.ladderStep].q) +
+        "» — <button type='button' class='sbtn ghost' data-act='stopstep'>остановить</button>");
+    }
   } else if (lf){
     parts.push("основных карточек: <b>" + lf.main.length + "</b> · похожих: " + lf.similar.length +
       " · скрыто с причинами: " + lf.hidden.length);
@@ -1514,13 +1521,20 @@ function helperResult(r){
   // проверка цены: цена со СТРАНИЦЫ ТОВАРА по ссылке выдачи — точная, не «≈»
   if (r.state === "product"){
     if (r.price != null && r.price > 0 && r.url){
+      var age = r.verifiedAt ? Math.round((Date.now() - r.verifiedAt) / 60000) : 0;
+      var ageRu = age >= 60 ? Math.round(age / 60) + " ч" : age + " мин";
       state.pageOffers.push({ url: r.url, of: r.of || "", title: r.title || "", price: r.price,
-                              currency: r.currency || null, img: r.img || null, via: r.via || "" });
+                              currency: r.currency || null, img: r.img || null, via: r.via || "",
+                              available: r.available !== false, verifiedAt: r.verifiedAt || Date.now() });
       state.pageOffersBy[key] = (state.pageOffersBy[key] || 0) + 1;
+      if (!state.tFirstPrice) state.tFirstPrice = Date.now() - (state.searchStartedAt || Date.now());
       addLog("проверка цены → " + esc(String(r.title || r.url).slice(0, 60)) + ": " +
-             fmtPrice(r.price, r.currency) + " со страницы товара");
+             fmtPrice(r.price, r.currency) + " со страницы товара" +
+             (r.available === false ? " — НЕТ В НАЛИЧИИ" : "") +
+             (age >= 3 ? " (проверено " + ageRu + " назад)" : ""));
       detLine(4, "✓ " + esc(String(r.title || r.url).slice(0, 60)) + " — " +
-        fmtPrice(r.price, r.currency) + " (со страницы товара)");
+        fmtPrice(r.price, r.currency) + " (со страницы товара" +
+        (age >= 3 ? ", " + ageRu + " назад" : "") + ")");
       stage(4, "done");
       if (state.finalized) rerunFinal();
     }
@@ -1544,8 +1558,8 @@ function helperResult(r){
   // после неё поиск продолжится сам, вкладку закрывать не надо
   if (r.state === "verify"){ verifyNote(r, name); return; }
   if (r.state === "ok" && r.payload && r.payload.fsBridge === 1){
-    addLog("помощник → " + esc(name) + ": " + (r.items != null ? r.items : "—") + " результатов за " +
-           ((r.ms || 0) / 1000).toFixed(1) + " с");
+    addLog("помощник → " + esc(name) + ": " + (r.items != null ? r.items : "—") + " результатов" +
+           (r.cached != null ? " из кэша (" + r.cached + " мин назад)" : " за " + ((r.ms || 0) / 1000).toFixed(1) + " с"));
     acceptBridgePayload(r.payload, "helper", r.page, { store: state.stores[key] });
     if (!settled(key)) state.autos[key] = { state: "err", msg: "отчёт помощника не принят", blocked: true };
   } else {
@@ -1892,6 +1906,15 @@ function mergeVerified(offers){
     o.price = po.price; o.currency = po.currency || o.currency;
     o.priceVia = "page"; o.verified = true;
     o.url = po.url;   // карточка ведёт на страницу, с которой взята цена
+    // наличие со страницы товара — самая свежая правда о карточке (3.18);
+    // возраст проверки честно показываем, если цена из кэша (M1)
+    if (po.available === false) o.available = false;
+    else if (po.available === true) o.available = true;
+    if (po.verifiedAt && Date.now() - po.verifiedAt > 10 * 60 * 1000){
+      var mins = Math.round((Date.now() - po.verifiedAt) / 60000);
+      o.flags = (o.flags || []).concat(["цена проверена " +
+        (mins >= 60 ? Math.round(mins / 60) + " ч" : mins + " мин") + " назад"]);
+    }
     if (po.title && po.title.length > (o.title || "").length) o.title = po.title;
     if (po.img && !o.image) o.image = po.img;
     po.merged = true;
@@ -2323,7 +2346,8 @@ function runFilter(cmp, productCards, shopOffers){
 // для запросов про сам аксессуар)
 function baseInvalid(o){
   if (!o.title || !o.url) return "неполная карточка: нет ссылки";
-  if (o.available === false) return "нет в наличии";
+  // «нет в наличии» — не причина скрывать (3.18): карточка остаётся без
+  // цены, после доступных, с пометкой — см. offerRow и mergeVerified
   var tags = (o.tags || []).join(" ");
   for (var i = 0; i < FC.JUNK.length; i++)
     if (FC.JUNK[i].re.test(o.title) || FC.JUNK[i].re.test(tags)) return FC.JUNK[i].reason;
@@ -2499,16 +2523,26 @@ function renderResults(offers, f){
                 o.priceVia === "shop" ? "<span class='ec-tag' title='цена с витрины магазина — на странице товара может отличаться'>витрина магазина</span>" :
                 o.priceVia === "snippet" ? "<span class='ec-tag dim' title='цена из текста выдачи поисковика — на странице товара не проверена'>≈ из выдачи</span>" : "";
       var who = o.platform !== "web" ? (engineName(o.shopName) || FS.hostOf(o.url)) : (FS.hostOf(o.url) || "ссылка");
+      // «нет в наличии» — вместо цены (3.18): снятый товар остаётся виден,
+      // последняя известная цена в подсказке, но не выглядит покупаемым
+      var priceHtml = o.available === false
+        ? "<span class='ec-price dim' title='снято с продажи; последняя известная цена: " +
+          esc(fmtPrice(o.price, o.currency)) + "'>нет в наличии</span>"
+        : (o.price ? "<span class='ec-price price'>" + approx + " " + esc(fmtPrice(o.price, o.currency)) + "</span>"
+                   : "<span class='ec-price price dim'>—</span>");
       return "<a class='ec-src' href='" + esc(safeUrl(o.url)) + "' target='_blank' rel='noopener noreferrer' title='" +
         esc(String(o.title || "").slice(0, 140)) + "'>" +
         "<span class='ec-shop'>" + esc(who) + "</span>" +
-        (o.price ? "<span class='ec-price price'>" + approx + " " + esc(fmtPrice(o.price, o.currency)) + "</span>" : "<span class='ec-price price dim'>—</span>") +
-        tag + "</a>";
+        priceHtml + tag + "</a>";
     }
     var srcGroups = {};
     g.srcs.slice().sort(function(a, b){
       var va = a.verified ? 1 : 0, vb = b.verified ? 1 : 0;
       if (va !== vb) return vb - va;
+      // сначала доступные (3.18): снятые с продажи — в конце, до них те,
+      // что можно купить прямо сейчас
+      var na = a.available === false ? 1 : 0, nb = b.available === false ? 1 : 0;
+      if (na !== nb) return na - nb;
       return (a.price || Infinity) - (b.price || Infinity);
     }).forEach(function(o){
       var k = o.platform !== "web" ? (o.shopName || FS.hostOf(o.url) || "ссылка") : (FS.hostOf(o.url) || "ссылка");
@@ -2517,13 +2551,17 @@ function renderResults(offers, f){
     var srcs = Object.keys(srcGroups).map(function(k){
       var list = srcGroups[k];
       if (list.length === 1) return offerRow(list[0]);
-      var prices = list.map(function(o){ return o.price > 0 ? o.price : null; })
+      // медиана — по доступным предложениям (3.18): если все сняты, группа
+      // честно пишет «нет в наличии», а не цену, по которой купить нельзя
+      var prices = list.map(function(o){ return (o.price > 0 && o.available !== false) ? o.price : null; })
         .filter(function(p){ return p != null; }).sort(function(a, b){ return a - b; });
       var med = prices.length ? prices[Math.floor((prices.length - 1) / 2)] : null;
+      var allOut = list.every(function(o){ return o.available === false; });
       var anyVerified = list.some(function(o){ return o.verified; });
       return "<details class='ec-grp'><summary title='все предложения источника — клик раскрывает список со ссылками'>" +
         "<span class='ec-shop'>" + esc(k) + "</span>" +
-        (med ? "<span class='ec-price'>" + esc(fmtPrice(med, list[0].currency)) + "</span>" : "<span class='ec-price dim'>—</span>") +
+        (allOut ? "<span class='ec-price dim'>нет в наличии</span>"
+                : (med ? "<span class='ec-price'>" + esc(fmtPrice(med, list[0].currency)) + "</span>" : "<span class='ec-price dim'>—</span>")) +
         "<span class='ec-tag'>" + list.length + " предл. · медиана</span>" +
         (anyVerified ? "<span class='ec-tag ok' title='среди предложений есть цена, проверенная на самой странице товара'>✓</span>" : "") +
         "</summary>" + list.map(offerRow).join("") + "</details>";
@@ -2626,7 +2664,13 @@ function renderResults(offers, f){
     }).join(" ");
     var few = document.createElement("div");
     few.className = "fewbox";
-    few.innerHTML = "<div class='few-t'>карточек с ценой: " + mainCards.length +
+    // пометка авто-шага (3.18): человек видит, что запрос смягчили за него, и
+    // каким текстом искали, — результат ниже не выглядит «ответом не на спрос»
+    var softNote = "";
+    if (state.autoStepped && state.ladderStep > 0 && p2 && p2.ladder && p2.ladder.ru[state.ladderStep])
+      softNote = "<div class='few-t dim'>искал мягче — шаг " + (state.ladderStep + 1) + ", «" +
+        esc(p2.ladder.ru[state.ladderStep].q) + "» — вот что нашлось</div>";
+    few.innerHTML = softNote + "<div class='few-t'>карточек с ценой: " + mainCards.length +
       " — мало, как собрать больше:</div><div class='few-acts'>" +
       (stepBtns ? "<span class='b'>запрос шире:</span> " + stepBtns + " " : "") +
       "<span class='b'>искать самому:</span> " + manual + "</div>";
@@ -2761,6 +2805,9 @@ function startSearch(){
   state.shopReports = []; state.shopOffers = []; state.usedFallback = false;
   state.query = q; state.finalized = false; state.searching = true;
   state.tabsOpened = false; state.passForced = false; state.stepOffered = null;
+  state.autoStepped = false;    // авто-шаг лестницы — один на запуск поиска (3.18)
+  state.tFirstPrice = 0;        // метрика времени до первой проверенной цены (3.18)
+  state.searchStartedAt = Date.now();
   state.lastFilter = null; state.note = "";
   stopShuttle();        // шаттл прежнего поиска больше не нужен
   stopHelper();         // помощник прежнего поиска — тоже (он закроет браузер)
@@ -2899,6 +2946,11 @@ function finishSearch(){
     "поздние окна пересчитают его сами";
   courier("итог собран из " + FS.plural(srcs, "поисковика", "поисковиков", "поисковиков") + "; " + late + ". Цены с площадок — кнопки в «технических деталях»");
   addLog("итог собран: " + FS.plural(srcs, "источник", "источника", "источников") + ", ИИ-ответов: " + state.aiAnswers.length);
+  // метрика «время до первой проверенной цены» (3.18): главный ориентир
+  // дорожной карты; таймер считает с «искать» до первой цены со страницы товара
+  if (state.tFirstPrice)
+    addLog("время до первой проверенной цены: " + (state.tFirstPrice / 1000).toFixed(1) +
+      " с (поиск целиком — " + ((Date.now() - (state.searchStartedAt || Date.now())) / 1000).toFixed(1) + " с)");
   renderChips();
   rerunFinal();
 }
@@ -2933,19 +2985,28 @@ function maybeStepDown(){
   if (state.ladderStep >= last || state.stepOffered != null) return;
   // «мало основных» — по предложениям с ценой, а не по карточкам: для запроса
   // «бренд + модель» одна карточка с пятью магазинами — норма, а не повод
-  // смягчать запрос (по карточкам она считалась одной и лестница срабатывала)
+  // смягчать запрос (по карточкам она считалась одной и лестница срабатывала).
+  // Снятые с продажи не считаются (3.18): купить их нельзя
   var mainPriced = 0;
-  lf.main.forEach(function(g){ (g.srcs || []).forEach(function(o){ if (o.price > 0) mainPriced++; }); });
+  lf.main.forEach(function(g){ (g.srcs || []).forEach(function(o){ if (o.price > 0 && o.available !== false) mainPriced++; }); });
   if (mainPriced >= 3) return;
   if (!state.passForced && !passSettled()) return;
   var next = state.ladderStep + 1;
   var line = "шаг " + (next + 1) + " из " + (last + 1) + " — " + p.ladder.ru[next].name + ": «" + p.ladder.ru[next].q + "»";
   var whyFew = "основных предложений с ценой меньше трёх (" + mainPriced + ")";
-  var auto = state.channel === "extension" && state.extMode && planSerpSources().length > 0;
+  // авто-шаг (3.18): при скудном итоге следующий шаг лестницы проходится сам —
+  // расширение открывает вкладки шага, помощник обходит источники сам. Один
+  // авто-шаг на поиск: дальше — снова кнопки, смягчать бесконечно без
+  // человека нечестно. «Шаттл» и окна сами шаг не пройдут: без клика вкладку
+  // открыть нельзя
+  var auto = !state.autoStepped && planSerpSources().length > 0 &&
+    ((state.channel === "extension" && state.extMode) ||
+     (state.channel === "helper" && state.helperReady));
+  if (auto) state.autoStepped = true;
   state.stepOffered = next;
-  addLog(whyFew + (auto ? " — лестница ослабления сама, " : " — предлагаю лестницу ослабления, ") + esc(line), "warn");
-  detLine(6, "<span class='warn'>• лестница ослабления (" + whyFew + "): " + esc(line) +
-    (auto ? "" : " — кнопка в строке статуса") + "</span>");
+  addLog(whyFew + (auto ? " — мало карточек, искал мягче сам: " : " — предлагаю лестницу ослабления, ") + esc(line), "warn");
+  detLine(6, "<span class='warn'>• " + (auto ? "искал мягче — " + whyFew + ": " : "лестница ослабления (" + whyFew + "): ") +
+    esc(line) + (auto ? " — вот что нашлось; остановить — кнопка «стоп»" : " — кнопка в строке статуса") + "</span>");
   if (auto) openLadderStep(true);
   else renderStatus();
 }
@@ -3565,6 +3626,15 @@ document.addEventListener("click", function(e){
     openLadderStep(false);
   }
   else if (act === "setup") openSetup();
+  else if (act === "stopstep"){
+    // отменить авто-шаг лестницы (3.18): обход останавливаем, итог собираем
+    // из того, что уже есть (полный сброс — кнопка «×», это мягче)
+    stopHelper(); stopShuttle();
+    addLog("авто-шаг лестницы остановлен — собираю итог из того, что уже есть");
+    if (!state.finalized) finishSearch();
+    renderChips();
+    renderStatus();
+  }
   else if (act === "corrected"){ $("q").value = state.corrected; startSearch(); }   // искать по исправленному запросу
 });
 // город пользователя: магазины рядом и уточнение запроса (помнится в браузере)

@@ -552,7 +552,9 @@ async function browserTests(){
   const extra = String(process.env.FS_BROWSER_ARGS || "").split("|").map((s) => s.trim()).filter(Boolean);
   // архив для истории цен — поддельный (тот же сервер, по HTTP): настоящий
   // Internet Archive из тестовой сети недоступен
-  const h = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: dataDir, pause: 0,
+  // cache: false — обходы этих тестов ходят по СТРАНИЦАМ каждый раз: кэш
+  // конвейера (3.18) проверяется отдельным помощником со своей папкой ниже
+  const h = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: dataDir, pause: 0, cache: false,
                              archiveBase: "http://127.0.0.1:" + net.httpPort, browserArgs: net.browserArgs.concat(extra) });
   await h.start();
   const hits = (from) => net.hits.filter((x) => x.q === Q && x.at >= (from || 0)).map((x) => x.host);
@@ -566,7 +568,7 @@ async function browserTests(){
     // прогрев первого запуска: пустой профиль создаётся ДО первого «искать»,
     // чтобы поиск срабатывал и в первый раз (Edge/Chrome создают профиль долго)
     const warmDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-warm-"));
-    const hw = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: warmDir, pause: 0, browserArgs: net.browserArgs.concat(extra) });
+    const hw = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: warmDir, pause: 0, cache: false, browserArgs: net.browserArgs.concat(extra) });
     await hw.start();
     try {
       ok(!fs.existsSync(hw.profileDir) || fs.readdirSync(hw.profileDir).length === 0,
@@ -606,7 +608,7 @@ async function browserTests(){
     } else {
       const embDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-emb-"));
       const embVer = fakeEmbeddedInstall(embDir, browser.path);
-      const he = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: embDir, pause: 0,
+      const he = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: embDir, pause: 0, cache: false,
                                   browserArgs: net.browserArgs.concat(extra) });
       await he.start();
       try {
@@ -895,7 +897,7 @@ async function browserTests(){
     // 3.14: человек перестаёт искать, когда ответ найден). noEarlyStop
     // выключает остановку — тест job1 выше им и пользуется
     t0 = Date.now();
-    const es = run("earlystop", [src("ozon"), src("yandex", "&fsn=4"), src("google", "&fsn=3"),
+    const es = run("earlystop", [src("ozon"), src("yandex", "&fsn=4"), src("google", "&fsn=4&fspage=2"),
                                  src("bing", "&fsn=3"), src("mojeek", "&fsn=3"), src("ddg", "&fsn=3"),
                                  src("brave", "&fsn=3"), src("avito")]);
     await es.done_promise;
@@ -1013,6 +1015,30 @@ async function browserTests(){
        "магазин: цены сверены со страниц товаров магазина", json(sj.results.map((r) => [r.state, r.url, r.price])));
     eq([sj.done, sj.failed], [1, 0], "магазин: один отчёт, без ошибок");
 
+    // одна страница товара — одна проверка за поиск (3.18, M6): Яндекс и Google
+    // поддельной сети ссылаются на ОДНИ И ТЕ ЖЕ страницы товаров (shop-N.example/
+    // item/N при одном запросе) — без дедупа два источника открыли бы каждую
+    // страницу дважды; цена с первой проверки доходит всем карточкам по адресу
+    const d0 = Date.now();
+    const dj = run("dedup", [src("yandex", "&fsn=5"), src("google", "&fsn=5")]);
+    await dj.done_promise;
+    const itemOpens = net.hits.filter((x) => x.at >= d0 && /shop-\d+\.example/.test(x.host) && /^\/item\/\d+/.test(x.path));
+    const uniqOpens = new Set(itemOpens.map((x) => x.host + x.path));
+    const dprods = dj.results.filter((r) => r.state === "product");
+    const prodNum = (u) => parseInt(((String(u).match(/(?:item|product)\/(\d+)/) || [])[1] || "0"), 10);
+    ok(dprods.length === 5 && itemOpens.length === 5,
+       "дедуп: пять страниц товаров — пять отчётов, ни одного лишнего открытия (" + itemOpens.length + " открытий, " + dprods.length + " отчётов)",
+       json(itemOpens.map((x) => x.path)));
+    ok(uniqOpens.size === itemOpens.length, "дедуп: ни один адрес не открыт дважды", json(Array.from(uniqOpens)));
+    ok(dprods.every((p) => p.verifiedAt > 0), "дедуп: у каждой цены — момент проверки verifiedAt");
+
+    // наличие со страницы товара (3.18, M3): страница сказала OutOfStock —
+    // отчёт несёт available:false (каждый третий товар фейковой сети снят)
+    ok(dprods.some((p) => p.available === false) && dprods.some((p) => p.available === true),
+       "наличие: отчёты несут и «в наличии», и «нет в наличии»", json(dprods.map((p) => [prodNum(p.url), p.available])));
+    ok(dprods.every((p) => p.available !== (prodNum(p.url) % 3 === 0)),
+       "наличие: «нет в наличии» — ровно у снятых товаров (номер кратен трём)", json(dprods.map((p) => [prodNum(p.url), p.available])));
+
     // история цен: цены со страниц товаров копятся (prices.json); снимки той же
     // страницы за прошлые месяцы — из архива (здесь — поддельного)
     const histOf = (u) => req(h.port, "GET", "/history?url=" + encodeURIComponent(u), { origin: H.SITE_ORIGIN });
@@ -1032,11 +1058,55 @@ async function browserTests(){
     const hbad = (await histOf("javascript:alert(1)")).json;
     ok(hbad.key === "" && /не разбирается/.test(hbad.error), "история цен: негодный адрес — честная ошибка", json(hbad));
 
+    // ---- кэш конвейера (3.18, M1): память поиска — своим помощником --------
+    // Остальные тесты обходят страницы каждый раз (cache: false) — а здесь
+    // включён как у пользователя: первый поиск ходит по страницам и пишет
+    // cache.json, второй по тем же адресам не открывает НИ ОДНОЙ страницы
+    console.log("кэш конвейера");
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-cache-"));
+    const hc = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: cacheDir, pause: 0,
+                                archiveBase: "http://127.0.0.1:" + net.httpPort, browserArgs: net.browserArgs.concat(extra) });
+    await hc.start();
+    try {
+      const hrun = (sid, sources) => hc.startJob(H.validateSearch({ sid: sid, q: Q, sources: sources }));
+      const t1 = Date.now();
+      const k1 = hrun("cache1", [src("yandex", "&fsn=4"), src("ozon")]);
+      await k1.done_promise;
+      ok(k1.results.filter((x) => x.state === "ok").length === 2 &&
+         k1.results.some((x) => x.state === "product"),
+         "кэш: первый поиск прошёл живьём — выдачи и цены со страниц", json(k1.results.map((x) => x.state)));
+      const cacheFile = JSON.parse(fs.readFileSync(path.join(cacheDir, "cache.json"), "utf8"));
+      ok(cacheFile.feeds && Object.keys(cacheFile.feeds).length >= 2,
+         "кэш: выдачи источников записаны (" + Object.keys(cacheFile.feeds).length + ")");
+      ok(cacheFile.pages && Object.keys(cacheFile.pages).length >= 4,
+         "кэш: отчёты страниц товаров записаны (" + Object.keys(cacheFile.pages).length + ")");
+      ok(Object.keys(cacheFile.pages).every((k) => cacheFile.pages[k].p.price > 0),
+         "кэш: в отчётах страниц — только цены (без «нет цены»)");
+      // второй поиск по тем же адресам: всё из кэша, сеть не трогаем
+      const t2 = Date.now();
+      const k2 = hrun("cache2", [src("yandex", "&fsn=4"), src("ozon")]);
+      await k2.done_promise;
+      const cfeeds = k2.results.filter((x) => x.state === "ok");
+      ok(cfeeds.length === 2 && cfeeds.every((x) => x.cached != null && x.cached >= 0),
+         "кэш: обе выдачи пришли из кэша с пометкой возраста", json(cfeeds.map((x) => [x.id, x.cached, x.items])));
+      const cprods = k2.results.filter((x) => x.state === "product");
+      ok(cprods.length > 0 && cprods.every((p) => p.ms === 0 && p.verifiedAt < t2),
+         "кэш: цены с товаров — из кэша (без открытия, verifiedAt — первой проверки)", json(cprods.map((p) => p.url)));
+      const opened = net.hits.filter((x) => x.at >= t2 &&
+        (x.host === "yandex.ru" || x.host === "www.ozon.ru" || /shop-\d+\.example/.test(x.host)));
+      ok(opened.length === 0,
+         "кэш: повторный поиск не открыл ни одной страницы — только опрос /job",
+         json(opened.slice(0, 6).map((x) => x.host + x.path)));
+    } finally {
+      await hc.stop();
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+
     // обновление реестра при запуске: по последней теме поисков помощник
     // спрашивает поисковики, кто продаёт, и заносит новые магазины (форма
     // поиска найдена на главной); свежий реестр повторно не обходится
     const rfDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-reg-"));
-    const hr = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: rfDir, pause: 0, registryRefresh: true,
+    const hr = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: rfDir, pause: 0, registryRefresh: true, cache: false,
                                 archiveBase: "http://127.0.0.1:" + net.httpPort, browserArgs: net.browserArgs.concat(extra) });
     await hr.start();
     try {
@@ -1079,7 +1149,7 @@ async function browserTests(){
         await sleep(800);                          // Xvfb поднимает экран
         process.env.DISPLAY = disp;
         const winVer = fakeEmbeddedInstall(winDir, browser.path);
-        hw = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: winDir, pause: 0,
+        hw = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: winDir, pause: 0, cache: false,
                               headless: false, browserArgs: net.browserArgs.concat(extra) });
         await hw.start();
         const win = await hw.startAppWindow();

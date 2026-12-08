@@ -193,14 +193,17 @@ function blockPage(host, q, slow, refresh){
 
 // страница товара в «магазине» из выдачи — то, что открывает проверка цен:
 // цена в JSON-LD (schema.org) и OpenGraph-картинка. Без классов CSS — как
-// настоящие карточки: productCollect читает только стандарты
+// настоящие карточки: productCollect читает только стандарты. Каждый третий
+// товар (номер кратен трём) — «нет в наличии»: availability со страницы
+// обязана доехать до карточки на странице приложения (3.18)
 function productPage(i){
   const brand = ["Stels", "Forward", "Stark", "Merida", "Trek", "Giant"][i % 6];
   const price = 12990 + (i % 6) * 750;
   const name = "Велосипед горный " + brand + " 27,5 — карточка товара";
   const ld = { "@type": "Product", name: name,
               image: "https://cdn.example/product-" + (i % 6) + ".jpg",
-              offers: { "@type": "Offer", price: price, priceCurrency: "RUB" } };
+              offers: { "@type": "Offer", price: price, priceCurrency: "RUB",
+                        availability: (i % 3 === 0) ? "https://schema.org/OutOfStock" : "https://schema.org/InStock" } };
   return "<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>" + name + "</title>" +
          "<meta property='og:title' content='" + name + "'>" +
          "<meta property='og:image' content='https://cdn.example/product-" + (i % 6) + ".jpg'>" +

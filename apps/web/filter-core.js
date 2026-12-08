@@ -96,8 +96,11 @@ function checkOffer(offer, terms, termMode, trusted){
   if (!offer.title || !offer.price || offer.price <= 0 || !offer.url)
     return { keep: false, reason: "неполная карточка: нет цены или ссылки", flags: flags };
 
-  if (!offer.available)
-    return { keep: false, reason: "нет в наличии", flags: flags };
+  // нет в наличии (3.18): карточку не прячем, а помечаем — снятый с продажи
+  // товар остаётся виден БЕЗ цены и после доступных предложений; молчаливое
+  // скрытие честности не добавляло: покупатель не узнавал, что товар был
+  if (offer.available === false)
+    flags.push("нет в наличии — цена последняя известная, показываем после доступных");
 
   for (var i = 0; i < JUNK.length; i++)
     if (JUNK[i].re.test(offer.title) || JUNK[i].re.test((offer.tags || []).join(" ")))

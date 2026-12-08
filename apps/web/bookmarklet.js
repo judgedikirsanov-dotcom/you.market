@@ -467,17 +467,19 @@ function parseShop(doc, base){
       list.forEach(function(n){
         var name = String(n.name || "").replace(/\s+/g, " ").trim();
         var u = productUrl(abs(n.url || (n.offers && n.offers.url) || ""));
-        var offers = [].concat(n.offers || []), price = null, cur = null;
+        var offers = [].concat(n.offers || []), price = null, cur = null, avail = null;
         for (var k = 0; k < offers.length && price == null; k++){
           var o = offers[k];
           if (!o) continue;
           var pv = numPrice(o.price != null ? o.price : o.lowPrice);
           if (isFinite(pv) && pv > 0){ price = pv; cur = String(o.priceCurrency || "").toUpperCase() || null; }
+          if (avail == null && o){ var av = stockOf(o.availability); if (av != null) avail = av; }
         }
         if (!name || !u) return;
         seen[u] = 1;
         out.push({ title: name.slice(0, 300), url: u, snippet: "", price: price, currency: cur,
                    priceVia: price != null ? "shop" : null,
+                   available: avail === false ? false : true,
                    img: /^https?:/i.test(String(n.image || "")) ? String(n.image).slice(0, 500) : "" });
       });
     }
@@ -908,12 +910,28 @@ function collect(){
 // текстом — вёрстку площадок не разбираем и её смены не боимся.
 // ----------------------------------------------------------------------------
 
+// наличие со страницы товара (3.18): schema.org/OG пишут его рядом с ценой —
+// InStock/OutOfStock у JSON-LD и микро-разметки, in stock/out of stock у OG.
+// Распознаём только известные значения: незнакомое или пустое — null («не
+// знаем»), карточка остаётся «в наличии», а не прячет товар молча
+var STOCK_IN_RE = /^(https?:\/\/schema\.org\/)?(InStock|PreOrder|LimitedAvailability)$/i;
+var STOCK_OUT_RE = /^(https?:\/\/schema\.org\/)?(OutOfStock|SoldOut|Discontinued|OfflinePermanently)$/i;
+function stockOf(v){
+  if (v === true) return true;
+  if (v === false) return false;
+  var s = String(v == null ? "" : v).trim();
+  if (!s) return null;
+  if (STOCK_IN_RE.test(s) || /^(in stock|instock|available for purchase)$/i.test(s)) return true;
+  if (STOCK_OUT_RE.test(s) || /^(out of stock|outofstock|oos|discontinued|нет в наличии|снят с производства)$/i.test(s)) return false;
+  return null;
+}
+
 // цена/название/картинка со страницы товара: doc передаётся для тестов,
 // по умолчанию — живой документ. via: jsonld | micro | og | text
 function productCollect(doc){
   doc = doc || document;
   var out = { url: (doc.location ? doc.location.href : ""), title: "", price: null,
-              currency: null, img: null, via: "" };
+              currency: null, img: null, via: "", available: null };
   function metaVal(sel){
     var el = doc.querySelector(sel);
     if (!el) return "";
@@ -948,6 +966,11 @@ function productCollect(doc){
           if (isFinite(p) && p > 0){
             out.price = p;
             out.currency = String(o.priceCurrency || "").toUpperCase() || null;
+            // наличие — из того же предложения, что дало цену
+            if (out.available == null){
+              var av = stockOf(o.availability);
+              if (av != null) out.available = av;
+            }
           }
         }
         if (n.name) out.title = cleanText(n.name).slice(0, 300);
@@ -958,12 +981,17 @@ function productCollect(doc){
     }
   } catch(e){}
   // 2) микро-разметка itemprop="price" (стандарт schema.org, не классы CSS)
-  if (out.price == null){
+  if (out.price == null || out.available == null){
     try {
       var pe = doc.querySelector('[itemprop="price"]'),
           ce = doc.querySelector('[itemprop="priceCurrency"]'),
-          ne = doc.querySelector('[itemprop="name"]');
-      if (pe){
+          ne = doc.querySelector('[itemprop="name"]'),
+          ae = doc.querySelector('[itemprop="availability"]');
+      if (ae){
+        var avm = stockOf(ae.getAttribute("content") || ae.getAttribute("href") || ae.textContent || "");
+        if (avm != null) out.available = avm;
+      }
+      if (out.price == null && pe){
         var mp = parseFloat(String(pe.getAttribute("content") || pe.textContent || "")
                             .replace(/[\s\u00a0\u202f]/g, "").replace(",", "."));
         if (isFinite(mp) && mp > 0){
@@ -984,6 +1012,15 @@ function productCollect(doc){
       out.price = p2;
       out.currency = (oc || "").toUpperCase() || null;
       out.via = "og";
+    }
+  }
+  // наличие из OG — отдельно от цены: страница без разметки цены всё равно
+  // честно говорит, что товара нет (3.18)
+  if (out.available == null){
+    var aog = metaVal('meta[property="product:availability"]') || metaVal('meta[property="og:availability"]');
+    if (aog){
+      var avo = stockOf(aog);
+      if (avo != null) out.available = avo;
     }
   }
   // 4) текст страницы — последнее средство: явные ценовые узлы разметки
@@ -1153,10 +1190,12 @@ function buildPayload(c){
             host: (typeof location !== "undefined" ? location.host : ""),
             items: (c.items || []).slice(0, 40).map(function(it){
               var pv = priceOfItem(it, c.src);
-              // img — картинка результата (иначе карточка — плейсхолдер)
+              // img — картинка результата (иначе карточка — плейсхолдер);
+              // available — признак наличия с витрины, если она его отдаёт (3.18)
               return { title: String(it.title || "").slice(0, 300),
                        url: String(it.url || ""), snippet: String(it.snippet || "").slice(0, 300),
                        price: pv.price, currency: pv.currency, priceVia: pv.via,
+                       available: it.available === false ? false : true,
                        img: /^https?:\/\//i.test(String(it.img || "")) ? String(it.img).slice(0, 500) : "",
                        sourceType: MARKET_IDS[c.src] ? "market" : "serp" };
             }),

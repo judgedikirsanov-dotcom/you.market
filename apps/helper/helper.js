@@ -1353,11 +1353,6 @@ const COLLECT_EXPR = "(function(){ try { var p = window.FSBridge.buildPayload(wi
 // (pickProductTargets), цена со страницы товара (productCollect: JSON-LD /
 // микро-разметка / OG / текст — стандарты, вёрстку не разбираем). Страницы
 // товаров открываются в отдельных фоновых вкладках, по несколько сразу
-const PICK_EXPR_PREFIX = "(function(){ try { return JSON.stringify({ ok: 1, t: window.FSBridge.pickProductTargets(";
-const PICK_EXPR_SUFFIX = ") }); } catch (e) { return JSON.stringify({ ok: 0, error: String(e && e.message || e) }); } })()";
-function pickExpr(items, limit, q){
-  return PICK_EXPR_PREFIX + JSON.stringify(items) + ", document, " + limit + ", " + JSON.stringify(String(q || "")) + PICK_EXPR_SUFFIX;
-}
 const SCROLL_EXPR = "(function(){ try { var h = Math.max(document.body ? document.body.scrollHeight : 0, " +
                     "document.documentElement ? document.documentElement.scrollHeight : 0); window.scrollTo(0, h); return '1'; } " +
                     "catch (e) { return '0'; } })()";
@@ -1400,6 +1395,20 @@ function coreLib(){
     if (!FC || typeof FC.detectBlock !== "function") throw new Error("core.js не собрался в FSCore");
   }
   return FC;
+}
+// библиотека моста на стороне Node (3.18): выбор ссылок для проверки цен —
+// pickProductTargets — от документа выдачи не зависит, поэтому считается здесь,
+// на тех же файлах, что внедряются в страницы: выдача из кэша (M1) проверяет
+// цены вообще без вкладки выдачи
+let FBL = null;
+function bridgeLib(){
+  if (!FBL){
+    const ctx = vm.createContext({});
+    vm.runInContext(libSource("bridge-lib.js"), ctx, { filename: "bridge-lib.js" });
+    FBL = ctx.FSBridge;
+    if (!FBL || typeof FBL.pickProductTargets !== "function") throw new Error("bridge-lib.js не собрался в FSBridge");
+  }
+  return FBL;
 }
 function blockReason(html){
   const why = coreLib().detectBlock(html || "");
@@ -1532,7 +1541,8 @@ async function visitSource(b, sessionId, src, job){
 }
 
 function describeResult(r){
-  if (r.state === "ok") return r.items + " результатов за " + (r.ms / 1000).toFixed(1) + " с" +
+  if (r.state === "ok") return r.items + " результатов" +
+    (r.cached != null ? " из кэша (" + r.cached + " мин назад)" : " за " + (r.ms / 1000).toFixed(1) + " с") +
     (r.items ? "" : " — " + (r.empty || "вёрстка выдачи не распознана (" + (r.note || "страница без результатов") + ")"));
   if (r.state === "blocked") return "антибот (" + (r.error || "капча") + ")";
   if (r.state === "product") return "цена со страницы товара";
@@ -2012,19 +2022,30 @@ function createHelper(opts){
     return out;
   }
 
-  // отчёт о странице товара: цена — state:"product" (и запись в историю цен),
-  // без цены — state:"checked"; форма поиска магазина — в реестр (один раз на
-  // магазин за поиск)
+  // отчёт о странице товара: цена — state:"product" (и запись в историю цен
+  // и в кэш конвейера), без цены — state:"checked"; форма поиска магазина —
+  // в реестр (один раз на магазин за поиск). r.fromCache — цена пришла из
+  // кэша (не открывали), в отчёте честный verifiedAt (когда цену ВИДЕЛИ)
   function reportProduct(job, src, t, r){
     const p = r.prod || {};
     const url = p.pageUrl || t.url;
     const label = srcLabel(src);
+    const ageMin = r.fromCache ? Math.max(0, Math.round((Date.now() - r.fromCache) / 60000)) : 0;
+    const ageRu = ageMin >= 60 ? Math.round(ageMin / 60) + " ч" : ageMin + " мин";
+    // страница переехала (редирект выдачи) — резолвнутый адрес тоже считаем
+    // проверенным: другой источник с тем же товаром не откроет его снова (M6)
+    if (url && url !== t.url) pageClaim(job, url);
     if (p.price != null && p.price > 0){
       log("  " + label + ": страница товара → «" + String(p.title || t.title || "").slice(0, 50) + "» — " +
-          p.price + " " + (p.currency || "") + " (" + (p.via || "") + ", " + (r.ms / 1000).toFixed(1) + " с)");
+          p.price + " " + (p.currency || "") + " (" + (p.via || "") + ", " +
+          (r.fromCache ? "кэш, проверено " + ageRu + " назад" : (r.ms / 1000).toFixed(1) + " с") + ")" +
+          (p.available === false ? " — НЕТ В НАЛИЧИИ" : ""));
       appendPrice(url, p.title || t.title || "", p.price, p.currency || "", src.id);
+      if (!r.fromCache) pageCacheStore(url, p);   // из кэша ts не трогаем: возраст — правда о цене
       pushResult(job, src, { state: "product", of: t.url, url: url, title: p.title || t.title || "", price: p.price,
-                             currency: p.currency || null, img: p.img || null, via: p.via || "", ts: Date.now(), ms: r.ms });
+                             currency: p.currency || null, img: p.img || null, via: p.via || "",
+                             available: p.available === false ? false : true,
+                             verifiedAt: r.fromCache || Date.now(), ts: Date.now(), ms: r.ms });
       // ранняя остановка: подтверждённых цен достаточно, когда их дали хотя бы
       // три источника и не меньше шести штук — остальные источники не запускаем,
       // идущие проверки дозаканчивают текущую страницу и останавливаются
@@ -2077,12 +2098,28 @@ function createHelper(opts){
   function releasePoolTab(pool, tab){
     if (tab && pool.free.indexOf(tab) < 0) pool.free.push(tab);
   }
-  async function verifyPrices(b, pool, src, payload, job, sessionId){
+  // заявка на страницу товара (3.18, M6): false — уже проверили или проверяют
+  // прямо сейчас. Ключ тот же, что у истории цен: адрес без меток. Адрес,
+  // который не разобрался, не блокирует проверку (true без пометки).
+  // job.pageClaims — набор адресов этого ПОИСКА (job.checked занят счётчиком)
+  function pageClaim(job, url){
+    const key = priceKey(url);
+    if (!key) return true;
+    if (job.pageClaims[key]) return false;
+    job.pageClaims[key] = 1;
+    return true;
+  }
+  async function verifyPrices(b, pool, src, payload, job){
     if (job.cancelled || b.dead || !payload || !Array.isArray(payload.items) || !payload.items.length) return;
+    // какие ссылки открывать за ценами — решает та же функция моста, что и на
+    // странице выдачи (3.18): от документа она не зависит, поэтому считаем на
+    // стороне Node — так проверка работает и по выдаче из кэша, без вкладок
     let targets = [];
     try {
-      const res = await evalJson(b.cdp, sessionId, pickExpr(payload.items, VERIFY_PER_SOURCE, job.q));
-      if (res.ok) targets = res.t || [];
+      const res = bridgeLib().pickProductTargets(payload.items, null, VERIFY_PER_SOURCE, job.q);
+      targets = (res || []).map(function(t){
+        return { url: String((t && t.url) || ""), title: String((t && t.title) || "") };
+      }).filter(function(t){ return /^https?:/i.test(t.url); });
     } catch (e){ return; }
     if (!targets.length) return;
     const queue = targets.slice(), t0 = Date.now(), label = srcLabel(src);
@@ -2090,6 +2127,19 @@ function createHelper(opts){
       try {
         while (queue.length && !job.cancelled && !b.dead && !job.pricedEnough && Date.now() - t0 < VERIFY_BUDGET_MS){
           const t = queue.shift();
+          // одна страница — одна проверка за поиск (3.18, M6): разные источники
+          // показывают одни и те же ссылки маркетплейсов; цена с первой проверки
+          // попадает во все карточки по адресу (страница сверяет сама), и второе
+          // открытие той же страницы тратит бюджет проверки на уже известное
+          if (!pageClaim(job, t.url)) continue;
+          // отчёт страницы товара свеж в кэше конвейера (3.18, M1) — вкладку
+          // не открываем; цена доедет с честным возрастом «проверено N назад»
+          const cached = pageCacheGet(t.url);
+          if (cached){
+            reportProduct(job, src, t, { prod: Object.assign({}, cached.p, { pageUrl: cached.p.url || t.url }),
+                                         ms: 0, fromCache: cached.ts });
+            continue;
+          }
           const tab = await takePoolTab(b, pool);
           if (!tab) return;
           try {
@@ -2285,10 +2335,22 @@ function createHelper(opts){
         const key = src.id === "shop" ? "shop:" + src.host : src.id;
         let r;
         try {
-          tab = await takeTab();
-          active.add(key);
-          job.current = Array.from(active).join(",");
-          r = await visitSource(b, tab.sessionId, src, job);
+          // выдача свежа в кэше конвейера (3.18, M1): страницу не открываем —
+          // повторный и уточнённый поиск не платит за одно и то же дважды.
+          // Проверка цен по ссылкам выдачи всё равно идёт: страницы товаров
+          // живут в кэше своим сроком и вкладки не занимают
+          const cached = feedCacheGet(src);
+          if (cached){
+            active.add(key);
+            job.current = Array.from(active).join(",");
+            r = Object.assign({}, cached.r, { loaded: true,
+              cached: Math.max(0, Math.round((Date.now() - cached.ts) / 60000)) });
+          } else {
+            tab = await takeTab();
+            active.add(key);
+            job.current = Array.from(active).join(",");
+            r = await visitSource(b, tab.sessionId, src, job);
+          }
           // сбой источника при живом браузере — транзитный или настоящий —
           // по тексту не отличить (сокет мигнул, CDP не ответил, вкладка умерла
           // под нагрузкой, сеть отменила переход — или сайт правда недоступен).
@@ -2308,6 +2370,7 @@ function createHelper(opts){
             }
           }
           if (r.state === "blocked") r = await unblock(job, b, tab, src, r);
+          if (r.state === "ok") feedCacheStore(src, r);   // живая выдача — в кэш (3.18, M1)
           log("  " + srcLabel(src) + ": " + describeResult(r));
           saveSnapshot(job, src, r);
           // самопроверка на первом источнике: поисковики не должны видеть
@@ -2322,19 +2385,30 @@ function createHelper(opts){
           if (r.state === "ok" && !job.cancelled && !b.dead){
             // проверка цен: по ссылкам выдачи открываем страницы товаров (в
             // фоновых вкладках) и берём цены с самих страниц — карточка получает
-            // цену той страницы, на которую ссылается
-            await verifyPrices(b, pool, src, r.payload, job, tab.sessionId);
+            // цену той страницы, на которую ссылается. Выдача из кэша обходится
+            // вовсе без вкладки выдачи (3.18): цели выбираются на стороне Node
+            await verifyPrices(b, pool, src, r.payload, job);
             // вторая страница выдачи: на первой достаточно результатов — идём глубже
             if (src.page2 && r.items >= PAGE2_MIN_ITEMS && !job.cancelled && !b.dead){
               const two = Object.assign({}, src, { url: src.page2, page: 2, page2: "", retried: false });
-              let r2 = await visitSource(b, tab.sessionId, two, job);
+              // вторая страница — в кэше конвейера наравне с первой (3.18)
+              const c2 = feedCacheGet(two);
+              let r2;
+              if (c2){
+                r2 = Object.assign({}, c2.r, { loaded: true,
+                  cached: Math.max(0, Math.round((Date.now() - c2.ts) / 60000)) });
+              } else {
+                if (!tab) tab = await takeTab();   // вся первая страница была из кэша
+                r2 = await visitSource(b, tab.sessionId, two, job);
+              }
               if (r2.state === "blocked") r2 = await unblock(job, b, tab, two, r2);
+              if (r2.state === "ok") feedCacheStore(two, r2);
               log("  " + srcLabel(two) + ": " + describeResult(r2));
               saveSnapshot(job, two, r2);
               if (r2.state === "err") r2.error = r2.error.slice(0, 200);
               pushResult(job, two, r2);
               if (r2.state === "ok" && !job.cancelled && !b.dead)
-                await verifyPrices(b, pool, two, r2.payload, job, tab.sessionId);
+                await verifyPrices(b, pool, two, r2.payload, job);
             }
           }
         } catch (e){
@@ -2453,6 +2527,9 @@ function createHelper(opts){
                   running: true, finished: 0, current: "", cancelled: false, why: "", error: "",
                   created: Date.now(), browser: null, sessionId: "", targetId: "", done_promise: null,
                   region: body.region || "", pool: [], learned: {}, humanWaited: false,
+                  // pageClaims (3.18, M6): страницы товаров, которые уже проверили
+                  // или проверяют в ЭТОМ поиске — одна страница, одна проверка
+                  pageClaims: {},
                   // noEarlyStop — обойти все источники, даже когда подтверждённых
                   // цен уже достаточно (по умолчанию ранней остановки — нет)
                   noEarlyStop: !!body.noEarlyStop, priced: 0, pricedBySrc: null, pricedEnough: false };
@@ -2687,6 +2764,104 @@ function createHelper(opts){
   // прошлые месяцы; архив спрашивается один раз и кэшируется
   const PRICES_FILE = path.join(opts.dataDir || dataDir(), "prices.json");
   const ARCHIVE_FILE = path.join(opts.dataDir || dataDir(), "archive.json");
+  // ---- кэш конвейера (3.18, M1): память поиска рядом с историей цен --------
+  // Повторный и уточнённый поиск не должен платить за то, что уже видел:
+  // выдача источника по паре «источник + адрес запроса» живёт FEED_CACHE_MS
+  // (поправка опечатки и смена бюджета — секунды, дорожная карта: 15–30 минут),
+  // отчёт страницы товара — PAGE_CACHE_MS (сутки; возраст цены честно виден в
+  // пометке «проверено N назад»). Ключ страниц — тот же, что у истории цен:
+  // хост и путь без меток. Фоновой проверки устаревшего в 3.18 нет: то, что
+  // старше срока, просто обходится заново как обычно
+  const CACHE_FILE = path.join(opts.dataDir || dataDir(), "cache.json");
+  const FEED_CACHE_MS = 20 * 60 * 1000;        // выдача: 20 минут
+  const PAGE_CACHE_MS = 24 * 60 * 60 * 1000;   // отчёт страницы товара: сутки
+  const FEED_KEEP = 80;                        // сколько выдач помним
+  const PAGE_KEEP = 400;                       // и отчётов страниц
+  // cache: false — обходить страницы всегда (тесты обхода так и делают:
+  // кэш проверяется своим помощником ниже); у пользователя кэш включён
+  const CACHE_ON = opts.cache !== false;
+  let cacheStore = null;
+  function loadCache(){
+    if (!cacheStore){
+      let j = null;
+      try { j = JSON.parse(fs.readFileSync(CACHE_FILE, "utf8")); } catch (e){}
+      cacheStore = { v: 1,
+        feeds: (j && j.feeds && typeof j.feeds === "object") ? j.feeds : {},
+        pages: (j && j.pages && typeof j.pages === "object") ? j.pages : {} };
+      // просроченное вычищаем при первом чтении — файл не растёт бесконечно
+      const now = Date.now();
+      for (const k of Object.keys(cacheStore.feeds)){
+        if (!cacheStore.feeds[k] || now - (cacheStore.feeds[k].ts || 0) > FEED_CACHE_MS) delete cacheStore.feeds[k];
+      }
+      for (const k of Object.keys(cacheStore.pages)){
+        if (!cacheStore.pages[k] || now - (cacheStore.pages[k].ts || 0) > PAGE_CACHE_MS) delete cacheStore.pages[k];
+      }
+      saveJson(CACHE_FILE, cacheStore);
+    }
+    return cacheStore;
+  }
+  function saveCache(){ if (cacheStore) saveJson(CACHE_FILE, cacheStore); }
+  // ключ выдачи: источник (магазин из реестра отличаем по хосту), страница и
+  // адрес — адрес несёт текст запроса, поэтому уточнение даёт другой ключ
+  function feedKey(src){
+    return String(src.id || "") + (src.host ? "@" + src.host : "") + "|" + (src.page || 1) + "|" + String(src.url || "");
+  }
+  function feedCacheGet(src){
+    if (!CACHE_ON) return null;
+    const e = loadCache().feeds[feedKey(src)];
+    if (!e || !e.r || Date.now() - (e.ts || 0) > FEED_CACHE_MS) return null;
+    return e;
+  }
+  // в кэш — только живой успех с результатами: ошибка и «0 результатов» могут
+  // быть капчей или нераспознанной вёрсткой, повторный поиск должен пройти их
+  // сам, а не показывать пустоту из кэша. html из слепка убираем — он нужен
+  // только при обходе, а в кэше раздувает файл
+  function feedCacheStore(src, r){
+    try {
+      if (!CACHE_ON) return;
+      if (r.state !== "ok" || !r.items || !r.payload) return;
+      const p = Object.assign({}, r.payload, { html: "" });
+      if (p.p && typeof p.p === "object") p.p = Object.assign({}, p.p, { html: "" });
+      const c = loadCache();
+      c.feeds[feedKey(src)] = { ts: Date.now(), r: { state: "ok", payload: p, url: r.url, items: r.items, ms: r.ms } };
+      const keys = Object.keys(c.feeds);
+      if (keys.length > FEED_KEEP){
+        const ts = (k) => (c.feeds[k] && c.feeds[k].ts) || 0;
+        keys.sort((x, y) => ts(x) - ts(y)).slice(0, keys.length - FEED_KEEP).forEach((k) => { delete c.feeds[k]; });
+      }
+      saveCache();
+    } catch (e){}
+  }
+  function pageCacheGet(url){
+    if (!CACHE_ON) return null;
+    const e = loadCache().pages[priceKey(url)];
+    if (!e || !e.p || Date.now() - (e.ts || 0) > PAGE_CACHE_MS) return null;
+    return e;
+  }
+  // отчёт страницы товара: цена со страницы, название, наличие (3.18, M3) и
+  // откуда цена. Без цены страницы в кэш не идут: там нечего переиспользовать
+  function pageCacheStore(url, p){
+    try {
+      if (!CACHE_ON) return;
+      const key = priceKey(url);
+      if (!key || !(p && p.price > 0)) return;
+      const c = loadCache();
+      c.pages[key] = { ts: Date.now(), p: {
+        url: String(p.pageUrl || url).slice(0, 2000),
+        title: String(p.title || "").slice(0, 300), price: p.price,
+        currency: String(p.currency || "").slice(0, 8),
+        img: String(p.img || "").slice(0, 1000),
+        via: String(p.via || "").slice(0, 20),
+        available: p.available === false ? false : true
+      } };
+      const keys = Object.keys(c.pages);
+      if (keys.length > PAGE_KEEP){
+        const ts = (k) => (c.pages[k] && c.pages[k].ts) || 0;
+        keys.sort((x, y) => ts(x) - ts(y)).slice(0, keys.length - PAGE_KEEP).forEach((k) => { delete c.pages[k]; });
+      }
+      saveCache();
+    } catch (e){}
+  }
   const ARCHIVE_BASE = "https://web.archive.org";
   const ARCHIVE_MS = 20000;            // предельное время одного ответа архива
   const ARCHIVE_LIMIT = 24;            // снимков: по одному за месяц, до двух лет
@@ -3273,7 +3448,7 @@ module.exports = { createHelper: createHelper, parseArgs: parseArgs, parseOrigin
                    resolveHeadless: resolveHeadless, validateSearch: validateSearch, cmpVersion: cmpVersion,
                    launchBrowser: launchBrowser, visitSource: visitSource, evaluate: evaluate, score: score,
                    injectSource: injectSource, Cdp: Cdp, BUILD_INFO: BUILD_INFO, SOURCE_IDS: SOURCE_IDS,
-                   FEED_IDS: FEED_IDS, registryLib: registryLib, plannerLib: plannerLib, pickExpr: pickExpr,
+                   FEED_IDS: FEED_IDS, registryLib: registryLib, plannerLib: plannerLib,
                    VERIFY_TABS: VERIFY_TABS, VERIFY_PER_SOURCE: VERIFY_PER_SOURCE, PAGE2_MIN_ITEMS: PAGE2_MIN_ITEMS,
                    SOURCE_NAMES: SOURCE_NAMES, SITE_ORIGIN: SITE_ORIGIN, LATEST_URL: LATEST_URL, RELEASES_URL: RELEASES_URL,
                    LIB_FILES: LIB_FILES, UI_FILES: UI_FILES, uiAvailable: uiAvailable, uiFile: uiFile,
