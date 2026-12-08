@@ -519,6 +519,20 @@ console.log("== мост: цена со страницы товара (клик�
   }
   var p5 = FB.productCollect(textDoc());
   ok(p5.price === 12500 && p5.currency === "RUB" && p5.via === "text", "текст страницы: цена из заголовка", JSON.stringify(p5));
+  // DOM-фолбэк (живой тест 3.16): магазин без schema.org-разметки — цена
+  // только в узле с классом price; раньше такая страница оставалась «без цены»
+  function domPriceDoc(){
+    return { location: { href: "https://shop.example/no-markup" }, title: "магазин без разметки",
+      querySelector: function(){ return null; },
+      querySelectorAll: function(sel){
+        if (sel === 'script[type="application/ld+json"]') return [];
+        if (sel.indexOf("price") >= 0 || sel.indexOf("cost") >= 0 || sel.indexOf("стоимост") >= 0)
+          return [{ textContent: "89 990 ₽ в наличии" }];
+        return [];
+      } };
+  }
+  var p6 = FB.productCollect(domPriceDoc());
+  ok(p6.price === 89990 && p6.via === "text", "DOM-фолбэк: цена из узла с классом price (магазин без разметки)", JSON.stringify(p6));
   // разворот редиректов выдач в anchorRealUrl — чтобы якорь нашёлся по адресу из отчёта
   ok(FB.anchorRealUrl({ href: "https://www.google.com/url?q=https%3A%2F%2Fshop.example%2Fa&sa=U" }) === "https://shop.example/a",
      "anchorRealUrl: Google /url?q=");

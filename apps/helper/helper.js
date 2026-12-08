@@ -3,11 +3,11 @@
 // helper.js — приложение you.market (локальный помощник, этап 4 дорожной карты).
 //
 // При запуске помощник сам раздаёт страницу приложения — тот же интерфейс, что
-// на сайте (apps/web), — с 127.0.0.1, и открывает её окном приложения в браузере
-// по умолчанию (--app, без вкладок и адресной строки; в консоли — не открывает
-// с --no-window). Пользователь сразу ищет и работает с карточками внутри
-// приложения; сайт you.market остаётся запасным путём (там — релей, «Шаттл»,
-// расширение). Пока окно открыто, страница «дышит» в /ping?ui=1 — закрыл окно,
+// на сайте (apps/web), — с 127.0.0.1, и открывает её окном приложения в
+// собственном Chrome (обычное окно с одной вкладкой-страницей; в консоли — не
+// открывает с --no-window). Пользователь сразу ищет и работает с карточками
+// внутри приложения; сайт you.market остаётся запасным путём (там — релей,
+// «Шаттл»). Пока окно открыто, страница «дышит» в /ping?ui=1 — закрыл окно,
 // остановился и помощник; кнопка «закрыть» в приложении делает то же.
 //
 // Обход источников (по запросу страницы) идёт по одному, с паузами, в браузере
@@ -41,8 +41,8 @@
 //     (никакого автообновления), версия назначается текущей только после
 //     приёмочного запуска;
 //   • установленный свой Chrome — основной браузер: один экземпляр
-//     живёт всю сессию (окно --app при старте), обход источников идёт
-//     фоновыми вкладками того же браузера, между поисками ничего не
+//     живёт всю сессию (окно приложения при старте), обход источников идёт
+//     фоновыми вкладками того же окна, между поисками ничего не
 //     перезапускается; смерть окна в середине поиска доходит источники
 //     перезапуском без окна. Системные браузеры — фолбэк и ручной выбор
 //     (--browser, FS_BROWSER, выбор в приложении)
@@ -114,8 +114,8 @@ const NAV_MS = 20000;                // предельное время на о�
 const SRC_PARALLEL = 3;              // сколько источников обходим одновременно — вкладки, как у человека
 const VERIFY_PAGE_MS = 12000;        // …и на одну страницу товара
 const VERIFY_TABS = 3;               // сколько страниц товара проверяем одновременно
-const VERIFY_PER_SOURCE = 6;         // сколько ссылок одного источника открываем за ценами
-const VERIFY_BUDGET_MS = 40000;      // и не дольше этого на один источник
+const VERIFY_PER_SOURCE = 10;        // сколько ссылок одного источника открываем за ценами (живой тест 3.16: ноль карточек при живых ценах на страницах — проверяем щедрее)
+const VERIFY_BUDGET_MS = 60000;      // и не дольше этого на один источник
 const VERIFY_HUMAN_MS = 45000;       // антибот на странице товара: столько ждём человека (один раз за поиск)
 const VERIFY_MS = 120000;            // сколько ждать, пока пользователь пройдёт капчу
 const AFTER_LOAD_MS = 5000;          // после загрузки ждём появления результатов
@@ -415,7 +415,7 @@ function defaultBrowser(){
 // установить собственный Chrome (сам помощник обходит источники только в нём).
 // Это просто страница: браузер пользователя используется только чтобы её
 // показать; после установки окно приложения переезжает в собственный Chrome
-// помощника (--app, без вкладок и адресной строки), а эта вкладка не нужна
+// помощника (обычное окно, принимающее вкладки обхода), а эта вкладка не нужна
 function openAppWindow(url, log){
   const say = log || function(){};
   const def = defaultBrowser();
@@ -495,9 +495,12 @@ function browserArgs(o){
   // пользователя; иначе браузер с новым профилем спрашивает пароль связки ключей
   if (o.darwin) a.push("--use-mock-keychain");
   if (Array.isArray(o.extra)) o.extra.filter(Boolean).forEach((x) => a.push(x));
-  // окно приложения --app: без вкладок и адресной строки — и без пустой вкладки
-  // about:blank рядом (с --app она открывается второй вкладкой в том же окне)
-  if (o.app) a.push("--app=" + o.app);
+  // окно приложения — обычное окно Chrome с одной вкладкой-страницей.
+  // Прежнее --app-окно не принимало вкладки обхода (нет панели вкладок), и
+  // Chrome заводил под каждую отдельное окно — «второй хром», который не
+  // побороть свёртыванием (живой тест 3.16). Обычное окно принимает вкладки
+  // обхода фоном в свою же панель вкладок — второго окна нет вовсе
+  if (o.app) a.push(o.app);
   else a.push("about:blank");
   return a;
 }
@@ -645,7 +648,7 @@ function killProfileOwners(profile, exePath){
 // spec: { path, name, args, profile, headless, log, startMs, app } →
 // { proc, cdp, port, name, version, exited, close() }; startMs — сколько ждать
 // порт отладки (по умолчанию START_MS; приёмочный запуск может хотеть своё),
-// app — адрес окна приложения --app (вместо пустой вкладки about:blank)
+// app — адрес окна приложения (вместо пустой вкладки about:blank)
 async function launchBrowser(spec){
   let noSandbox = false;
   const startMs = spec.startMs || START_MS;
@@ -1675,7 +1678,7 @@ function createHelper(opts){
   const browsers = opts.noBrowser ? [] : browserCandidates(opts);
   // свой Chrome: установлен и не выбран вручную —
   // он основной: помощник владеет бинарником и профилем целиком, один браузер
-  // живёт всю сессию (окно --app + обход фоновыми вкладками). Ручной выбор
+  // живёт всю сессию (окно приложения + обход фоновыми вкладками). Ручной выбор
   // (--browser, FS_BROWSER) важнее; в /ping свой — первый пункт списка
   const env = opts.noBrowser ? null : createBrowserEnv({ dataDir: opts.dataDir || dataDir(), log: log,
                                                           urlBase: opts.browserUrlBase,
@@ -1707,7 +1710,7 @@ function createHelper(opts){
   };
 
   // ---- сессия своего Chrome (режим embedded) ---------------------------------
-  // Один свой Chrome на всю сессию: окно --app открывается вместе с
+  // Один свой Chrome на всю сессию: окно приложения открывается вместе с
   // приложением и держит браузер, пока открыто; обход источников — фоновые
   // вкладки того же браузера (Target.createTarget). Между поисками ничего не
   // перезапускается — профиль не может оказаться занят, handoff невозможен.
@@ -1715,7 +1718,7 @@ function createHelper(opts){
   // первому поиску и живёт до остановки. Смерть окна в середине поиска поиск не
   // роняет: браузер перезапускается без головы и доходит оставшиеся источники
   let appB = null;         // живая сессия (handle launchBrowser с полем session)
-  let appWindow = false;   // сессия поднята окном --app
+  let appWindow = false;   // сессия поднята окном приложения
   function appAlive(){
     return !!(appB && !appB.dead && appB.proc.exitCode === null && appB.proc.signalCode === null);
   }
@@ -1740,11 +1743,7 @@ function createHelper(opts){
         appB = await launchApp(true);
         appWindow = true;
         H.ui.opened = true;
-        log("свой Chrome: окно приложения открыто — обход пойдёт вкладками того же браузера");
-        // окно обхода — сразу за окном приложения: его короткое мелькание
-        // совпадает с запуском приложения, а не с первым поиском
-        try { await ensureCrawlWindow(appB); }
-        catch (e){ appB.crawlWinId = 0; log("окно обхода не открылось (" + e.message + ") — создам при первом поиске", "warn"); }
+        log("свой Chrome: окно приложения открыто — обход пойдёт фоновыми вкладками того же окна");
         return appB;
       } catch (e){
         appB = null; appWindow = false;
@@ -1907,48 +1906,17 @@ function createHelper(opts){
     openTabChain = run.catch(() => {});
     return run;
   }
-  // окно обхода: одно на сессию, свёрнуто. У окна --app нет панели вкладок, и
-  // новая вкладка в нём невозможна — Chrome заводит под неё отдельное
-  // нормальное окно (живой тест 3.15: «второй хром» с мелькающими вкладками).
-  // Свёрнутое окно обхода решает всё: новые вкладки открываются фоново в нём
-  // и не мелькают, на экране — только окно приложения. Создание занимает
-  // ~150 мс и окно успевает мелькнуть — создаём вместе с окном приложения,
-  // а не во время первого поиска. Вкладка-держатель не даёт окну закрыться,
-  // когда поиск закрывает свои вкладки
-  async function ensureCrawlWindow(b){
-    if (!b || b.crawlWinId || b.dead) return;
-    const t = await b.cdp.send("Target.createTarget", { url: "about:blank", newWindow: true, background: true }, null, 15000);
-    const g = await b.cdp.send("Browser.getWindowForTarget", { targetId: t.targetId }, null, 5000);
-    await b.cdp.send("Browser.setWindowBounds", { windowId: g.windowId, bounds: { windowState: "minimized" } }, null, 5000);
-    b.crawlWinId = g.windowId;
-    b.crawlKeep = t.targetId;
-    // окно обхода могло перехватить фокус — вернуть его окну приложения
-    const app = await findAppTab(b);
-    if (app) try { await b.cdp.send("Target.activateTarget", { targetId: app }, null, 5000); } catch (e){}
-  }
   async function openTabOne(b){
-    // окно приложения открыто: обход — фоновыми вкладками свёрнутого окна
-    // обхода (не окна приложения: у --app нет панели вкладок, новая вкладка
-    // в нём невозможна). Антибот: вкладка показывается восстановлением окна
-    // (showCrawlWindow/hideCrawlWindow ниже)
+    // окно приложения открыто: обход — фоновыми вкладками ТОГО ЖЕ окна. Окно
+    // приложения — обычное (не --app: у того нет панели вкладок, и Chrome
+    // заводил под новую вкладку отдельное окно — «второй хром» живого теста
+    // 3.16). Вкладка открывается фоном в окно приложения и не всплывает
     const hidden = !!(H.browser && H.browser.embedded && appWindow);
-    if (hidden) await ensureCrawlWindow(b);
     const create = hidden ? { url: "about:blank", background: true } : { url: "about:blank" };
     const targetId = (await b.cdp.send("Target.createTarget", create, null, 15000)).targetId;
     const sessionId = (await b.cdp.send("Target.attachToTarget", { targetId: targetId, flatten: true }, null, 15000)).sessionId;
     await b.cdp.send("Page.enable", {}, sessionId);
     await b.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: H.inject }, sessionId);
-    // вкладка обязана попасть в свёрнутое окно обхода; если Chrome завёл
-    // отдельное окно — сворачиваем его и принимаем за окно обхода
-    if (hidden && b.crawlWinId){
-      try {
-        const g = await b.cdp.send("Browser.getWindowForTarget", { targetId: targetId }, null, 5000);
-        if (g.windowId !== b.crawlWinId){
-          await b.cdp.send("Browser.setWindowBounds", { windowId: g.windowId, bounds: { windowState: "minimized" } }, null, 5000);
-          b.crawlWinId = g.windowId;
-        }
-      } catch (e){}
-    }
     return { targetId: targetId, sessionId: sessionId, windowId: 0 };
   }
   // вкладка самого приложения (страница по адресу помощника) — чтобы после
@@ -1968,14 +1936,11 @@ function createHelper(opts){
     return appTabId;
   }
   // показать вкладку обхода человеку (антибот) и вернуть окно приложению:
-  // окно обхода свёрнуто — поднимаем его с вкладкой проверки, после —
-  // сворачиваем снова и активируем страницу приложения
+  // вкладка обхода живёт в окне приложения — активация вкладки поднимает её
+  // страницу на экран, после проверки активируется страница приложения
   async function showCrawlWindow(b, tab){
     if (!tab) return;
     try {
-      const g = await b.cdp.send("Browser.getWindowForTarget", { targetId: tab.targetId }, null, 5000);
-      if (g.windowId && g.windowId === b.crawlWinId)
-        await b.cdp.send("Browser.setWindowBounds", { windowId: b.crawlWinId, bounds: { windowState: "normal" } }, null, 5000);
       await b.cdp.send("Target.activateTarget", { targetId: tab.targetId }, null, 5000);
     } catch (e){}
   }
@@ -1983,10 +1948,6 @@ function createHelper(opts){
     try {
       const app = await findAppTab(b);
       if (app) await b.cdp.send("Target.activateTarget", { targetId: app }, null, 5000);
-    } catch (e){}
-    try {
-      if (b.crawlWinId)
-        await b.cdp.send("Browser.setWindowBounds", { windowId: b.crawlWinId, bounds: { windowState: "minimized" } }, null, 5000);
     } catch (e){}
   }
 
@@ -2036,7 +1997,9 @@ function createHelper(opts){
         }
       } catch (e){}
       if (since && Date.now() - since >= 500) break;          // цена есть — даём договориться вариантам
-      if (loadedAt && Date.now() - loadedAt > 3000) break;     // загрузилась, цены нет — хватит
+      // страницы магазинов рисуют цену на клиенте ещё несколько секунд после
+      // загрузки (живой тест 3.16: цена на странице есть, помощник не дождался)
+      if (loadedAt && Date.now() - loadedAt > 6000) break;    // загрузилась, цены нет — хватит
       await sleep(POLL_MS);
     }
     if (last) tab.lastUrl = last;
@@ -2271,7 +2234,7 @@ function createHelper(opts){
       }
       if (!b){
         if (H.browser.embedded){
-          // один свой Chrome на сессию: окно --app живёт, обход — фоновыми
+          // один свой Chrome на сессию: окно приложения живёт, обход — фоновыми
           // вкладками; между поисками ничего не перезапускается
           b = job.browser = await ensureApp();
         } else {
@@ -3040,7 +3003,7 @@ function createHelper(opts){
           if (!b) return reply(400, { error: "нет такого браузера (список — в /ping)" });
           browserManual = true;      // ручной выбор: автообновление не переключает обход само
           if (b.embedded){
-            // свой: сессия (окно --app, если открыто) не трогается —
+            // свой: сессия (окно приложения, если открыто) не трогается —
             // обход пойдёт вкладками того же браузера
             H.browser = { name: b.name, path: b.path, version: b.version, embedded: true };
             H.profileDir = appProfile;
@@ -3240,7 +3203,7 @@ async function main(){
         (uiAvailable() ? " — страница приложения работает по этому адресу, поиск идёт с этого устройства" :
                         " — оставь это окно открытым (можно свернуть) и нажми «искать» на странице"));
   if (H.browser) H.log("браузер: " + H.browser.name + (H.browser.version ? " " + H.browser.version : "") +
-                       (H.browser.embedded ? " — свой: окно --app и обход вкладками одного браузера" :
+                       (H.browser.embedded ? " — свой: окно приложения и обход вкладками того же окна" :
                         (uiAvailable() ? " — поиск и окно приложения" : "")) +
                        " · профиль: " + H.profileDir);
   // прогрев первого запуска: создаём профиль обхода до первого «искать»,
@@ -3249,7 +3212,7 @@ async function main(){
   // (окно при старте или первый поиск) и в прогреве не нуждается
   if (!opts.noBrowser && H.browser && !H.browser.embedded) H.warm = warmupBrowser(H);
   // окно приложения: с этого момента жизненный цикл помощника — у окна.
-  // Собственный Chrome сам и есть окно (--app, живёт сессию и дышит сердцем);
+  // Собственный Chrome сам и есть окно (живёт сессию и дышит сердцем);
   // его нет — окно с предложением установки открываем в браузере по
   // умолчанию: это просто страница, никакого обхода в ней не идёт
   let opened = false;

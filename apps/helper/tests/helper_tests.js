@@ -279,11 +279,12 @@ console.log("аргументы запуска браузера");
   ok(H.browserArgs({ port: 9333, profile: "/p" }).indexOf("--no-sandbox") < 0, "--no-sandbox ставится только для root");
   ok(H.browserArgs({ port: 9333, profile: "/p", darwin: true }).indexOf("--use-mock-keychain") > 0, "macOS → --use-mock-keychain: ключ печенок в профиле, а не в связке ключей пользователя");
   ok(base.indexOf("--use-mock-keychain") < 0, "--use-mock-keychain ставится только на macOS");
-  // окно приложения --app своего Chrome: вместо пустой вкладки — адрес
-  // приложения (с --app пустая вкладка открывалась бы второй в том же окне)
+  // окно приложения своего Chrome — ОБЫЧНОЕ окно с адресом страницы:
+  // у --app-окна нет панели вкладок, и вкладки обхода заводили второй Хром
+  // (живой тест 3.16); адрес приложения — вместо пустой вкладки
   const app = H.browserArgs({ port: 9333, profile: "/p", app: "http://127.0.0.1:8765/", extra: ["--x=1"] });
-  eq(app.slice(-2), ["--x=1", "--app=http://127.0.0.1:8765/"], "окно --app: адрес приложения последним, after:blank нет");
-  ok(app.indexOf("about:blank") < 0, "окно --app открывается без пустой вкладки");
+  eq(app.slice(-2), ["--x=1", "http://127.0.0.1:8765/"], "окно приложения: адрес страницы последним, без --app");
+  ok(app.indexOf("about:blank") < 0, "окно приложения открывается без пустой вкладки");
 })();
 
 console.log("внедряемый скрипт");
@@ -1082,33 +1083,48 @@ async function browserTests(){
                               headless: false, browserArgs: net.browserArgs.concat(extra) });
         await hw.start();
         const win = await hw.startAppWindow();
-        ok(!!win, "окно --app своего Chrome открыто (экран " + disp + ")");
-        ok(win && win.crawlWinId > 0,
-           "окно обхода создано вместе с окном приложения и свёрнуто — вкладки обхода живут в нём, а не в окне --app (у него нет панели вкладок)");
+        ok(!!win, "окно приложения своего Chrome открыто (экран " + disp + ")");
         const wargs = win ? win.proc.spawnargs.join(" ") : "";
-        ok(wargs.indexOf("--app=http://127.0.0.1:" + hw.port + "/") >= 0 && wargs.indexOf("about:blank") < 0,
-           "окно открыто адресом --app, без пустой вкладки");
+        ok(wargs.indexOf("--app=") < 0 &&
+           wargs.indexOf("http://127.0.0.1:" + hw.port + "/") >= 0 && wargs.indexOf("about:blank") < 0,
+           "окно приложения — ОБЫЧНОЕ, открыто адресом страницы (без --app и без пустой вкладки: у --app-окна нет панели вкладок, и обход заводил бы второй Хром)");
         ok(wargs.indexOf("--user-data-dir=" + hw.profileDir) >= 0, "окно живёт в профиле сессии помощника");
         ok(hw.browser && hw.browser.embedded && hw.browser.version === winVer,
            "окно — именно свой Chrome " + winVer + " (embedded по умолчанию)");
         const seen = await until(() => hw.ui.seen ? true : null, 25000);
         ok(!!seen, "окно приложения дышит: страница открылась и шлёт /ping?ui=1");
 
-        // поиск — фоновыми вкладками того же браузера, что окно (один процесс)
+        // поиск — фоновыми вкладками ТОГО ЖЕ ОКНА (живой тест 3.16: второй
+        // Хром недопустим); вкладки обхода открываются во время поиска —
+        // проверяем их окно, пока поиск жив
         await req(hw.port, "POST", "/search", { origin: H.SITE_ORIGIN, type: "application/json",
                    body: { sid: "winjob", q: Q, sources: [src("yandex", "&fsn=3"), src("ozon")] } });
         const wj = hw.jobs.get("winjob");
         const wlive = await until(() => wj.browser && wj.browser.port > 0 ? wj.browser : null, 20000);
         eq(wlive ? wlive.proc.pid : null, win ? win.proc.pid : null,
            "обход идёт вкладками того же браузера, что окно (один процесс)");
+        // окна вкладок: пока поиск работает, все вкладки (обход и проверка)
+        // обязаны жить в окне страницы приложения — ни одного чужого окна
+        let winCheck = null;
+        for (let i = 0; i < 40 && !winCheck; i++){
+          const ts = (await wlive.cdp.send("Target.getTargets", {}, null, 5000)).targetInfos
+            .filter((t) => t.type === "page" && (t.url || "").indexOf("about:blank") !== 0);
+          const app = ts.find((t) => (t.url || "").indexOf("http://127.0.0.1:" + hw.port + "/") === 0);
+          const others = ts.filter((t) => t !== app);
+          if (app && others.length){
+            const gApp = await wlive.cdp.send("Browser.getWindowForTarget", { targetId: app.targetId }, null, 4000);
+            const wins = [];
+            for (const t of others)
+              wins.push((await wlive.cdp.send("Browser.getWindowForTarget", { targetId: t.targetId }, null, 4000)).windowId);
+            winCheck = { app: gApp.windowId, all: wins.every((w) => w === gApp.windowId), n: others.length };
+          } else await sleep(150);
+        }
+        ok(!!winCheck, "во время поиска открыты вкладки обхода (не только страница приложения)");
+        ok(winCheck && winCheck.all,
+           "все " + (winCheck ? winCheck.n : 0) + " вкладок обхода — в ОДНОМ окне со страницей приложения: второго окна нет",
+           winCheck ? "окно приложения " + winCheck.app : "нет вкладок");
         await wj.done_promise;
         eq(wj.done, 2, "окно и обход в одном браузере: оба источника ok", json(wj.results.map((r) => r.state)));
-        ok(wlive.crawlWinId > 0 && wlive.crawlKeep,
-           "после поиска окно обхода живо (вкладка-держатель), окно приложения не тронуто");
-        try {
-          const gk = await wlive.cdp.send("Browser.getWindowForTarget", { targetId: wlive.crawlKeep }, null, 5000);
-          ok(gk.windowId === wlive.crawlWinId, "вкладка-держатель живёт именно в окне обхода");
-        } catch (e){ ok(false, "вкладка-держатель живёт именно в окне обхода", String(e && e.message || e)); }
 
         // смерть окна в середине поиска: оставшиеся источники доходим без окна
         await req(hw.port, "POST", "/search", { origin: H.SITE_ORIGIN, type: "application/json",

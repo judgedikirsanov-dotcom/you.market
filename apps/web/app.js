@@ -657,6 +657,9 @@ function detLine(n, html){
   var d = document.createElement("div");
   d.className = "evline"; d.innerHTML = html;
   e.det.appendChild(d);
+  // принцип «текущих работ»: старое не копим — последние три строки,
+  // текущее состояние видно без листания (живой тест 3.16)
+  while (e.det.children.length > 3) e.det.removeChild(e.det.firstChild);
 }
 
 // ---- чипы источников ----------------------------------------------------------
@@ -714,6 +717,7 @@ function renderChips(){
 function renderStatus(){
   var c = $("courier");
   if (!c) return;
+  renderNowWorks();   // «текущие работы» — живой вид, обновляется вместе со статусом
   var lf = state.lastFilter;
   var parts = [];
   if (state.searching){
@@ -2483,13 +2487,12 @@ function renderResults(offers, f){
     // почему карточка здесь: набранные баллы — у основной, причина — у похожей
     c.title = g.verdict === "main" ? ("почему основная: " + (g.why.join(", ") || "совпадение с запросом")) :
                                      ("похожая: " + (g.reason || "неполное совпадение с запросом"));
-    // источники: проверенные цены вперёд, дальше — дешевле; пометка говорит,
-    // откуда цена и проверена ли она на самой странице товара
-    var srcs = g.srcs.slice().sort(function(a, b){
-      var va = a.verified ? 1 : 0, vb = b.verified ? 1 : 0;
-      if (va !== vb) return vb - va;
-      return (a.price || Infinity) - (b.price || Infinity);
-    }).map(function(o){
+    // предложения сгруппированы по источникам: источник с несколькими
+    // предложениями — одна строка с медианной ценой, полный список со ссылками
+    // раскрывается кликом (живой тест 3.16: длинные списки одинаковых
+    // магазинов не читались). Медиана, а не среднее: одна ошибка в цене
+    // не уводит строку (среднее — уводит)
+    function offerRow(o){
       var approx = o.priceVia === "snippet" ? "≈" : "";
       var tag = o.priceVia === "page" ? "<span class='ec-tag ok' title='цена проверена помощником на самой странице товара'>со страницы ✓</span>" :
                 o.priceVia === "market" ? "<span class='ec-tag' title='цена с витрины площадки — на странице товара может отличаться'>маркетплейс</span>" :
@@ -2501,6 +2504,29 @@ function renderResults(offers, f){
         "<span class='ec-shop'>" + esc(who) + "</span>" +
         (o.price ? "<span class='ec-price price'>" + approx + " " + esc(fmtPrice(o.price, o.currency)) + "</span>" : "<span class='ec-price price dim'>—</span>") +
         tag + "</a>";
+    }
+    var srcGroups = {};
+    g.srcs.slice().sort(function(a, b){
+      var va = a.verified ? 1 : 0, vb = b.verified ? 1 : 0;
+      if (va !== vb) return vb - va;
+      return (a.price || Infinity) - (b.price || Infinity);
+    }).forEach(function(o){
+      var k = o.platform !== "web" ? (o.shopName || FS.hostOf(o.url) || "ссылка") : (FS.hostOf(o.url) || "ссылка");
+      (srcGroups[k] = srcGroups[k] || []).push(o);
+    });
+    var srcs = Object.keys(srcGroups).map(function(k){
+      var list = srcGroups[k];
+      if (list.length === 1) return offerRow(list[0]);
+      var prices = list.map(function(o){ return o.price > 0 ? o.price : null; })
+        .filter(function(p){ return p != null; }).sort(function(a, b){ return a - b; });
+      var med = prices.length ? prices[Math.floor((prices.length - 1) / 2)] : null;
+      var anyVerified = list.some(function(o){ return o.verified; });
+      return "<details class='ec-grp'><summary title='все предложения источника — клик раскрывает список со ссылками'>" +
+        "<span class='ec-shop'>" + esc(k) + "</span>" +
+        (med ? "<span class='ec-price'>" + esc(fmtPrice(med, list[0].currency)) + "</span>" : "<span class='ec-price dim'>—</span>") +
+        "<span class='ec-tag'>" + list.length + " предл. · медиана</span>" +
+        (anyVerified ? "<span class='ec-tag ok' title='среди предложений есть цена, проверенная на самой странице товара'>✓</span>" : "") +
+        "</summary>" + list.map(offerRow).join("") + "</details>";
     }).join("");
     var verified = g.srcs.some(function(x){ return x.verified; });
     // картинка товара (из выдачи), если не загрузилась — плейсхолдер с буквой
@@ -3172,7 +3198,7 @@ function logPanelOpen(){
   if (!d) return;
   d.hidden = false;
   d.open = true;
-  logPanelLoad();
+  renderNowWorks();
   try { d.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch(e){}   // окно приложения бывает низким
 }
 function logPanelToggle(){
@@ -3181,9 +3207,45 @@ function logPanelToggle(){
   if (d.hidden) logPanelOpen();
   else d.hidden = true;   // панель в потоке — спрятать и вернуть страницу как была
 }
+// «текущие работы» — живой вид панели: только то, что происходит прямо
+// сейчас; история не копится (живой тест 3.16: статус поиска был общим
+// списком строк и не читался). Полный журнал — кнопкой, для отладки
+function renderNowWorks(){
+  var box = $("nowWorks");
+  if (!box) return;
+  var h = state.helper, rows = [];
+  var now = function(t, cls){ rows.push("<div class='nw" + (cls ? " " + cls : "") + "'>" + t + "</div>"); };
+  if (state.searching){
+    if (h && h.current) now("→ " + esc(engineName(h.current)) + " — обхожу", "act");
+    var waiting = state.queue.filter(function(id){ return !settled(id) && (!h || id !== h.current); });
+    if (waiting.length) now("ждут: " + esc(waiting.map(engineName).join(", ")));
+    state.queue.forEach(function(id){
+      var a = state.autos[id] || {};
+      if (a.state === "err")
+        now(esc(engineName(id)) + ": не вышло — " + esc(String(a.msg || "").slice(0, 90)), "bad");
+    });
+    if (state.pageOffers.length || state.checkedOffers.length)
+      now("проверка цен: " + state.pageOffers.length + " подтвеждённых · " +
+          state.checkedOffers.length + " без цены (ссылки — под карточками)", "act");
+    if (!rows.length) now("готовлю план поиска…");
+  } else {
+    var lf = state.lastFilter;
+    now(lf ? ("поиск закончен: карточек с ценой " + lf.main.length + " · похожих " + lf.similar.length +
+              " — полный журнал кнопкой ниже")
+          : "здесь появятся работы во время поиска; полный журнал — кнопкой ниже");
+  }
+  box.innerHTML = rows.join("");
+}
 function logPanelInit(){
   var t = $("logReload");
   if (t) t.addEventListener("click", function(){ logPanelLoad(); });
+  var f = $("logFull");
+  if (f) f.addEventListener("click", function(){
+    var pre = $("logLines");
+    if (!pre) return;
+    if (pre.hidden){ logPanelLoad(); pre.hidden = false; f.textContent = "скрыть журнал"; }
+    else { pre.hidden = true; f.textContent = "показать весь журнал"; }
+  });
   var c = $("logCopy");
   if (c) c.addEventListener("click", function(){
     var text = (logState.lines || []).join("\n");
@@ -3427,7 +3489,7 @@ function appShutdown(){
   } catch(e){}
   var bar = $("appbar");
   if (bar) bar.firstChild && (bar.firstChild.innerHTML = "приложение остановлено — это окно можно закрыть");
-  try { window.close(); } catch(e){}   // окно --app браузер может закрыть сам
+  try { window.close(); } catch(e){}   // обычно не закрывается (окно открыл браузер, не страница) — потому и говорим словами
 }
 // сердце: пока окно открыто, помощник жив; заодно подхватываем извещение об обновлении
 function appHeartbeat(){

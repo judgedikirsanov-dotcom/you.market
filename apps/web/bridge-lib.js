@@ -986,11 +986,23 @@ function productCollect(doc){
       out.via = "og";
     }
   }
-  // 4) текст страницы — последнее средство: заголовок + h1 + описание
+  // 4) текст страницы — последнее средство: явные ценовые узлы разметки
+  // (классы/маркеры со словом price — магазины без schema.org пишут цену
+  // именно в таких узлах; живой тест 3.16: цена на странице видна, разметки
+  // нет), затем заголовок + h1 + описание
   if (out.price == null){
     var h1 = "";
     try { h1 = doc.querySelector("h1") ? (doc.querySelector("h1").textContent || "") : ""; } catch(e){}
     var txt = (doc.title || "") + " " + h1 + " " + metaVal('meta[name="description"]');
+    try {
+      var pn = doc.querySelectorAll('[class*="price" i], [data-marker*="price" i], [class*="стоимост" i], [class*="cost" i]');
+      var chunks = [];
+      for (var pi = 0; pi < pn.length && chunks.length < 12; pi++){
+        var pt = (pn[pi].textContent || "").replace(/[\s\u00a0\u202f]+/g, " ").trim();
+        if (pt && pt.length <= 120) chunks.push(pt);
+      }
+      if (chunks.length) txt = chunks.join(" ") + " " + txt;
+    } catch(e){}
     var pv = priceFromText(txt, "");
     if (pv){ out.price = pv.price; out.currency = pv.currency; out.via = "text"; }
   }

@@ -318,23 +318,34 @@ async function run(){
 
     console.log("журнал для отладки: панель в потоке, кнопки, ошибки страницы");
     // кнопка «журнал» в плашке открывает панель В ПОТОКЕ (не поверх страницы):
-    // строки из GET /log, кнопки копировать/скачать/обновить; и пока панель
-    // открыта — кнопка «искать» по-прежнему кликабельна (никаких преград)
+    // «текущие работы» — сразу, полный журнал из GET /log — кнопкой; и пока
+    // панель открыта — кнопка «искать» по-прежнему кликабельна (никаких преград)
     const hasBtn = await evalJs("!!document.getElementById('appLog')");
     ok(!!hasBtn, "в плашке — кнопка «журнал»");
     await evalJs("document.getElementById('appLog').click();");
-    const panel = await until(async () => {
+    const nowBox = await until(async () => {
       const v = await evalJs("(function(){var p=document.getElementById('logPanel');" +
-        "return p && !p.hidden && p.open ? (document.getElementById('logLines').textContent||'') : null;})()");
+        "var n=document.getElementById('nowWorks');" +
+        "return p && !p.hidden && p.open && n ? (n.textContent||'') : null;})()");
+      return (v && v.length > 3) ? v : null;
+    }, 10000);
+    ok(!!nowBox, "панель «текущие работы» открылась и показывает текущий статус",
+       String(nowBox).slice(0, 100));
+    // полный журнал — за кликом: история не копится в основном виде (3.17)
+    const logBtn = await evalJs("(function(){var l=document.getElementById('logFull');if(!l)return null;l.click();return 1;})()");
+    ok(!!logBtn, "кнопка «показать весь журнал» есть");
+    const panel = await until(async () => {
+      const v = await evalJs("(function(){var p=document.getElementById('logLines');" +
+        "return p && !p.hidden ? (p.textContent||'') : null;})()");
       return (v && v.indexOf("помощник") >= 0) ? v : null;
     }, 10000);
-    ok(!!panel, "панель журнала открылась и показала строки из GET /log",
+    ok(!!panel, "полный журнал загружается из GET /log по кнопке",
        String(panel).slice(0, 100));
     const panelBtns = await evalJs("(function(){return JSON.stringify({" +
-      "copy:!!document.getElementById('logCopy'),save:!!document.getElementById('logSave')," +
+      "full:!!document.getElementById('logFull'),copy:!!document.getElementById('logCopy'),save:!!document.getElementById('logSave')," +
       "reload:!!document.getElementById('logReload')});})()");
-    eq(JSON.parse(panelBtns || "{}"), { copy: true, save: true, reload: true },
-       "в панели — кнопки «копировать», «скачать», «обновить»");
+    eq(JSON.parse(panelBtns || "{}"), { full: true, copy: true, save: true, reload: true },
+       "в панели — кнопки «весь журнал», «копировать», «скачать», «обновить»");
     const clickWhilePanel = await evalJs("(function(){var g=document.getElementById('goAuto');var r=g.getBoundingClientRect();" +
       "var el=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return el===g?1:(el&&el.id?el.id:String(el));})()");
     eq(clickWhilePanel, 1, "при открытой панели кнопка «искать» не перекрыта");
