@@ -791,7 +791,7 @@ function ensureQuery(auto){
     // план строится один раз на строку запроса; лестница — с первого шага.
     // Магазины реестра (3.12) — в плане: реестр меняется — план перестроится
     if (FP && (!state.plan || state.plan.raw !== state.query)){
-      state.plan = FP.buildPlan(state.query, { registry: state.registry });
+      state.plan = FP.buildPlan(state.query, { registry: state.registry, country: state.country });
       state.ladderStep = 0; state.stepOffered = null;
     }
     var tr = FC.translateQuery(state.query);
@@ -1685,7 +1685,7 @@ function loadRegistry(cb){
     state.registry = reg; state.registryAt = sig;
     if (changed && state.plan && FP && state.query){
       // магазины для прямого обхода выбирает планировщик — план перестроен
-      state.plan = FP.buildPlan(state.query, { registry: reg });
+      state.plan = FP.buildPlan(state.query, { registry: reg, country: state.country });
       renderPlan();
     }
     var sm = FR.summary(reg);
@@ -2176,7 +2176,7 @@ function runProductPages(){
     // цена, уже влитая в карточку выдачи или витрины, отдельной карточкой не дублируется
     if (!po || po.merged || !(po.price > 0) || !po.url || seenProductUrls[po.url]) return;
     var card = FS.productReportToOffer(po, ["клик по ссылке выдачи"]);
-    if (card) cards.push(card);
+    if (card){ card.__po = po; cards.push(card); }   // __po: слияние ниже решит, дубль это или самостоятельная карточка
   });
   if (cards.length) stage(4, "done");
   else if (state.pageOffers.length){
@@ -2227,7 +2227,6 @@ function runShops(){
 function runFilter(cmp, productCards, shopOffers){
   var offers = [];
   offers.push.apply(offers, shopOffers);
-  offers.push.apply(offers, productCards);
 
   var marketOffers = [], fallback = [];
   if (cmp) cmp.candidates.forEach(function(c){
@@ -2260,7 +2259,15 @@ function runFilter(cmp, productCards, shopOffers){
   // списке скрытых (прежде такие ссылки молча ждали очереди в резерве)
   if (state.plan && FP) fallback.forEach(function(c){ marketOffers.push(FS.serpCandidateToOffer(c)); });
   offers.push.apply(offers, marketOffers);
-  mergeVerified(offers);   // цена в карточке = цена на странице, куда она ведёт (3.12)
+  // слияние проверенных цен — ДО вставных карточек (3.19): цена со страницы
+  // вливается по адресу в предложение выдачи или витрины, а не в саму себя.
+  // Прежний порядок вливал её в собственную вставную карточку (она шла в списке
+  // первой) — и один магазин светился двумя строками: «со страницы» и прежней
+  // ценой витрины (заметил живой тест 3.18 на карточке с наличием)
+  mergeVerified(offers);
+  // отчёты страниц, не слившиеся ни в одно предложение (адрес изменился после
+  // переадресации, товара в выдаче нет) — самостоятельными карточками
+  offers.push.apply(offers, (productCards || []).filter(function(c){ return !c.__po || !c.__po.merged; }));
 
   // v15: прогонов несколько — берём первый, оставивший хотя бы одно предложение
   // с ценой. Карточки площадок/магазинов/вставленных страниц — доверенные
@@ -2379,6 +2386,143 @@ function brandModelIn(e, title){
          only(t).indexOf(only(e.model)) >= 0;
 }
 
+// ---- пересчёт в рубли (3.19, M5) и фильтры просмотра (M4) --------------------
+// Курсы приходит с /ping (помощник обновляет раз в неделю, ЦБ РФ); до первых
+// данных — вшитая таблица, пересчёт помечается «оценкой». Фильтры просмотра —
+// срез УЖЕ собранных предложений без нового обхода (дорожная карта M4): их
+// состояние живёт в state.viewFilter и сбрасывается новым поиском
+function curRates(){ return (state.rates && state.rates.rates) || null; }
+function isRubCur(o){
+  var c = String((o && o.currency) || "RUB").trim().toUpperCase();
+  return !c || c === "RUB" || c === "РУБ";
+}
+function rubOf(o){
+  if (!(o && o.price > 0)) return null;
+  return isRubCur(o) ? o.price : FS.rubApprox(o.price, o.currency, curRates());
+}
+function rubNote(){
+  return (state.rates && state.rates.fresh) ?
+    "пересчёт по курсу ЦБ РФ (обновляется раз в неделю)" :
+    "пересчёт по вшитой таблице курсов (оценка — курс обновится при подключении)";
+}
+function viewFilterActive(vf){
+  return !!(vf && ((vf.min !== "" && vf.min != null && isFinite(+vf.min)) ||
+                   (vf.max !== "" && vf.max != null && isFinite(+vf.max)) ||
+                   vf.verified || vf.noUsed || vf.sort !== "rel" ||
+                   (vf.off && Object.keys(vf.off).length)));
+}
+// ключ источника предложения — тот же, по которому строки сгруппированы в карточке
+function offerShopKey(o){
+  return (o.platform !== "web") ? (o.shopName || FS.hostOf(o.url) || "ссылка") : (FS.hostOf(o.url) || "ссылка");
+}
+function isUsedOffer(o){
+  if (FC.REFLAG.test(o.title || "")) return true;
+  return (o.flags || []).some(function(fl){ return /восстановленный|б\/у|б-у/i.test(fl); });
+}
+// срез карточек фильтрами просмотра: предложения вне диапазона, исключённые
+// площадки, непроверенные и б/у уходят из КАРТОЧКИ (карточка без предложений
+// скрывается целиком); исходные группы не трогаем — лестница и панель «мало
+// карточек» считают по полному итогу, фильтр — дело просмотра
+function applyViewFilters(cards, vf){
+  var out = cards.map(function(g){
+    if (!g) return null;
+    var srcs = g.srcs.filter(function(o){
+      var p = (o.price > 0 && o.available !== false) ? rubOf(o) : null;
+      if (isFinite(+vf.min) && +vf.min > 0 && (p == null || p < +vf.min)) return false;
+      if (isFinite(+vf.max) && +vf.max > 0 && (p == null || p > +vf.max)) return false;
+      if (vf.verified && !o.verified) return false;
+      if (vf.noUsed && isUsedOffer(o)) return false;
+      if (vf.off && vf.off[offerShopKey(o)]) return false;
+      return true;
+    });
+    if (!srcs.length) return null;
+    return (srcs.length === g.srcs.length) ? g : Object.assign({}, g, { srcs: srcs });
+  }).filter(Boolean);
+  var bestRub = function(g){
+    var m = Infinity;
+    g.srcs.forEach(function(o){ var p = (o.price > 0 && o.available !== false) ? rubOf(o) : null; if (p != null && p < m) m = p; });
+    return m === Infinity ? null : m;
+  };
+  if (vf.sort === "cheap" || vf.sort === "expensive"){
+    var priced = [], free = [];
+    out.forEach(function(g){ (bestRub(g) != null ? priced : free).push(g); });
+    priced.sort(function(a, b){ return vf.sort === "cheap" ? bestRub(a) - bestRub(b) : bestRub(b) - bestRub(a); });
+    out = priced.concat(free);
+  } else if (vf.sort === "verified"){
+    out = out.slice().sort(function(a, b){
+      var va = a.srcs.some(function(x){ return x.verified; }) ? 1 : 0;
+      var vb = b.srcs.some(function(x){ return x.verified; }) ? 1 : 0;
+      if (va !== vb) return vb - va;
+      return (b.ratio || 0) - (a.ratio || 0);
+    });
+  }
+  return out;
+}
+
+// полоса фильтров и сортировки (3.19, M4): над карточками; изменения считаются
+// по уже собранным предложениям — без нового обхода, как смена запроса
+var vfTimer = null;
+function renderFilterBar(shown, total){
+  var bar = document.createElement("div");
+  bar.className = "filterbar";
+  var vf = state.viewFilter || (state.viewFilter = { min: "", max: "", verified: false, noUsed: false, sort: "rel", off: {} });
+  // площадки для чипов: популярные по числу предложений текущего итога
+  var counts = {};
+  (state.lastRender ? state.lastRender.offers : []).forEach(function(o){
+    var k = offerShopKey(o);
+    counts[k] = (counts[k] || 0) + 1;
+  });
+  var top = Object.keys(counts).sort(function(a, b){ return counts[b] - counts[a]; }).slice(0, 6);
+  bar.innerHTML =
+    "<span class='b'>фильтры:</span>" +
+    "<label class='fl'>цена от <input type='number' min='0' step='100' id='vfMin' placeholder='0' value='" + esc(vf.min) + "'></label>" +
+    "<label class='fl'>до <input type='number' min='0' step='100' id='vfMax' placeholder='∞' value='" + esc(vf.max) + "'> ₽" +
+      "<span class='dim' id='vfRubNote' title='" + rubNote() + "'>валютные — с пересчётом</span></label>" +
+    "<label class='fl'><input type='checkbox' id='vfVerified'" + (vf.verified ? " checked" : "") + "> только проверенные цены</label>" +
+    "<label class='fl'><input type='checkbox' id='vfNoUsed'" + (vf.noUsed ? " checked" : "") + "> без б/у</label>" +
+    "<label class='fl'>сортировка <select id='vfSort'>" +
+      "<option value='rel'" + (vf.sort === "rel" ? " selected" : "") + ">по релевантности</option>" +
+      "<option value='cheap'" + (vf.sort === "cheap" ? " selected" : "") + ">дешевле</option>" +
+      "<option value='expensive'" + (vf.sort === "expensive" ? " selected" : "") + ">дороже</option>" +
+      "<option value='verified'" + (vf.sort === "verified" ? " selected" : "") + ">проверенные сначала</option>" +
+    "</select></label>" +
+    (top.length > 1
+      ? "<span class='fl'><span class='b'>площадки:</span> " + top.map(function(k){
+          return "<button type='button' class='sbtn" + ((vf.off && vf.off[k]) ? " ghost" : "") +
+            "' data-shop='" + esc(k) + "' title='скрыть/вернуть предложения площадки'>" + esc(k) + "</button>";
+        }).join(" ") + "</span>"
+      : "") +
+    "<span class='dim' id='vfCount'>показано " + shown + " из " + total + " карточек</span>";
+  // ввод не перерисовывает сразу: набор цифр не должен мигать карточками.
+  // Поля ищем внутри bar: в документ он попадает ПОСЛЕ возврата отсюда
+  var reapply = function(){
+    clearTimeout(vfTimer);
+    vfTimer = setTimeout(function(){
+      if (!state.lastRender) return;
+      renderResults(state.lastRender.offers, state.lastRender.f);
+    }, 250);
+  };
+  var num = function(id){ var el = bar.querySelector("#" + id); return el ? String(el.value).replace(/[^\d]/g, "").slice(0, 9) : ""; };
+  var minEl = bar.querySelector("#vfMin"), maxEl = bar.querySelector("#vfMax");
+  if (minEl) minEl.addEventListener("input", function(){ vf.min = num("vfMin"); reapply(); });
+  if (maxEl) maxEl.addEventListener("input", function(){ vf.max = num("vfMax"); reapply(); });
+  var vEl = bar.querySelector("#vfVerified");
+  if (vEl) vEl.addEventListener("change", function(){ vf.verified = vEl.checked; reapply(); });
+  var uEl = bar.querySelector("#vfNoUsed");
+  if (uEl) uEl.addEventListener("change", function(){ vf.noUsed = uEl.checked; reapply(); });
+  var sEl = bar.querySelector("#vfSort");
+  if (sEl) sEl.addEventListener("change", function(){ vf.sort = sEl.value; reapply(); });
+  bar.querySelectorAll("button[data-shop]").forEach(function(b){
+    b.addEventListener("click", function(){
+      var k = b.getAttribute("data-shop");
+      vf.off = vf.off || {};
+      if (vf.off[k]) delete vf.off[k]; else vf.off[k] = 1;
+      reapply();
+    });
+  });
+  return bar;
+}
+
 function renderResults(offers, f){
   var out = $("out");
   out.innerHTML = "";
@@ -2387,6 +2531,7 @@ function renderResults(offers, f){
   statsEl.innerHTML = "";
   var hid = $("hid");
   if (hid) hid.innerHTML = "";
+  state.lastRender = { offers: offers, f: f };   // фильтры просмотра (M4) перерисовывают итог без обхода
 
   if (!offers.length){
     // пусто: считаем, по каким причинам фильтр всё спрятал, и говорим это прямо
@@ -2491,11 +2636,31 @@ function renderResults(offers, f){
   var mainCards = order.filter(function(g){ return g.verdict === "main" && priced(g); });
   var restCards = order.filter(function(g){ return g.verdict !== "main" || !priced(g); });
 
+  // ---- фильтры и сортировка просмотра (3.19, M4) ------------------------------
+  // Срез уже собранных предложений: обхода нет, считается на клиенте — этим
+  // фильтры заменяют главный нынешний способ сузить выдачу, смену запроса с
+  // новым полным обходом. Полный итог остаётся в mainCards: лестница и панель
+  // «мало карточек» смотрят на него, а не на выбранный пользователем срез
+  var vf = state.viewFilter || {};
+  var vfOn = viewFilterActive(vf);
+  var vMain = vfOn ? applyViewFilters(mainCards, vf) : mainCards;
+  var vRest = vfOn ? applyViewFilters(restCards, vf) : restCards;
+  if (mainCards.length || restCards.length)
+    out.appendChild(renderFilterBar(vMain.length + vRest.length, mainCards.length + restCards.length));
+
   var medLine = document.createElement("div");
   medLine.className = "stats";
   var meds = Object.keys(f.medians || {}).map(function(cur){
     return "<span class='b ok'>медиана " + cur + ": " + fmtPrice(f.medians[cur], cur) + "</span>";
   });
+  // единая медиана в рублях (3.19, M5): когда есть цены в разных валютах,
+  // сравнивать их можно только приведёнными — иначе медиана «устное упражнение»
+  var rubPrices = offers.map(function(o){ return (o.price > 0 && o.available !== false) ? rubOf(o) : null; })
+    .filter(function(x){ return x != null; }).sort(function(a, b){ return a - b; });
+  var hasForeign = offers.some(function(o){ return o.price > 0 && !isRubCur(o); });
+  if (rubPrices.length && (hasForeign || (f.medians && Object.keys(f.medians).length > 1)))
+    meds.push("<span class='b ok' title='" + rubNote() + "'>медиана ₽ (с пересчётом): " +
+              fmtPrice(rubPrices[Math.floor((rubPrices.length - 1) / 2)], "RUB") + "</span>");
   medLine.innerHTML = meds.join(" ") +
     "<span class='b'>товаров: " + order.length + "</span>" +
     "<span class='b'>предложений: " + offers.length + "</span>" +
@@ -2522,18 +2687,29 @@ function renderResults(offers, f){
                 o.priceVia === "market" ? "<span class='ec-tag' title='цена с витрины площадки — на странице товара может отличаться'>маркетплейс</span>" :
                 o.priceVia === "shop" ? "<span class='ec-tag' title='цена с витрины магазина — на странице товара может отличаться'>витрина магазина</span>" :
                 o.priceVia === "snippet" ? "<span class='ec-tag dim' title='цена из текста выдачи поисковика — на странице товара не проверена'>≈ из выдачи</span>" : "";
+      // наличие — заметное поле (живой тест 3.18: его не было видно): цена,
+      // проверенная на странице, несёт и наличие — пишем его рядом с ценой;
+      // «нет в наличии» — вместо цены: снятый товар остаётся виден, последняя
+      // известная цена в подсказке, но не выглядит покупаемым
+      var availTag = "";
+      if (o.available === false)
+        availTag = "<span class='ec-tag warn' title='товар снят с продажи — на момент проверки страницы его не было в наличии'>нет в наличии</span>";
+      else if (o.available === true && o.priceVia === "page")
+        availTag = "<span class='ec-tag ok' title='наличие проверено на самой странице товара'>в наличии ✓</span>";
       var who = o.platform !== "web" ? (engineName(o.shopName) || FS.hostOf(o.url)) : (FS.hostOf(o.url) || "ссылка");
-      // «нет в наличии» — вместо цены (3.18): снятый товар остаётся виден,
-      // последняя известная цена в подсказке, но не выглядит покупаемым
       var priceHtml = o.available === false
         ? "<span class='ec-price dim' title='снято с продажи; последняя известная цена: " +
-          esc(fmtPrice(o.price, o.currency)) + "'>нет в наличии</span>"
+          esc(fmtPrice(o.price, o.currency)) + "'>—</span>"
         : (o.price ? "<span class='ec-price price'>" + approx + " " + esc(fmtPrice(o.price, o.currency)) + "</span>"
                    : "<span class='ec-price price dim'>—</span>");
+      // «≈ N ₽» рядом с долларовой/евро ценой (3.19, M5): сравнивать цены
+      // можно без устного пересчёта в голове; курс — оценка, потому «≈»
+      var rub = (o.price > 0 && o.available !== false && !isRubCur(o)) ? FS.rubApprox(o.price, o.currency, curRates()) : null;
+      var rubHtml = rub ? " <span class='ec-approx' title='" + rubNote() + "'>≈ " + esc(fmtPrice(rub, "RUB")) + "</span>" : "";
       return "<a class='ec-src' href='" + esc(safeUrl(o.url)) + "' target='_blank' rel='noopener noreferrer' title='" +
         esc(String(o.title || "").slice(0, 140)) + "'>" +
         "<span class='ec-shop'>" + esc(who) + "</span>" +
-        priceHtml + tag + "</a>";
+        priceHtml + rubHtml + tag + availTag + "</a>";
     }
     var srcGroups = {};
     g.srcs.slice().sort(function(a, b){
@@ -2558,10 +2734,15 @@ function renderResults(offers, f){
       var med = prices.length ? prices[Math.floor((prices.length - 1) / 2)] : null;
       var allOut = list.every(function(o){ return o.available === false; });
       var anyVerified = list.some(function(o){ return o.verified; });
+      // медиана в чужой валюте — с пересчётом в рубли рядом (3.19, M5)
+      var medCur = (list[0] && list[0].currency) || "RUB";
+      var medRub = (med && !isRubCur({ currency: medCur })) ? FS.rubApprox(med, medCur, curRates()) : null;
       return "<details class='ec-grp'><summary title='все предложения источника — клик раскрывает список со ссылками'>" +
         "<span class='ec-shop'>" + esc(k) + "</span>" +
         (allOut ? "<span class='ec-price dim'>нет в наличии</span>"
-                : (med ? "<span class='ec-price'>" + esc(fmtPrice(med, list[0].currency)) + "</span>" : "<span class='ec-price dim'>—</span>")) +
+                : (med ? "<span class='ec-price'>" + esc(fmtPrice(med, medCur)) + "</span>" +
+                         (medRub ? " <span class='ec-approx' title='" + rubNote() + "'>≈ " + esc(fmtPrice(medRub, "RUB")) + "</span>" : "")
+                        : "<span class='ec-price dim'>—</span>")) +
         "<span class='ec-tag'>" + list.length + " предл. · медиана</span>" +
         (anyVerified ? "<span class='ec-tag ok' title='среди предложений есть цена, проверенная на самой странице товара'>✓</span>" : "") +
         "</summary>" + list.map(offerRow).join("") + "</details>";
@@ -2575,6 +2756,12 @@ function renderResults(offers, f){
     var whyLine = g.verdict !== "main"
       ? "<div class='why'>" + esc(g.reason || "похожая: неполное совпадение с запросом") + "</div>" : "";
     var hasPriced = g.srcs.some(function(x){ return x.price > 0; });
+    // наличие карточки — сводкой в мета-строке (живой тест 3.18: поле наличия
+    // не было видно): все сняты — честная пометка; проверено на странице — ✓
+    var gAllOut = g.srcs.length > 0 && g.srcs.every(function(x){ return x.available === false; });
+    var gAvailOk = g.srcs.some(function(x){ return x.available === true && x.priceVia === "page"; });
+    var availMeta = gAllOut ? " · <span class='warn'>нет в наличии</span>" :
+                    (gAvailOk ? " · <span class='ok'>наличие проверено ✓</span>" : "");
     var modelLineHtml = (g.line && g.line.label)
       ? "<div class='ec-model'>модель: <b>" + esc(g.line.label) + "</b>" +
         (g.other ? " <span class='warn'>— другая модель, в запросе «" + esc(qline.label) + "»</span>" : "") + "</div>" : "";
@@ -2593,7 +2780,7 @@ function renderResults(offers, f){
         whyLine +
         "<div class='ec-meta'>" + (verified ? "проверенная карточка товара · " : (hasPriced ? "цены не проверены на страницах товаров · " : "")) +
           "источников: " + g.srcs.length +
-          (state.usedFallback ? " · фолбэк" : "") + "</div>" +
+          (state.usedFallback ? " · фолбэк" : "") + availMeta + "</div>" +
         ((g.flags.length || extra.length) ? "<div class='badges'>" + extra.concat(g.flags.slice(0, 3)).map(function(x){
           return "<span class='b" + (/дороже рынка|сверь|не проверено/i.test(x) ? " warn" : "") + "'>" + esc(x) + "</span>";
         }).join("") + "</div>" : "") +
@@ -2613,21 +2800,22 @@ function renderResults(offers, f){
     }
     return c;
   }
-  mainCards.forEach(function(g){ out.appendChild(ecCardEl(g)); });
-  if (!mainCards.length && restCards.length){
+  vMain.forEach(function(g){ out.appendChild(ecCardEl(g)); });
+  if (!vMain.length && vRest.length){
     var empty = document.createElement("div");
     empty.className = "fatal";
-    empty.innerHTML = "товаров с ценой не нашлось — карточки без цены собраны ниже" +
+    empty.innerHTML = "под фильтры не подошло ни одной карточки с ценой" +
+      (vfOn ? " — ослабь фильтры над карточками" : " — карточки без цены собраны ниже") +
       "<div style='margin-top:6px;font-size:12.5px;color:var(--ink3)'>цена в основных карточках — подтверждённая: со страницы товара или витрины площадки</div>";
     out.appendChild(empty);
   }
-  if (restCards.length){
-    var noPriceN = restCards.filter(function(g){ return g.verdict === "main"; }).length;
+  if (vRest.length){
+    var noPriceN = vRest.filter(function(g){ return g.verdict === "main"; }).length;
     var d = document.createElement("details");
     d.className = "restbox";
-    d.innerHTML = "<summary>похожие на запрос: " + (restCards.length - noPriceN) +
+    d.innerHTML = "<summary>похожие на запрос: " + (vRest.length - noPriceN) +
       (noPriceN ? " · без цены: " + noPriceN : "") + " (свёрнуто)</summary>";
-    restCards.forEach(function(g){ d.appendChild(ecCardEl(g)); });
+    vRest.forEach(function(g){ d.appendChild(ecCardEl(g)); });
     out.appendChild(d);
   }
 
@@ -2649,8 +2837,9 @@ function renderResults(offers, f){
   }
 
   // мало карточек с ценой — предложить, как собрать больше (живой тест 3.15):
-  // шаги лестницы ослабления и ручные заходы, похожие товары уже показаны выше
-  if (mainCards.length < 3){
+  // шаги лестницы ослабления и ручные заходы, похожие товары уже показаны выше.
+  // Срез фильтрами просмотра — не повод смягчать запрос: считаем по полному итогу
+  if (!vfOn && mainCards.length < 3){
     var p2 = state.plan;
     var stepsLeft = p2 && p2.ladder && p2.ladder.ru ? p2.ladder.ru.slice(state.ladderStep + 1) : [];
     var stepBtns = stepsLeft.map(function(st, i){
@@ -2792,6 +2981,17 @@ function startSearch(){
   clearTimeout(suggestTimer);
   var sg = $("sugg");
   if (sg) sg.hidden = true;
+  // переиспользование сбора при уточнении (3.19, M7): сущности нового запроса
+  // пересекаются со старым («sava al 7 pro» → «sava a7l») — товары те же,
+  // страницы уже собраны: отчёты выдач и проверенные цены переносим, обходим
+  // только новое. Смена товара — всё с нуля, как раньше; старые предложения
+  // план нового запроса оценивает заново — нерелевантные он скроет сам
+  var carry = (FP && state.query && FP.isRefinement(state.query, q)) ? {
+    pages: state.pages.slice(), pastedIds: state.pastedIds.slice(),
+    pageOffers: state.pageOffers.slice(), pageOffersBy: Object.assign({}, state.pageOffersBy),
+    pageChecked: Object.assign({}, state.pageChecked), checkedOffers: state.checkedOffers.slice(),
+    aiAnswers: state.aiAnswers.slice(), reviews: Object.assign({}, state.reviews)
+  } : null;
   state.pages = []; state.pastedIds = []; state.openedIds = []; state.autos = {};
   state.pageOffers = []; state.pageOffersBy = {}; state.verifyNotes = 0;   // проверка цен — заново
   state.pageChecked = {}; state.stores = {}; state.corrected = ""; state.variants = [];
@@ -2808,7 +3008,18 @@ function startSearch(){
   state.autoStepped = false;    // авто-шаг лестницы — один на запуск поиска (3.18)
   state.tFirstPrice = 0;        // метрика времени до первой проверенной цены (3.18)
   state.searchStartedAt = Date.now();
+  state.viewFilter = { min: "", max: "", verified: false, noUsed: false, sort: "rel", off: {} };   // фильтры просмотра — заново (M4)
   state.lastFilter = null; state.note = "";
+  if (carry){
+    state.pages = carry.pages; state.pastedIds = carry.pastedIds;
+    state.pageOffers = carry.pageOffers; state.pageOffersBy = carry.pageOffersBy;
+    state.pageChecked = carry.pageChecked; state.checkedOffers = carry.checkedOffers;
+    state.aiAnswers = carry.aiAnswers; state.reviews = carry.reviews;
+    addLog("уточнение запроса: переношу сбор прошлого поиска — отчётов " + carry.pages.length +
+           ", проверенных цен " + carry.pageOffers.length + ", ИИ-ответов " + carry.aiAnswers.length +
+           " (план нового запроса оценит их заново)");
+    courier("уточнение — проверенные цены прошлого поиска доезжают сами, обход идёт по новому тексту");
+  }
   stopShuttle();        // шаттл прежнего поиска больше не нужен
   stopHelper();         // помощник прежнего поиска — тоже (он закроет браузер)
   state.helperReady = false;
@@ -3196,11 +3407,14 @@ function askGeoCity(){
     helperJson("POST", "/geo", { lat: pos.coords.latitude, lon: pos.coords.longitude }).then(function(j){
       if (!j || !j.city) return;
       state.region = String(j.city).slice(0, 80);
+      state.country = String(j.country || "").toUpperCase().slice(0, 2);
+      if (state.country) try { localStorage.setItem("fsCountry", state.country); } catch(e){}
       var f = $("region");
       if (f) f.value = state.region;
       try { localStorage.setItem("fsRegion", state.region); } catch(e){}
       addLog("геолокация: город — " + esc(state.region) +
-             " (магазины рядом и выдача Авито по городу; город меняется в поле «регион»)");
+             " (магазины рядом и выдача Авито по городу; город меняется в поле «регион»)" +
+             (state.country ? "; страна — " + esc(state.country) + " (подсказки площадок в Google — по ней)" : ""));;
       renderStatus();
     }, function(){});
   }, function(){}, { timeout: 15000, maximumAge: 600000 });
@@ -3214,6 +3428,7 @@ function initAppMode(){
       if (!j || !j.fsHelper || !j.app) return;   // обычный локальный сервер — не помощник
       state.appMode = true;
       state.appInfo = j;
+      if (j.rates) state.rates = j.rates;   // курсы для пересчёта в рубли (M5)
       if (Ch) Ch.HELPER.base = "";               // тот же origin: /search, /job, /cancel — относительные
       try { window.history.replaceState(null, "", "/"); } catch(e){}   // без «index.html» в адресе
       renderAppBar();
@@ -3394,9 +3609,24 @@ function renderAppBar(){
   }
   bar.innerHTML = "<span>" + line + "</span>" +
     "<span class='appdl' id='appDl' hidden></span>" + sel +
+    "<button type='button' class='appj' id='appTabs' title='окно приложения — во весь экран: у Chrome исчезает полоса вкладок, и фоновые вкладки обхода не видны вовсе; повторный клик — обычное окно'>" +
+      (state.winFull ? "вкладки: показать" : "вкладки: скрыть") + "</button>" +
     "<button type='button' class='appj' id='appLog' title='журнал помощника — для отладки: скопировать или скачать'>журнал</button>" +
     "<button type='button' class='appx' id='appExit'>закрыть</button>";
   bar.hidden = false;
+  var tabsBtn = $("appTabs");
+  if (tabsBtn) tabsBtn.addEventListener("click", function(){
+    // «спрятать вкладки обхода» (живой тест 3.18): невидимых вкладок в видимом
+    // окне у Chrome нет, но во весь экран нет и полосы вкладок — обход невидим.
+    // Состояние спрашивает и переключает сам помощник: и Esc/F11 не рассинхронят
+    helperJson("POST", "/window", {}).then(function(j){
+      if (!j || !j.windowState) return;
+      state.winFull = j.windowState === "fullscreen";
+      renderAppBar();
+      addLog(state.winFull ? "окно — во весь экран: полоса вкладок скрыта, обход не виден (обратно — кнопка или F11/Esc)" :
+                             "окно приложения — обычное: вкладки обхода видны в полосе");
+    }, function(e){ addLog("переключить окно не удалось: " + esc(String(e && e.message || e)), "warn"); });
+  });
   var ex = $("appExit");
   if (ex) ex.addEventListener("click", appShutdown);
   var jb = $("appLog");
@@ -3559,6 +3789,7 @@ function appHeartbeat(){
       return r.ok ? r.json() : null;
     }, function(){ return null; }).then(function(j){
       if (!j) return;
+      if (j.rates) state.rates = j.rates;   // курсы (M5): помощник обновляет раз в неделю
       if (j.update && j.update.version && (!state.appInfo || !state.appInfo.update)){
         state.appInfo = j;
         addLog("вышла версия приложения " + esc(j.update.version) + " — скачать: " +
@@ -3637,12 +3868,15 @@ document.addEventListener("click", function(e){
   }
   else if (act === "corrected"){ $("q").value = state.corrected; startSearch(); }   // искать по исправленному запросу
 });
-// город пользователя: магазины рядом и уточнение запроса (помнится в браузере)
+// город пользователя: магазины рядом и уточнение запроса (помнится в браузере);
+// страна — с геолокации: по ней выбирается площадка в подсказке Google (Amazon
+// в России не работает — живой тест 3.18)
 (function(){
   var r = $("region");
   if (!r) return;
   try { r.value = localStorage.getItem("fsRegion") || ""; } catch(e){}
   state.region = r.value.trim();
+  try { state.country = String(localStorage.getItem("fsCountry") || "").toUpperCase().slice(0, 2); } catch(e){}
 })();
 // этап 0: контрольный запрос — подставить и искать; диалект — отметка о проверке
 (function(){

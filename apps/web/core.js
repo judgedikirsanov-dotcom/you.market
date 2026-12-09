@@ -718,6 +718,17 @@ function plural(n, one, few, many){
   var form = (m10 === 1 && m100 !== 11) ? one : (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) ? few : many;
   return n + " " + form;
 }
+// пересчёт цены в рубли (3.19, M5): таблица статичная, обновляет помощник раз в
+// неделю (ЦБ РФ); rates — {USD: 81.5, …} или null. Рубли возвращаются как есть,
+// незнакомая валюта — null («не знаем» — не врём). Пересчёт — ОЦЕНКА: курс дня,
+// а не курс банка пользователя — потому рядом с ценой стоит «≈»
+function rubApprox(price, currency, rates){
+  if (!(price > 0) || !rates) return null;
+  var cur = String(currency || "RUB").trim().toUpperCase();
+  if (!cur || cur === "RUB" || cur === "РУБ") return price;
+  var r = parseFloat(rates[cur]);
+  return (isFinite(r) && r > 0) ? Math.round(price * r) : null;
+}
 // ключ совпадения — сам адрес (без схемы, «www.», решётки и слэша в конце):
 // «подтверждено двумя источниками» — это одна и та же ссылка, найденная дважды.
 // Прежний ключ «домен + два первых слова названия» склеивал разные товары
@@ -1144,7 +1155,7 @@ var FSCore = {
   extractJsonLd: extractJsonLd, extractOg: extractOg, priceFromLd: priceFromLd,
   availabilityFromLd: availabilityFromLd,
   // сравнение и конвертация
-  compareHits: compareHits, hostOf: hostOf, keyOf: keyOf, priceFromText: priceFromText, plural: plural,
+  compareHits: compareHits, hostOf: hostOf, keyOf: keyOf, priceFromText: priceFromText, plural: plural, rubApprox: rubApprox,
   detectSource: detectSource, parseBySource: parseBySource,
   serpCandidateToOffer: serpCandidateToOffer, marketCardToOffer: marketCardToOffer,
   productHtmlToOffer: productHtmlToOffer, productReportToOffer: productReportToOffer,

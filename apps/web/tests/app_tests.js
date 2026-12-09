@@ -51,7 +51,7 @@ async function until(fn, ms, step){
 // ---- поддельный помощник: страница + API на одном адресе --------------------------
 const UI = ["index.html", "app.js", "bridge-lib.js", "filter-core.js", "core.js",
             "registry.js", "planner.js", "shuttle.js", "channels.js", "version.json"];
-const seen = { search: null, shutdown: 0, uiPings: 0, pings: 0, browser: null, logGets: 0, logPosts: [] };
+const seen = { search: null, searches: [], shutdown: 0, uiPings: 0, pings: 0, browser: null, logGets: 0, logPosts: [], window: null };
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "version.json"), "utf8")).version;
 // настоящая картинка 120x120 (валидный JPEG, серый) — карточка должна показать
 // <img class='ec-th'>, а не плейсхолдер с буквой
@@ -106,7 +106,9 @@ function startServer(){
                               // истории на странице, капченные — в конец очереди
                               history: [{ ts: Date.now(), text: "старый запрос для чипов" }],
                               engines: { yandex: { ok: 3, err: 0, block: 0 }, bing: { ok: 1, err: 2, block: 3 } },
-                              running: false, update: null });
+                              running: false, update: null,
+                              // курсы для пересчёта в рубли (3.19, M5)
+                              rates: { base: "RUB", at: Date.now(), fresh: true, rates: { USD: 81.5, EUR: 95.2 } } });
         }
         if (u.pathname.indexOf("/img/") === 0){
           res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": IMG_JPEG.length, "Cache-Control": "no-store" });
@@ -134,8 +136,23 @@ function startServer(){
                               { seq: 3, id: "yandex", state: "product",
                                 url: "https://shop-1.example/products/sava-a7l-1",
                                 title: Q + " — вариант 1, велосипед горный Stels 27,5 (страница товара)",
-                                price: 51990, currency: "RUB",
-                                img: IMG_URL + "1.jpg", via: "jsonld", ms: 900 }
+                                price: 51990, currency: "RUB", available: true,
+                                img: IMG_URL + "1.jpg", via: "jsonld", ms: 900 },
+                              // долларовая цена (3.19, M5): рядом с ней страница
+                              // показывает «≈ N ₽» по курсу из /ping; наличие —
+                              // проверено на странице (замечание живого теста 3.18)
+                              { seq: 4, id: "yandex", state: "product",
+                                url: "https://shop-2.example/products/sava-a7l-2",
+                                title: Q + " — вариант 2, велосипед горный Stels 27,5 (страница товара)",
+                                price: 700, currency: "USD", available: true,
+                                img: IMG_URL + "2.jpg", via: "jsonld", ms: 800 },
+                              // снятый с продажи (3.18): в строке — «нет в наличии»
+                              // вместо цены, у карточки — сводка наличия
+                              { seq: 5, id: "yandex", state: "product",
+                                url: "https://shop-3.example/products/sava-a7l-3",
+                                title: Q + " — вариант 3, велосипед горный Stels 27,5 (страница товара)",
+                                price: 52990, currency: "RUB", available: false,
+                                img: IMG_URL + "3.jpg", via: "jsonld", ms: 700 }
                             ] });
         }
         return sendFile();
@@ -147,7 +164,10 @@ function startServer(){
           let j = null;
           try { j = JSON.parse(body); } catch (e){}
           if (u.pathname === "/search"){
+            // все POST /search по порядку: авто-шаг лестницы (3.18) шлёт свой
+            // план после первого — тест смотрит именно первый
             seen.search = j;
+            seen.searches.push(j);
             return json(202, { sid: "app1", accepted: true, total: 1 });
           }
           if (u.pathname === "/cancel") return json(200, { cancelled: true });
@@ -159,6 +179,11 @@ function startServer(){
           if (u.pathname === "/browser"){
             seen.browser = j;
             return json(200, { browser: { ok: true, name: "поддельный Chrome", version: "2.0" } });
+          }
+          if (u.pathname === "/window"){
+            // окно во весь экран (3.19): кнопка «вкладки: скрыть» на странице
+            seen.window = j || {};
+            return json(200, { windowState: "fullscreen" });
           }
           if (u.pathname === "/shutdown"){
             seen.shutdown++;
@@ -248,7 +273,7 @@ async function run(){
     const clickOk = await evalJs("(function(){var g=document.getElementById('goAuto');var r=g.getBoundingClientRect();" +
       "var el=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return el===g?1:(el&&el.id?el.id:String(el));})()");
     eq(clickOk, 1, "во время поиска кнопка «искать» не перекрыта — клики работают");
-    const search = await until(() => seen.search ? seen.search : null, 10000);
+    const search = await until(() => seen.searches.length ? seen.searches[0] : null, 10000);
     ok(!!search, "план ушёл в POST /search на тот же адрес");
     ok(!!search && search.q === Q, "в плане — запрос", JSON.stringify(search && search.q));
     ok(!!search && Array.isArray(search.sources) && search.sources.length >= 3 &&
@@ -315,6 +340,60 @@ async function run(){
       ok(g.w >= Math.min(700, g.mw - 40), "карточка адаптивной ширины (" + g.w + " из " + g.mw + " колонки)",
          "w=" + g.w + " mw=" + g.mw);
     }
+
+    console.log("наличие, валюты и фильтры (3.19)");
+    // наличие — заметное поле (живой тест 3.18: «не увидел поля наличие»):
+    // проверенная на странице — метка «в наличии ✓», снятая — «нет в наличии»
+    const usdRow = await until(async () => {
+      const v = await evalJs("(function(){var s=document.querySelector(\"#out .ec-src[href*='shop-2.example']\");" +
+        "return s?{txt:s.textContent,has:s.textContent.indexOf('в наличии')>=0}:null;})()");
+      return (v && v.has && /700/.test(v.txt)) ? v : null;
+    }, 10000);
+    ok(!!usdRow, "строка магазина: цена $700 с меткой наличия «в наличии ✓»", String(usdRow && usdRow.txt).slice(0, 160));
+    const rub = await evalJs("(function(){var s=document.querySelector(\"#out .ec-src[href*='shop-2.example']\");" +
+      "return s?JSON.stringify({rub:/≈\\s*57\\s*050/.test(s.textContent)}):null;})()");
+    ok(JSON.parse(rub || "null") && JSON.parse(rub).rub === true,
+       "пересчёт в рубли: рядом с $700 — «≈ 57 050 ₽» по курсу из /ping (M5)", String(rub));
+    const outRow = await evalJs("(function(){var s=document.querySelector(\"#out .ec-src[href*='shop-3.example']\");" +
+      "return s?{out:s.textContent.indexOf('нет в наличии')>=0}:null;})()");
+    ok(!!outRow && outRow.out, "снятое с продажи: в строке — «нет в наличии» (3.18)");
+    const cardAvail = await evalJs("(function(){var m=document.querySelector('#out .card.ec .ec-meta');" +
+      "return m?m.textContent:'';})()");
+    ok(/наличие проверено/.test(String(cardAvail)), "карточка: сводка наличия в мета-строке («наличие проверено ✓»)",
+       String(cardAvail).slice(0, 120));
+    // фильтры и сортировка (M4): полоса над карточками, цена режет без обхода
+    const hasBar = await evalJs("!!document.querySelector('.filterbar')");
+    ok(hasBar === true, "полоса фильтров показана над карточками");
+    await evalJs("(function(){var i=document.getElementById('vfMax');if(!i)return 0;" +
+      "i.value='52500';i.dispatchEvent(new Event('input'));return 1;})()");
+    const filtered = await until(async () => {
+      const gone = await evalJs("!document.querySelector(\"#out .ec-src[href*='shop-2.example']\")");
+      return gone ? true : null;
+    }, 8000);
+    ok(!!filtered, "фильтр цены «до 52 500 ₽»: долларовая строка (≈57 050 ₽) ушла без обхода");
+    const kept = await evalJs("!!document.querySelector(\"#out .ec-src[href*='shop-1.example']\")");
+    ok(kept === true, "фильтр цены: строка в бюджете осталась");
+    const shown = await evalJs("(function(){var c=document.getElementById('vfCount');return c?c.textContent:'';})()");
+    ok(/показано/.test(String(shown)), "полоса показывает счётчик среза: " + String(shown).trim());
+    await evalJs("(function(){var i=document.getElementById('vfMax');if(!i)return 0;" +
+      "i.value='';i.dispatchEvent(new Event('input'));return 1;})()");
+    const restored = await until(async () => {
+      const back = await evalJs("!!document.querySelector(\"#out .ec-src[href*='shop-2.example']\")");
+      return back ? true : null;
+    }, 8000);
+    ok(!!restored, "сброс цены возвращает строки без нового обхода");
+    // «спрятать вкладки обхода» (замечание живого теста 3.18): кнопка в плашке,
+    // во весь экран у Chrome нет полосы вкладок — обход невидим
+    const tabsLabel1 = await evalJs("(function(){var b=document.getElementById('appTabs');return b?b.textContent:'';})()");
+    ok(/вкладки: скрыть/.test(String(tabsLabel1)), "в плашке — кнопка «вкладки: скрыть»", String(tabsLabel1));
+    await evalJs("(function(){var b=document.getElementById('appTabs');if(b)b.click();return 1;})()");
+    const winCalled = await until(() => seen.window !== null ? seen.window : null, 8000);
+    ok(!!winCalled, "кнопка отправила POST /window (окно — во весь экран)");
+    const tabsLabel2 = await until(async () => {
+      const v = await evalJs("(function(){var b=document.getElementById('appTabs');return b?b.textContent:'';})()");
+      return /вкладки: показать/.test(String(v)) ? v : null;
+    }, 8000);
+    ok(!!tabsLabel2, "после переключения кнопка честно сменилась на «вкладки: показать»", String(tabsLabel2));
 
     console.log("журнал для отладки: панель в потоке, кнопки, ошибки страницы");
     // кнопка «журнал» в плашке открывает панель В ПОТОКЕ (не поверх страницы):

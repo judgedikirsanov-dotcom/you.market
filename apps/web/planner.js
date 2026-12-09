@@ -330,9 +330,15 @@ function buildPlan(raw, opts){
     };
     // имена площадок прямо в запросе поисковика (3.11): выдача сразу ведёт на
     // карточки товаров — кликовому проходу не надо искать их по всей выдаче.
-    // Б/у ищет на Авито, новое — Ozon/WB; Google — по-английски с Amazon
+    // Б/у ищет на Авито, новое — Ozon/WB; Google — по-английски, но площадка
+    // в подсказке — по СТРАНЕ пользователя (живой тест 3.18): Amazon в России
+    // не работает, и запрос «… amazon» приводил к нерелевантным ссылкам.
+    // Страна неизвестна — считаем РФ: продукт русскоязычный и площадки в
+    // маршруте российские; за границей геолокация даёт страну — там Amazon
+    var abroad = !!(opts.country && opts.country !== "RU");
     queries.serpRu = queries.market + (intent === "used" ? " avito ozon" : " ozon wildberries");
-    queries.serpEn = queries.marketEn + (intent === "used" ? " craigslist" : " amazon");
+    queries.serpEn = queries.marketEn + (intent === "used" ? (abroad ? " craigslist" : " avito")
+                                                            : (abroad ? " amazon" : " ozon"));
     ladder = { ru: buildLadder(ents, "ru", intent), en: buildLadder(ents, "en", intent) };
   } else {
     // «выбрать» и «изучить»: вопрос ищется как написан — «какой детский
@@ -348,7 +354,7 @@ function buildPlan(raw, opts){
   sources.forEach(function(id){ urls[id] = coreBuildUrl(id, engineQuery({ queries: queries, ladder: ladder }, id, 0)); });
   var plan = {
     raw: String(raw == null ? "" : raw), normalized: norm, layoutFixed: fixed, phrase: phrase,
-    intent: intent, intentRu: INTENT_RU[intent], entities: ents,
+    intent: intent, intentRu: INTENT_RU[intent], entities: ents, abroad: abroad,
     queries: queries, ladder: ladder, sources: sources, urls: urls, shoppingUrl: null,
     // запрос про сам аксессуар (чехол, кабель) — правило аксессуара не применяется
     accessoryQuery: !!(ents.categoryRu && (ACC_RU.test(ents.categoryRu) || FC.ACCESSORY.test(ents.category))),
@@ -672,12 +678,40 @@ function modelLine(plan, title){
   return out;
 }
 
+// уточнение запроса (3.19, M7): один запрос уточняет другой, когда значимые
+// слова одного содержат значимые слова другого (не менее 60% короткого), или
+// когда совпадают бренд и категория — «sava al 7 pro» → «sava a7l»: модель
+// пишут по-разному, но товары те же, и страницы уже собраны (дорожная карта).
+// Чужой бренд или смена категории («велосипед» → «самокат») — не уточнение;
+// тот же запрос — тоже: оба идут заново. Даже лишний перенос не страшен:
+// старые предложения заново оцениваются планом нового запроса
+function isRefinement(oldQ, newQ){
+  if (!oldQ || !newQ) return false;
+  var o = String(oldQ).trim().toLowerCase(), n = String(newQ).trim().toLowerCase();
+  if (!o || !n || o === n) return false;
+  var a = tokenize(o), b = tokenize(n);
+  if (a.length && b.length){
+    var shared = a.filter(function(t){ return b.indexOf(t) >= 0; }).length;
+    if (shared / Math.min(a.length, b.length) >= 0.6) return true;
+  }
+  try {
+    var eo = extractEntities(o), en = extractEntities(n);
+    if (eo && en && eo.brand && en.brand && eo.brand === en.brand){
+      var co = String(eo.category || eo.categoryRu || "").toLowerCase();
+      var cn = String(en.category || en.categoryRu || "").toLowerCase();
+      return !co || !cn || co === cn;
+    }
+  } catch (e){}
+  return false;
+}
+
 var Planner = {
   buildPlan: buildPlan, scoreOffer: scoreOffer, maxPossible: maxPossible,
   engineQuery: engineQuery, engineUrl: engineUrl, isKnownQuery: isKnownQuery,
   learnFromTitles: learnFromTitles, describePlan: describePlan,
   extractBudget: extractBudget, extractEntities: extractEntities, detectIntent: detectIntent,
   normalize: normalize, fixLayout: fixLayout, tokenize: tokenize, modelLine: modelLine,
+  isRefinement: isRefinement,
   WEIGHTS: WEIGHTS, INTENT_RU: INTENT_RU, INFO_RE: INFO_RE, LADDER_NAMES: LADDER_NAMES,
   CONTROL_QUERIES: CONTROL_QUERIES, MARKET: MARKET, MINUS_RU: MINUS_RU, MINUS_EN: MINUS_EN,
   STORE_BUDGET: STORE_BUDGET, SERP_PAGES: SERP_PAGES

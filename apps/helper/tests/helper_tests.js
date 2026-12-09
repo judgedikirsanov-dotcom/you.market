@@ -411,7 +411,7 @@ console.log("свой Chrome: разбор deb (ar-контейнер)");
 async function apiTests(){
   console.log("HTTP API без браузера");
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-api-"));
-  const h = H.createHelper({ port: 0, noBrowser: true, quiet: true, noUpdate: true, dataDir: dataDir });
+  const h = H.createHelper({ port: 0, noBrowser: true, quiet: true, noUpdate: true, noRates: true, dataDir: dataDir });
   await h.start();
   try {
     const P = h.port, SITE = H.SITE_ORIGIN;
@@ -555,7 +555,9 @@ async function browserTests(){
   // cache: false — обходы этих тестов ходят по СТРАНИЦАМ каждый раз: кэш
   // конвейера (3.18) проверяется отдельным помощником со своей папкой ниже
   const h = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: dataDir, pause: 0, cache: false,
-                             archiveBase: "http://127.0.0.1:" + net.httpPort, browserArgs: net.browserArgs.concat(extra) });
+                             archiveBase: "http://127.0.0.1:" + net.httpPort,
+                             ratesUrl: "http://127.0.0.1:" + net.httpPort + "/daily_json.js",
+                             browserArgs: net.browserArgs.concat(extra) });
   await h.start();
   const hits = (from) => net.hits.filter((x) => x.q === Q && x.at >= (from || 0)).map((x) => x.host);
   const slowHit = (t0) => net.hits.some((x) => x.q === Q && x.host === "yandex.ru" && x.path.indexOf("fsslow") >= 0 && x.at >= t0);
@@ -568,7 +570,7 @@ async function browserTests(){
     // прогрев первого запуска: пустой профиль создаётся ДО первого «искать»,
     // чтобы поиск срабатывал и в первый раз (Edge/Chrome создают профиль долго)
     const warmDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-warm-"));
-    const hw = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: warmDir, pause: 0, cache: false, browserArgs: net.browserArgs.concat(extra) });
+    const hw = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: warmDir, pause: 0, cache: false, noRates: true, browserArgs: net.browserArgs.concat(extra) });
     await hw.start();
     try {
       ok(!fs.existsSync(hw.profileDir) || fs.readdirSync(hw.profileDir).length === 0,
@@ -608,7 +610,7 @@ async function browserTests(){
     } else {
       const embDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-emb-"));
       const embVer = fakeEmbeddedInstall(embDir, browser.path);
-      const he = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: embDir, pause: 0, cache: false,
+      const he = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: embDir, pause: 0, cache: false, noRates: true,
                                   browserArgs: net.browserArgs.concat(extra) });
       await he.start();
       try {
@@ -1064,7 +1066,7 @@ async function browserTests(){
     // cache.json, второй по тем же адресам не открывает НИ ОДНОЙ страницы
     console.log("кэш конвейера");
     const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-cache-"));
-    const hc = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: cacheDir, pause: 0,
+    const hc = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: cacheDir, pause: 0, noRates: true,
                                 archiveBase: "http://127.0.0.1:" + net.httpPort, browserArgs: net.browserArgs.concat(extra) });
     await hc.start();
     try {
@@ -1102,11 +1104,30 @@ async function browserTests(){
       fs.rmSync(cacheDir, { recursive: true, force: true });
     }
 
+    // ---- курсы валют (3.19, M5) ------------------------------------------------
+    // ЦБ — с нашего поддельного сервера (как архив): обновление ушло вместе со
+    // стартом помощника, таблица живёт в папке данных и видна в /ping
+    console.log("курсы валют");
+    ok(await until(() => h.ping().rates && h.ping().rates.fresh, 15000),
+       "курсы: помощник обновил таблицу (ЦБ с тестового сервера)");
+    const rv = h.ping().rates;
+    ok(rv.base === "RUB" && rv.rates.USD === 81.5 && rv.rates.EUR === 95.2 && rv.rates.KZT === 0.17,
+       "курсы: таблица как daily_json.js ($ 81.5, € 95.2, ₸ 0.17)", json(rv));
+    ok(fs.existsSync(path.join(dataDir, "rates.json")), "курсы: таблица — файл в папке данных (переживает перезапуск)");
+    ok(net.hits.some((x) => x.path === "/daily_json.js"), "курсы: помощник спросил таблицу по HTTP");
+
+    // ---- окно во весь экран (3.19, замечание живого теста 3.18) ----------------
+    // Без окна приложения — честная ошибка, не падение: кнопка на странице
+    // тогда объяснит, что не вышло
+    const wErr = await post("/window", { state: "fullscreen" });
+    ok(wErr.status === 503 && /окно приложения не открыто/.test(String(wErr.json && wErr.json.error || "")),
+       "окно: без окна приложения — честная 503", String(wErr.text).slice(0, 120));
+
     // обновление реестра при запуске: по последней теме поисков помощник
     // спрашивает поисковики, кто продаёт, и заносит новые магазины (форма
     // поиска найдена на главной); свежий реестр повторно не обходится
     const rfDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-reg-"));
-    const hr = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: rfDir, pause: 0, registryRefresh: true, cache: false,
+    const hr = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: rfDir, pause: 0, registryRefresh: true, cache: false, noRates: true,
                                 archiveBase: "http://127.0.0.1:" + net.httpPort, browserArgs: net.browserArgs.concat(extra) });
     await hr.start();
     try {
@@ -1149,7 +1170,7 @@ async function browserTests(){
         await sleep(800);                          // Xvfb поднимает экран
         process.env.DISPLAY = disp;
         const winVer = fakeEmbeddedInstall(winDir, browser.path);
-        hw = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: winDir, pause: 0, cache: false,
+        hw = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: winDir, pause: 0, cache: false, noRates: true,
                               headless: false, browserArgs: net.browserArgs.concat(extra) });
         await hw.start();
         const win = await hw.startAppWindow();
@@ -1193,6 +1214,16 @@ async function browserTests(){
         ok(winCheck && winCheck.all,
            "все " + (winCheck ? winCheck.n : 0) + " вкладок обхода — в ОДНОМ окне со страницей приложения: второго окна нет",
            winCheck ? "окно приложения " + winCheck.app : "нет вкладок");
+
+        // окно во весь экран (3.19, живой тест 3.18 — «спрятать вкладки обхода»):
+        // во весь экран у Chrome исчезает полоса вкладок — фоновые вкладки
+        // невидимы целиком; переключатель честно возвращает состояние
+        const wfs = await req(hw.port, "POST", "/window", { origin: H.SITE_ORIGIN, type: "application/json", body: {} });
+        ok(wfs.status === 200 && wfs.json.windowState === "fullscreen",
+           "окно: переключилось во весь экран (полоса вкладок скрыта)", wfs.text.slice(0, 120));
+        const wnorm = await req(hw.port, "POST", "/window", { origin: H.SITE_ORIGIN, type: "application/json", body: {} });
+        ok(wnorm.status === 200 && wnorm.json.windowState === "normal",
+           "окно: повторный вызов вернул обычное окно", wnorm.text.slice(0, 120));
         await wj.done_promise;
         eq(wj.done, 2, "окно и обход в одном браузере: оба источника ok", json(wj.results.map((r) => r.state)));
 
@@ -1243,7 +1274,7 @@ async function updateTests(){
   async function check(manifest, code, opts){
     const srv = await serve(manifest, code);
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-upd-"));
-    const h = H.createHelper(Object.assign({ port: 0, noBrowser: true, quiet: true, dataDir: dataDir, latestUrl: srv.url }, opts || {}));
+    const h = H.createHelper(Object.assign({ port: 0, noBrowser: true, quiet: true, noRates: true, dataDir: dataDir, latestUrl: srv.url }, opts || {}));
     await h.start();
     await h.updateChecked;
     const u = h.ping().update;

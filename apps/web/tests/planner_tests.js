@@ -204,7 +204,15 @@ console.log("== адреса источников и «наш» запрос =="
   // 3.11: первый заход Яндексу и Google — с именами площадок в запросе:
   // выдача сразу ведёт на карточки товаров (цены берёт кликовый проход)
   ok(p.queries.serpRu === "SAVA al pro велосипед ozon wildberries", "Яндексу запрос с площадками: " + p.queries.serpRu);
-  ok(p.queries.serpEn === "SAVA al pro bike amazon", "Google запрос с площадками: " + p.queries.serpEn);
+  // 3.19: площадкa-подсказка Google — по стране пользователя (Amazon в России
+  // не работает, живой тест 3.18); страна неизвестна — считаем РФ
+  ok(p.queries.serpEn === "SAVA al pro bike ozon", "Google запрос с площадками (страна не известна — РФ): " + p.queries.serpEn);
+  ok(FP.buildPlan("велосипед sava al pro", { country: "RU" }).queries.serpEn === "SAVA al pro bike ozon",
+     "Google: пользователь из РФ — подсказка Ozon, не Amazon");
+  ok(FP.buildPlan("велосипед sava al pro", { country: "US" }).queries.serpEn === "SAVA al pro bike amazon",
+     "Google: пользователь за границей — подсказка Amazon (там он работает)");
+  ok(p.abroad === false && FP.buildPlan("велосипед sava al pro", { country: "DE" }).abroad === true,
+     "план помнит, за границей ли пользователь");
   ok(FP.engineUrl(p, "yandex", 0) === "https://yandex.ru/search/?text=" + enc(p.queries.serpRu), "Яндекс: первый заход — запрос с площадками");
   ok(FP.engineUrl(p, "google", 0) === "https://www.google.com/search?q=" + enc(p.queries.serpEn) + "&udm=14&hl=ru&num=20", "Google: первый заход — запрос с площадками, вкладка «Сайты»");
   ok(FP.engineUrl(p, "yandex", 1) === "https://yandex.ru/search/?text=" + enc('SAVA "al pro" велосипед купить'), "Яндекс: шаг 1 ослабления — строгий запрос");
@@ -222,6 +230,19 @@ console.log("== адреса источников и «наш» запрос =="
   ok(FP.engineQuery(p, "ozon", 3) === "SAVA al pro велосипед", "площадки от лестницы не зависят");
   var u = FP.buildPlan("велосипед б/у");
   ok(u.queries.serpRu === "велосипед avito ozon", "б/у: Яндексу подсказки Авито и Ozon: " + u.queries.serpRu);
+  ok(/avito$/.test(u.queries.serpEn), "б/у в РФ: Google — с Авито, не с craigslist: " + u.queries.serpEn);
+  ok(/craigslist$/.test(FP.buildPlan("велосипед б/у", { country: "US" }).queries.serpEn),
+     "б/у за границей: Google — с craigslist: " + FP.buildPlan("велосипед б/у", { country: "US" }).queries.serpEn);
+
+  console.log("== уточнение запроса (3.19, M7) ==");
+  ok(FP.isRefinement("sava al 7 pro", "sava a7l") === true, "бренд тот же, модель пишут иначе — уточнение");
+  ok(FP.isRefinement("велосипед sava", "велосипед sava a7l carbon") === true, "добавили слов — уточнение");
+  ok(FP.isRefinement("велосипед sava a7l carbon", "велосипед sava") === true, "убрали слов — уточнение");
+  ok(FP.isRefinement("велосипед", "самокат") === false, "смена товара — не уточнение");
+  ok(FP.isRefinement("велосипед sava", "") === false, "пустой новый запрос — не уточнение");
+  ok(FP.isRefinement("", "велосипед sava") === false, "пустой прошлый запрос — не уточнение");
+  ok(FP.isRefinement("велосипед sava a7l", "велосипед sava a7l") === false, "тот же запрос — не уточнение");
+  ok(FP.isRefinement("велосипед", "велосипед детский") === true, "категория та же, добавили признак — уточнение");
   var nr = FP.buildPlan("какой детский велосипед выбрать");
   ok(!nr.queries.serpRu || nr.queries.serpRu === nr.queries.market, "«выбрать»: без подсказок площадок (обзоры, не магазины)");
 

@@ -642,6 +642,18 @@ console.log("== наличие: витрины и отчёты → карточ�
                            url: "https://shop.example/i2", available: true }, ["sava", "a7l"], "all", true);
   ok(v2.keep === true && !v2.flags.some(function(f){ return /наличии/.test(f); }),
      "фильтр: доступный товар — без пометки", JSON.stringify(v2));
+
+  // ---- пересчёт в рубли (3.19, M5) ------------------------------------------
+  var RATES = { USD: 81.5, EUR: 95.2, KZT: 0.17 };
+  ok(FS.rubApprox(100, "RUB", RATES) === 100, "пересчёт: рубли — без изменений");
+  ok(FS.rubApprox(100, "USD", RATES) === 8150, "пересчёт: доллары → ₽ по курсу");
+  ok(FS.rubApprox(49.9, "EUR", RATES) === 4750, "пересчёт: евро → ₽ с округлением до рубля");
+  ok(FS.rubApprox(50000, "KZT", RATES) === 8500, "пересчёт: тенге → ₽");
+  ok(FS.rubApprox(100, "GBP", RATES) === null, "пересчёт: незнакомая валюта — null (не знаем — не врём)");
+  ok(FS.rubApprox(100, "USD", null) === null, "пересчёт: без таблицы курсов — null");
+  ok(FS.rubApprox(0, "USD", RATES) === null && FS.rubApprox(-5, "USD", RATES) === null,
+     "пересчёт: нулевая и отрицательная цена — null");
+  ok(FS.rubApprox(100, "руб", RATES) === 100, "пересчёт: «руб» — тоже рубли");
   // parseShop: витрина магазина (JSON-LD ItemList) несёт наличие
   var FB2 = require("../bridge-lib.js");
   var shopDoc = { location: { href: "https://store.example/search?q=x" }, querySelector: function(){ return null; },

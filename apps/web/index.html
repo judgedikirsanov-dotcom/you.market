@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="you.market — честный поиск товаров: строка поиска и карточки. Выдачу приносят ваши собственные вкладки, всё считается в браузере.">
-<meta name="you-market-version" content="3.18.0">
+<meta name="you-market-version" content="3.19.0">
 <title>you.market — честный поиск товаров</title>
 <style>
 /* ============================================================================
@@ -135,9 +135,17 @@ a.t:hover{color:#3a414b;text-decoration:underline}
 .ec-shop{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ec-price{font-weight:700;color:var(--ink);white-space:nowrap;font-size:16px}
 .ec-price.dim{font-weight:500;color:var(--ink3)}
+.ec-approx{color:var(--ink3);font-size:13px;white-space:nowrap}
+.filterbar{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;padding:10px 14px;margin:10px 0 4px;
+  border:1px solid var(--line);border-radius:12px;background:var(--card);font-size:13px}
+.filterbar .fl{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.filterbar input[type=number]{width:86px;padding:5px 8px;border:1px solid var(--line);border-radius:8px;
+  background:var(--bg);color:var(--ink);font:inherit;font-size:13px}
+.filterbar select{padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit;font-size:13px}
 .ec-tag{padding:3px 8px;border-radius:999px;background:rgba(43,48,56,.08);color:var(--ink2);font-size:11.5px}
 .ec-tag.dim{opacity:.75}
 .ec-tag.ok{background:linear-gradient(135deg,#dfe6ee,#c9d2dc);color:var(--ink)}
+.ec-tag.warn{background:linear-gradient(135deg,#e9e3dc,#d9cfc3);color:#7a5416}
 .regionbox{display:flex;justify-content:center;margin-top:6px}
 #region{width:min(340px,100%);padding:6px 14px;border:1px solid var(--line);border-radius:999px;background:var(--card);color:var(--ink);font:inherit;font-size:13px}
 /* инструменты «Шаттла» (закладка и скрипт): с 3.16 живут здесь, а не в
@@ -684,14 +692,14 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
 
 <div id="relayDash" role="status" aria-live="polite" hidden></div>
 
-<script src="bridge-lib.js?v=3.18.0"></script>
-<script src="filter-core.js?v=3.18.0"></script>
-<script src="core.js?v=3.18.0"></script>
-<script src="registry.js?v=3.18.0"></script>
-<script src="planner.js?v=3.18.0"></script>
-<script src="shuttle.js?v=3.18.0"></script>
-<script src="channels.js?v=3.18.0"></script>
-<script src="app.js?v=3.18.0"></script>
+<script src="bridge-lib.js?v=3.19.0"></script>
+<script src="filter-core.js?v=3.19.0"></script>
+<script src="core.js?v=3.19.0"></script>
+<script src="registry.js?v=3.19.0"></script>
+<script src="planner.js?v=3.19.0"></script>
+<script src="shuttle.js?v=3.19.0"></script>
+<script src="channels.js?v=3.19.0"></script>
+<script src="app.js?v=3.19.0"></script>
 <script>
   // ссылки на скрипт-мост: абсолютные — чтобы работали и с file://
   (function(){

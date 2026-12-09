@@ -2867,6 +2867,49 @@ function createHelper(opts){
   const ARCHIVE_LIMIT = 24;            // снимков: по одному за месяц, до двух лет
   const ARCHIVE_TTL_MS = 7 * 86400000;
   const ARCHIVE_RETRY_MS = 12 * 3600000;
+  // ---- курсы валют (3.19, M5): пересчёт чужих валют в рубли --------------------
+  // Статичная таблица (дорожная карта): обновляем раз в неделю вместе с реестром,
+  // ЦБ РФ отдаёт JSON без ключа; вшитый запас — когда сети нет, честно помечен
+  // «оценка». Сами цены страниц помощник не трогает: пересчёт — дело страницы
+  const RATES_FILE = path.join(opts.dataDir || dataDir(), "rates.json");
+  const RATES_TTL_MS = 7 * 24 * 3600 * 1000;
+  const RATES_FALLBACK = { USD: 80, EUR: 93, KZT: 0.17, UAH: 1.9, BYN: 24.5, GBP: 101, CNY: 11 };
+  let ratesCache = null;
+  function loadRates(){
+    if (ratesCache !== null) return ratesCache;
+    let j = null;
+    try { j = JSON.parse(fs.readFileSync(RATES_FILE, "utf8")); } catch (e){}
+    ratesCache = (j && j.rates && typeof j.rates === "object") ? j : false;
+    return ratesCache;
+  }
+  function ratesView(){
+    const c = loadRates();
+    const live = !!(c && Date.now() - (c.ts || 0) < RATES_TTL_MS * 2);
+    return { base: "RUB", at: (live && c && c.ts) || 0, fresh: live,
+             rates: (live && c && c.rates) || RATES_FALLBACK };
+  }
+  async function refreshRates(){
+    const c = loadRates();
+    if (c && Date.now() - (c.ts || 0) < RATES_TTL_MS) return;    // раз в неделю
+    try {
+      // адрес можно подменить (opts.ratesUrl) — только для тестов, как archiveBase
+      const txt = await fetchText(opts.ratesUrl || "https://www.cbr-xml-daily.ru/daily_json.js", 12000);
+      const v = (JSON.parse(txt) || {}).Valute || {};
+      const rates = {};
+      Object.keys(v).forEach(function(k){
+        const rate = parseFloat(v[k] && v[k].Value);
+        if (isFinite(rate) && rate > 0) rates[k] = Math.round(rate * 10000) / 10000;
+      });
+      if (rates.USD && rates.EUR){
+        ratesCache = { ts: Date.now(), rates: rates };
+        saveJson(RATES_FILE, ratesCache);
+        log("курсы валют обновлены (ЦБ РФ): $ = " + rates.USD + " ₽, € = " + rates.EUR + " ₽");
+      }
+    } catch (e){
+      log("курсы валют не обновились (" + e.message + ") — считаю вшитой таблицей", "warn");
+    }
+  }
+
   const PRICE_KEEP = 40;               // сколько цен помним на один товар
   const PRICE_URLS = 4000;             // и на сколько товаров
   let prices = null, archive = null;
@@ -3002,6 +3045,9 @@ function createHelper(opts){
              // embedded — свой Chrome (установлен в папку приложения), без него — системный
              browsers: H.browsers.map((b) => ({ name: b.name, path: b.path, version: b.version || null, embedded: !!b.embedded })),
              running: !!(H.current && H.current.running), update: H.update,
+             // курсы для пересчёта в рубли (3.19, M5): fresh=false — вшитый
+             // запас, страница помечает такой пересчёт «оценкой»
+             rates: ratesView(),
              // свой Chrome: установлен (версия и папка) и ход установки (для
              // окна установки и настроек приложения)
              browserEnv: env ? { dir: env.dir, supported: !!env.status().platform } : null,
@@ -3157,6 +3203,28 @@ function createHelper(opts){
           if (g.city) log("геолокация: город — " + g.city);
           return reply(g.error ? 502 : 200, g);
         }
+        if (u.pathname === "/window"){
+          // окно приложения во весь экран (живой тест 3.18 — «спрятать вкладки
+          // обхода»): у Chrome нет невидимых вкладок в видимом окне, но во
+          // весь экран исчезает полоса вкладок — фоновые вкладки обхода
+          // невидимы целиком. Без state — переключаем текущее состояние
+          const b = appAlive() ? appB : null;
+          if (!b) return reply(503, { error: "окно приложения не открыто" });
+          try {
+            const tabId = await findAppTab(b);
+            if (!tabId) return reply(404, { error: "страница приложения не найдена" });
+            const cur = await b.cdp.send("Browser.getWindowForTarget", { targetId: tabId }, null, 5000);
+            const curState = (cur.bounds && cur.bounds.windowState) || "normal";
+            const want = (j && (j.state === "fullscreen" || j.state === "normal")) ? j.state :
+                         (curState === "fullscreen" ? "normal" : "fullscreen");
+            if (want !== curState)
+              await b.cdp.send("Browser.setWindowBounds", { windowId: cur.windowId, bounds: { windowState: want } }, null, 5000);
+            const after = await b.cdp.send("Browser.getWindowForTarget", { targetId: tabId }, null, 5000);
+            return reply(200, { windowState: (after.bounds && after.bounds.windowState) || want });
+          } catch (e){
+            return reply(502, { error: "не удалось переключить окно: " + e.message });
+          }
+        }
         if (u.pathname === "/shutdown"){
           // кнопка «закрыть» в окне приложения: останавливаемся после ответа
           H.ui.stopRequested = true;
@@ -3260,6 +3328,8 @@ function createHelper(opts){
     // можно подменить (opts.latestUrl) — только для тестов
     if (!opts.noUpdate && B.version){ updater = setInterval(() => { checkUpdate(); }, UPDATE_EVERY_MS); if (updater) updater.unref(); }
     H.updateChecked = checkUpdate();
+    // курсы валют (3.19, M5): раз в неделю, в фоне — поиска не задерживают
+    if (!opts.noRates) refreshRates().catch(() => {});
   }
   async function stop(){
     if (H.current && H.current.running) cancelJob(H.current, "помощник останавливается");
@@ -3304,16 +3374,18 @@ async function getJson(port, p){
   } catch (e){ return null; }
 }
 
-// координаты → город (страница приложения спросила разрешение геолокации и
-// прислала координаты). Nominatim/OpenStreetMap — без ключа, один запрос на
-// запуск; ответ помним в папке данных (округляем до ~1 км — город не меняется
-// от запуска к запуску, и запрос уходит только при переезде)
+// координаты → город и страна (страница приложения спросила разрешение
+// геолокации и прислала координаты). Nominatim/OpenStreetMap — без ключа, один
+// запрос на запуск; ответ помним в папке данных (округляем до ~1 км — город
+// не меняется от запуска к запуску, и запрос уходит только при переезде).
+// Страна решает, какие площадки релевантны: Amazon не работает в России —
+// запросы Google для пользователя из РФ ведут на Ozon, а не на Amazon
 async function geoCity(lat, lon){
   const key = lat.toFixed(2) + "," + lon.toFixed(2);
   const file = path.join(dataDir(), "geo.json");
   let cache = {};
   try { cache = JSON.parse(fs.readFileSync(file, "utf8")) || {}; } catch (e){}
-  if (cache.key === key && cache.city) return { city: cache.city };
+  if (cache.key === key && cache.city) return { city: cache.city, country: cache.country || "" };
   try {
     const r = await fetch("https://nominatim.openstreetmap.org/reverse?lat=" + lat + "&lon=" + lon +
                           "&format=jsonv2&accept-language=ru&zoom=12",
@@ -3325,8 +3397,9 @@ async function geoCity(lat, lon){
     const city = [a.city, a.town, a.village, a.city_district, a.state]
       .map(function(x){ return String(x || "").trim(); }).filter(Boolean)[0] || "";
     if (!city) return { error: "город по координатам не найден" };
-    try { fs.writeFileSync(file, JSON.stringify({ key: key, city: city, at: Date.now() }, null, 2), "utf8"); } catch (e){}
-    return { city: city };
+    const country = String(a.country_code || "").toUpperCase().slice(0, 2);
+    try { fs.writeFileSync(file, JSON.stringify({ key: key, city: city, country: country, at: Date.now() }, null, 2), "utf8"); } catch (e){}
+    return { city: city, country: country };
   } catch (e){
     return { error: "не удалось узнать город: " + e.message };
   }

@@ -281,6 +281,17 @@ async function startFakeNet(opts){
     const u = new URL(req.url, "https://" + (req.headers.host || "yandex.ru"));
     const host = String(req.headers.host || "yandex.ru").split(":")[0];
     const html = (text) => { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }); res.end(text); };
+    // курсы ЦБ для пересчёта в рубли (3.19, M5): помощник спрашивает по HTTP
+    // (адрес подменён на этот сервер, как у архива), отвечаем как daily_json.js
+    if (u.pathname === "/daily_json.js"){
+      hits.push({ host: host, path: u.pathname, q: "", at: Date.now() });
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      return res.end(JSON.stringify({ Date: new Date().toISOString(), Valute: {
+        USD: { CharCode: "USD", Value: 81.5, Nominal: 1 },
+        EUR: { CharCode: "EUR", Value: 95.2, Nominal: 1 },
+        KZT: { CharCode: "KZT", Value: 0.17, Nominal: 1 }
+      } }));
+    }
     // архив Internet Archive: список снимков страницы (CDX) и сами снимки.
     // Хост не важен: помощник спрашивает архив и по HTTP (адрес подменяется
     // на этот сервер), поэтому узнаём по пути
