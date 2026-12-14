@@ -181,9 +181,10 @@ function startServer(){
             return json(200, { browser: { ok: true, name: "поддельный Chrome", version: "2.0" } });
           }
           if (u.pathname === "/window"){
-            // окно во весь экран (3.19): кнопка «вкладки: скрыть» на странице
+            // 3.20: окна приложения больше нет — если страница вдруг позовёт
+            // /window, это ошибка; помечаем, чтобы тест выше это увидел
             seen.window = j || {};
-            return json(200, { windowState: "fullscreen" });
+            return json(404, { error: "окно приложения убрано" });
           }
           if (u.pathname === "/shutdown"){
             seen.shutdown++;
@@ -307,8 +308,11 @@ async function run(){
       return v ? v : null;
     }, 10000);
     ok(!!pagePrice, "цена со страницы товара (51 990 ₽, метка «со страницы») — у источника в карточке");
-    // антибот: страница просит пройти проверку (событие verify из /job)
-    const verifyAsked = await evalJs("(function(){return document.body.textContent.indexOf('пройдите проверку')>=0;})()");
+    // антибот: страница просит пройти проверку (событие verify из /job);
+    // плашка появляется в потоке — ждём её, как и прочие элементы
+    const verifyAsked = await until(async () => {
+      return await evalJs("(function(){return document.body.textContent.indexOf('пройдите проверку')>=0;})()") ? true : null;
+    }, 10000);
     ok(verifyAsked === true, "сообщение «пройдите проверку» показано (событие антибота)");
     // история поисков (3.11): чипы под строкой поиска, клик — тот же запрос
     const hist = await until(async () => {
@@ -382,18 +386,15 @@ async function run(){
       return back ? true : null;
     }, 8000);
     ok(!!restored, "сброс цены возвращает строки без нового обхода");
-    // «спрятать вкладки обхода» (замечание живого теста 3.18): кнопка в плашке,
-    // во весь экран у Chrome нет полосы вкладок — обход невидим
-    const tabsLabel1 = await evalJs("(function(){var b=document.getElementById('appTabs');return b?b.textContent:'';})()");
-    ok(/вкладки: скрыть/.test(String(tabsLabel1)), "в плашке — кнопка «вкладки: скрыть»", String(tabsLabel1));
-    await evalJs("(function(){var b=document.getElementById('appTabs');if(b)b.click();return 1;})()");
-    const winCalled = await until(() => seen.window !== null ? seen.window : null, 8000);
-    ok(!!winCalled, "кнопка отправила POST /window (окно — во весь экран)");
-    const tabsLabel2 = await until(async () => {
-      const v = await evalJs("(function(){var b=document.getElementById('appTabs');return b?b.textContent:'';})()");
-      return /вкладки: показать/.test(String(v)) ? v : null;
-    }, 8000);
-    ok(!!tabsLabel2, "после переключения кнопка честно сменилась на «вкладки: показать»", String(tabsLabel2));
+    // 3.20: окно приложения убрано — кнопки «вкладки: скрыть» больше нет,
+    // обход всегда невидим; в плашке остаётся только честная пометка
+    const noTabsBtn = await evalJs("!document.getElementById('appTabs')");
+    ok(!!noTabsBtn, "кнопки «вкладки: скрыть» больше нет — окно приложения убрано");
+    const noWinCall = await until(async () => {
+      await sleep(300);
+      return seen.window === null ? true : null;
+    }, 1000).then(() => true, () => false);
+    ok(noWinCall, "POST /window никто не звал");
 
     console.log("журнал для отладки: панель в потоке, кнопки, ошибки страницы");
     // кнопка «журнал» в плашке открывает панель В ПОТОКЕ (не поверх страницы):

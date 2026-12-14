@@ -13,9 +13,9 @@
 //      --host-resolver-rules). Пропускается, если нет браузера или openssl;
 //      FS_HELPER_REQUIRE_BROWSER=1 превращает пропуск в провал (CI);
 //      здесь же — приёмочный запуск версии своего Chrome и e2e
-//      своего Chrome: обход вкладками сессии без окна,
-//      переключение embedded ↔ системный, окно --app на настоящем экране
-//      (Xvfb), смерть окна в середине поиска доходит источники;
+//      своего Chrome: невидимый обход — безголовая сессия без окна,
+//      переключение embedded ↔ системный, смерть сессии в середине
+//      поиска доходит источники;
 //   4. проверка обновления по манифесту latest.json;
 //   5. окружение своего Chrome (официальный MSI/deb): установка, обновление,
 //      отвечает локальный сервер — версии, приёмочный запуск, откат, сбои
@@ -279,12 +279,11 @@ console.log("аргументы запуска браузера");
   ok(H.browserArgs({ port: 9333, profile: "/p" }).indexOf("--no-sandbox") < 0, "--no-sandbox ставится только для root");
   ok(H.browserArgs({ port: 9333, profile: "/p", darwin: true }).indexOf("--use-mock-keychain") > 0, "macOS → --use-mock-keychain: ключ печенок в профиле, а не в связке ключей пользователя");
   ok(base.indexOf("--use-mock-keychain") < 0, "--use-mock-keychain ставится только на macOS");
-  // окно приложения своего Chrome — ОБЫЧНОЕ окно с адресом страницы:
-  // у --app-окна нет панели вкладок, и вкладки обхода заводили второй Хром
-  // (живой тест 3.16); адрес приложения — вместо пустой вкладки
+  // стартовая страница (app) — только у видимого браузера, открытого человеком:
+  // безголовый обход стартует с about:blank; адрес приложения передаётся последним
   const app = H.browserArgs({ port: 9333, profile: "/p", app: "http://127.0.0.1:8765/", extra: ["--x=1"] });
-  eq(app.slice(-2), ["--x=1", "http://127.0.0.1:8765/"], "окно приложения: адрес страницы последним, без --app");
-  ok(app.indexOf("about:blank") < 0, "окно приложения открывается без пустой вкладки");
+  eq(app.slice(-2), ["--x=1", "http://127.0.0.1:8765/"], "стартовая страница — последним аргументом, без --app");
+  ok(app.indexOf("about:blank") < 0, "видимый браузер открывается сразу на странице, без пустой вкладки");
 })();
 
 console.log("внедряемый скрипт");
@@ -703,14 +702,16 @@ async function browserTests(){
         ok(j7.products > 0, "свой Chrome: проверка цен принесла цены (" + j7.products + " шт.)",
            json(j7.results.filter((r) => r.state === "product").slice(0, 2)));
 
-        // антибот в своём Chrome: вкладка показывается человеку, поиск ждёт
-        // проверки и продолжает сам (заглушка перезагружается через 2 с — как
-        // проверка, которую человек прошёл; второй заход — обычная выдача)
+        // антибот — старая парадигма (3.20): проверку проходит живой пользователь
+        // помощника. Безголовая сессия остаётся невидимой; там, где экран есть —
+        // поднимается окно проверок (здесь, в CI без дисплея, его нет и проверку
+        // опрашивает вкладка сессии: заглушка перезагружается сама — как
+        // проверка, которую человек прошёл); второй заход — обычная выдача
         await search("embv", [src("yandex", "&fsblockonce=1&fsn=4")]);
         const jv = he.jobs.get("embv");
         await jv.done_promise;
         const kinds = jv.results.map((r) => r.state);
-        ok(kinds.indexOf("verify") >= 0, "капча: событие «пройдите проверку» ушло странице (вкладка открыта)", json(kinds));
+        ok(kinds.indexOf("verify") >= 0, "капча: событие «пройдите проверку» ушло странице (окно проверки)", json(kinds));
         ok(jv.results.some((r) => r.state === "ok" && r.note === "после вашей проверки"),
            "после проверки выдача подхвачена — поиск продолжился сам", json(kinds));
         ok(jv.products > 0, "проверка цен после проверки принесла цены (" + jv.products + " шт.)");
@@ -824,9 +825,9 @@ async function browserTests(){
     ok(net.hits.some((x) => /shop-\d+\.example/.test(x.host)), "страницы товаров открывались (фоновые вкладки проверки)");
     const R = {};
     // отчёты ИСТОЧНИКОВ (ok/err): события проверки цен — checked (страница
-    // товара без цены) и verify — несут id источника, но исходом источника
-    // не являются и не должны затирать его отчёт с выдачей (в конвейере
-    // «checked» Яндекса затирал ok, payload становился undefined — TypeError)
+    // товара без цены) — несут id источника, но исходом источника не являются
+    // и не должны затирать его отчёт с выдачей (в конвейере «checked» Яндекса
+    // затирал ok, payload становился undefined — TypeError)
     job1.results.forEach((x) => { if (x.state === "ok" || x.state === "err") R[x.id] = x; });
     eq([R.yandex.state, R.yandex.items, !!(R.yandex.payload && R.yandex.payload.ai && R.yandex.payload.ai.text)],
        ["ok", 4, true], "Яндекс: 4 результата и ИИ-ответ");
@@ -1116,12 +1117,12 @@ async function browserTests(){
     ok(fs.existsSync(path.join(dataDir, "rates.json")), "курсы: таблица — файл в папке данных (переживает перезапуск)");
     ok(net.hits.some((x) => x.path === "/daily_json.js"), "курсы: помощник спросил таблицу по HTTP");
 
-    // ---- окно во весь экран (3.19, замечание живого теста 3.18) ----------------
-    // Без окна приложения — честная ошибка, не падение: кнопка на странице
-    // тогда объяснит, что не вышло
+    // ---- окно приложения убрано (3.20): /window нет вовсе ------------------------
+    // Обход всегда невидим — окна приложения больше не существует, ручей
+    // возвращает честное «нет такого адреса»
     const wErr = await post("/window", { state: "fullscreen" });
-    ok(wErr.status === 503 && /окно приложения не открыто/.test(String(wErr.json && wErr.json.error || "")),
-       "окно: без окна приложения — честная 503", String(wErr.text).slice(0, 120));
+    ok(wErr.status === 404 && /нет такого адреса/.test(String(wErr.json && wErr.json.error || "")),
+       "окна приложения нет: /window убран, честная 404", String(wErr.text).slice(0, 120));
 
     // обновление реестра при запуске: по последней теме поисков помощник
     // спрашивает поисковики, кто продаёт, и заносит новые магазины (форма
@@ -1150,95 +1151,117 @@ async function browserTests(){
       fs.rmSync(rfDir, { recursive: true, force: true });
     }
 
-    // ---- окно --app своего Chrome на настоящем экране (Xvfb) ----
-    // Вся сессия в одном процессе: окно --app открывает сам помощник, сердце
-    // окна дышит настоящей страницей приложения, обход идёт фоновыми вкладками
-    // того же процесса. Смерть окна в середине поиска доходит источники
-    // перезапуском без окна — это и есть целевая архитектура 3.8.0
-    console.log("свой Chrome: окно приложения");
-    const xvfb = H.whichSync("Xvfb");
-    if (!xvfb){
-      console.log("  — ПРОПУЩЕНО окно --app своего Chrome: нет Xvfb (экрана для окна)");
-      skipped++;
-    } else {
-      const disp = ":" + (88 + Math.floor(Math.random() * 10));
-      const x = spawn(xvfb, [disp, "-screen", "0", "1280x800x24"], { stdio: "ignore" });
-      const savedDisplay = process.env.DISPLAY;
+    // ---- невидимый обход своего Chrome (3.20): окна нет вовсе --------------------
+    // Вся сессия в одном процессе: безголовый Chrome поднимается к первому
+    // поиску, страницы открываются вкладками без окна, между поисками ничего
+    // не перезапускается. Смерть сессии в середине поиска доходит источники
+    // перезапуском. Экран (Xvfb) не нужен вовсе — но если он есть, проверяем
+    // заодно, что на машине с дисплеем окно тоже не открывается
+    console.log("свой Chrome: невидимый обход");
+    {
       const winDir = fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-win-"));
       let hw = null;
+      let x = null, savedDisplay = process.env.DISPLAY;
+      const xvfb = H.whichSync("Xvfb");
       try {
-        await sleep(800);                          // Xvfb поднимает экран
-        process.env.DISPLAY = disp;
+        if (xvfb){
+          const disp = ":" + (88 + Math.floor(Math.random() * 10));
+          x = spawn(xvfb, [disp, "-screen", "0", "1280x800x24"], { stdio: "ignore" });
+          await sleep(800);                      // Xvfb поднимает экран
+          process.env.DISPLAY = disp;             // есть настоящий экран — а окна всё равно нет
+        }
         const winVer = fakeEmbeddedInstall(winDir, browser.path);
         hw = H.createHelper({ port: 0, quiet: true, noUpdate: true, dataDir: winDir, pause: 0, cache: false, noRates: true,
                               headless: false, browserArgs: net.browserArgs.concat(extra) });
         await hw.start();
-        const win = await hw.startAppWindow();
-        ok(!!win, "окно приложения своего Chrome открыто (экран " + disp + ")");
-        const wargs = win ? win.proc.spawnargs.join(" ") : "";
-        ok(wargs.indexOf("--app=") < 0 &&
-           wargs.indexOf("http://127.0.0.1:" + hw.port + "/") >= 0 && wargs.indexOf("about:blank") < 0,
-           "окно приложения — ОБЫЧНОЕ, открыто адресом страницы (без --app и без пустой вкладки: у --app-окна нет панели вкладок, и обход заводил бы второй Хром)");
-        ok(wargs.indexOf("--user-data-dir=" + hw.profileDir) >= 0, "окно живёт в профиле сессии помощника");
         ok(hw.browser && hw.browser.embedded && hw.browser.version === winVer,
-           "окно — именно свой Chrome " + winVer + " (embedded по умолчанию)");
-        const seen = await until(() => hw.ui.seen ? true : null, 25000);
-        ok(!!seen, "окно приложения дышит: страница открылась и шлёт /ping?ui=1");
+           "обход — именно свой Chrome " + winVer + " (embedded по умолчанию)");
+        ok(!hw.ui.opened, "старт не открывает окна приложения (страницу открывает браузер по умолчанию)");
 
-        // поиск — фоновыми вкладками ТОГО ЖЕ ОКНА (живой тест 3.16: второй
-        // Хром недопустим); вкладки обхода открываются во время поиска —
-        // проверяем их окно, пока поиск жив
+        // поиск поднимает сессию сам — безголовую, без окна
         await req(hw.port, "POST", "/search", { origin: H.SITE_ORIGIN, type: "application/json",
                    body: { sid: "winjob", q: Q, sources: [src("yandex", "&fsn=3"), src("ozon")] } });
         const wj = hw.jobs.get("winjob");
         const wlive = await until(() => wj.browser && wj.browser.port > 0 ? wj.browser : null, 20000);
-        eq(wlive ? wlive.proc.pid : null, win ? win.proc.pid : null,
-           "обход идёт вкладками того же браузера, что окно (один процесс)");
-        // окна вкладок: пока поиск работает, все вкладки (обход и проверка)
-        // обязаны жить в окне страницы приложения — ни одного чужого окна
-        let winCheck = null;
-        for (let i = 0; i < 40 && !winCheck; i++){
+        const wargs = wlive ? wlive.proc.spawnargs.join(" ") : "";
+        ok(wargs.indexOf("--headless") >= 0, "обход — безголовый Chrome (--headless), окна нет");
+        ok(wargs.indexOf("--app=") < 0 && wargs.indexOf("about:blank") >= 0,
+           "страницы обхода открываются вкладками без стартовой страницы приложения");
+        ok(wargs.indexOf("--user-data-dir=" + hw.profileDir) >= 0, "сессия живёт в профиле помощника");
+
+        // во время поиска открыты вкладки источника — но окна нет вовсе:
+        // процесс безголовый (--headless выше), вкладки никогда не всплывают
+        // на экран; проверяем их существование, ПОКА поиск жив
+        let tabSeen = null;
+        for (let i = 0; i < 40 && !tabSeen && !wj.finished; i++){
           const ts = (await wlive.cdp.send("Target.getTargets", {}, null, 5000)).targetInfos
-            .filter((t) => t.type === "page" && (t.url || "").indexOf("about:blank") !== 0);
-          const app = ts.find((t) => (t.url || "").indexOf("http://127.0.0.1:" + hw.port + "/") === 0);
-          const others = ts.filter((t) => t !== app);
-          if (app && others.length){
-            const gApp = await wlive.cdp.send("Browser.getWindowForTarget", { targetId: app.targetId }, null, 4000);
-            const wins = [];
-            for (const t of others)
-              wins.push((await wlive.cdp.send("Browser.getWindowForTarget", { targetId: t.targetId }, null, 4000)).windowId);
-            winCheck = { app: gApp.windowId, all: wins.every((w) => w === gApp.windowId), n: others.length };
-          } else await sleep(150);
+            .filter((t) => t.type === "page" && /^https?:\/\//.test(t.url || ""));
+          if (ts.length) tabSeen = { n: ts.length, url: ts[0].url };
+          else await sleep(150);
         }
-        ok(!!winCheck, "во время поиска открыты вкладки обхода (не только страница приложения)");
-        ok(winCheck && winCheck.all,
-           "все " + (winCheck ? winCheck.n : 0) + " вкладок обхода — в ОДНОМ окне со страницей приложения: второго окна нет",
-           winCheck ? "окно приложения " + winCheck.app : "нет вкладок");
-
-        // окно во весь экран (3.19, живой тест 3.18 — «спрятать вкладки обхода»):
-        // во весь экран у Chrome исчезает полоса вкладок — фоновые вкладки
-        // невидимы целиком; переключатель честно возвращает состояние
-        const wfs = await req(hw.port, "POST", "/window", { origin: H.SITE_ORIGIN, type: "application/json", body: {} });
-        ok(wfs.status === 200 && wfs.json.windowState === "fullscreen",
-           "окно: переключилось во весь экран (полоса вкладок скрыта)", wfs.text.slice(0, 120));
-        const wnorm = await req(hw.port, "POST", "/window", { origin: H.SITE_ORIGIN, type: "application/json", body: {} });
-        ok(wnorm.status === 200 && wnorm.json.windowState === "normal",
-           "окно: повторный вызов вернул обычное окно", wnorm.text.slice(0, 120));
+        ok(!!tabSeen, "во время поиска открыты вкладки источника (не только about:blank)",
+           tabSeen ? tabSeen.url.slice(0, 60) : "");
+        ok(!!tabSeen && wargs.indexOf("--headless") >= 0,
+           "вкладки живут в безголовом браузере — на экране нет ни вкладок, ни окна");
         await wj.done_promise;
-        eq(wj.done, 2, "окно и обход в одном браузере: оба источника ok", json(wj.results.map((r) => r.state)));
+        eq(wj.done, 2, "невидимый обход: оба источника ok", json(wj.results.map((r) => r.state)));
 
-        // смерть окна в середине поиска: оставшиеся источники доходим без окна
+        // смерть сессии в середине поиска: оставшиеся источники доходим перезапуском
         await req(hw.port, "POST", "/search", { origin: H.SITE_ORIGIN, type: "application/json",
                    body: { sid: "windie", q: Q, sources: [src("yandex", "&fsslow=2500"), src("ozon"), src("google")] } });
         const wd = hw.jobs.get("windie");
         const wdlive = await until(() => wd.browser && wd.browser.port > 0 ? wd.browser : null, 20000);
-        ok(!!wdlive && wdlive.proc.pid === win.proc.pid, "второй поиск пошёл в том же окне");
+        ok(!!wdlive, "второй поиск пошёл в той же сессии");
         await sleep(600);
-        if (win){ try { process.kill(win.proc.pid, "SIGKILL"); } catch (e){} }
+        if (wdlive){ try { process.kill(wdlive.proc.pid, "SIGKILL"); } catch (e){} }
         await wd.done_promise;
         ok(wd.error === "" && wd.done >= 2 && !wd.results.some((r) => /браузер закрылся/.test(r.error || "")),
-           "смерть окна в середине поиска: источники дойдены перезапуском без окна",
+           "смерть сессии в середине поиска: источники дойдены перезапуском",
            json([wd.error, wd.results.map((r) => r.state)]));
+
+        // антибот при живом экране (старая парадигма в невидимой архитектуре,
+        // 3.20): капча поднимает ОКНО ПРОВЕРОК — отдельный видимый Chrome на
+        // профиле проверок; человек проходит проверку (заглушка перезагружа-
+        // ется сама), выдача подхватывается, окно закрывается. Сессия обхода
+        // при этом живёт своим ходом и остаётся невидимой
+        if (x){
+          await req(hw.port, "POST", "/search", { origin: H.SITE_ORIGIN, type: "application/json",
+                     body: { sid: "winver", q: Q, sources: [src("yandex", "&fsblockonce=1&fsn=4&fstag=winver")] } });
+          const wv = hw.jobs.get("winver");
+          const vLive = await until(() => wv.browser && wv.browser.port > 0 ? wv.browser : null, 20000);
+          // дожидаемся окна проверок: главный процесс Chrome с профилем
+          // verify-profile, без --headless (окно видно), не ребёнок (--type=)
+          const vProcs = () => process.platform === "linux"
+            ? fs.readdirSync("/proc").filter((d) => {
+                try { const cl = fs.readFileSync("/proc/" + d + "/cmdline", "utf8");
+                      return /verify-profile/.test(cl) && cl.indexOf("--headless") < 0 && cl.indexOf("--type=") < 0; }
+                catch (e){ return false; } })
+            : [];
+          let vWin = null;
+          for (let i = 0; i < 60 && !vWin; i++){
+            if (vProcs().length) vWin = true;
+            else await sleep(500);
+          }
+          ok(!!vWin, "антибот при живом экране: окно проверок поднято (видимый процесс verify-profile)");
+          await wv.done_promise;
+          ok(wv.results.some((r) => r.state === "verify"),
+             "событие «пройдите проверку» ушло странице", json(wv.results.map((r) => r.state)));
+          ok(wv.results.some((r) => r.state === "ok" && r.note === "после вашей проверки"),
+             "после проверки (окно) выдача подхвачена — поиск продолжился сам");
+          // окно проверок закрылось само: процесса с verify-profile больше нет
+          await sleep(1500);
+          const vGone = process.platform === "linux"
+            ? fs.readdirSync("/proc").filter((d) => {
+                try { const cl = fs.readFileSync("/proc/" + d + "/cmdline", "utf8");
+                      return /verify-profile/.test(cl) && cl.indexOf("--type=") < 0; } catch (e){ return false; } }).length
+            : 0;
+          eq(vGone, 0, "окно проверки закрылось после проверки (процесса нет)");
+          ok(vLive.proc.exitCode === null || !wv.results.some((r) => /браузер закрылся/.test(r.error || "")),
+             "сессия обхода не пострадала от окна проверки");
+        } else {
+          console.log("  — ПРОПУЩЕНО окно проверок на живом экране: нет Xvfb");
+        }
+
         await hw.stop();
         hw = null;
         await sleep(1200);
@@ -1248,11 +1271,11 @@ async function browserTests(){
                     return /^\d+$/.test(d) && cl.indexOf(winDir) >= 0 && cl.indexOf("--type=") < 0; }
               catch (e){ return false; } })
           : [];
-        eq(orphans.length, 0, "остановка помощника закрыла и окно, и сессию (осиротевших процессов нет)", json(orphans.slice(0, 5)));
+        eq(orphans.length, 0, "остановка помощника закрыла сессию (осиротевших процессов нет)", json(orphans.slice(0, 5)));
       } finally {
         if (hw){ try { await hw.stop(); } catch (e){} }
         if (savedDisplay === undefined) delete process.env.DISPLAY; else process.env.DISPLAY = savedDisplay;
-        try { x.kill("SIGTERM"); } catch (e){}
+        if (x){ try { x.kill("SIGTERM"); } catch (e){} }
         fs.rmSync(winDir, { recursive: true, force: true });
       }
     }
@@ -1536,7 +1559,7 @@ async function embeddedTests(){
          "браузер поиска — свой Chrome 123.0.12.12", hu.browser.path);
       eq(hu.profileDir, path.join(updDir, "browser-profile"), "профиль обхода — профиль сессии своего Chrome");
       eq(stateOf().current, "123.0.12.12", "установленная версия — в installed.json");
-      ok(updLog().indexOf("поиск идёт уже в нём") >= 0, "журнал: свой Chrome готов — поиск в нём");
+      ok(/обход \(невидимый\) идёт уже в нём|обход.*идёт уже в нём/.test(updLog()), "журнал: свой Chrome готов — обход в нём");
       eq(hu.ping().browserInstall.phase, "done", "финальная фаза остаётся в /ping (для кнопок)");
 
       // кнопка «удалить»: папка уходит, обход — назад к системному браузеру

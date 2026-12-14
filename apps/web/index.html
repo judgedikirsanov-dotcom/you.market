@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="you.market — честный поиск товаров: строка поиска и карточки. Выдачу приносят ваши собственные вкладки, всё считается в браузере.">
-<meta name="you-market-version" content="3.19.0">
+<meta name="you-market-version" content="3.20.0">
 <title>you.market — честный поиск товаров</title>
 <style>
 /* ============================================================================
@@ -513,9 +513,9 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
           <a id="dlHelperLinux" href="https://github.com/judgedikirsanov-dotcom/you.market/releases/latest/download/fs-helper-linux-x64.zip" target="_blank" rel="noopener noreferrer">Linux</a> ·
           <a id="dlHelperAndroid" href="https://github.com/judgedikirsanov-dotcom/you.market/releases/latest/download/fs-helper-android.apk" target="_blank" rel="noopener noreferrer">Android (APK)</a> —
           распакуй и запусти: откроется окно приложения с этой же страницей — можно сразу искать. Или оставь программу работать в фоне и ищи здесь, на сайте.
-          <div class="small">приложение — это тот же интерфейс, что на сайте, только целиком на твоём устройстве: оно само обходит источники по одному, с паузами,
-          на компьютере — в <b>собственном Chrome в папке приложения</b> (кнопка «установить» при первом запуске, ~130 МБ; до установки — браузер на Chromium с отдельным профилем); окно приложения при этом открывается в браузере
-          по умолчанию — включая Firefox. На телефоне — в WebView приложения;
+          <div class="small">приложение — это тот же интерфейс, что на сайте, только целиком на твоём устройстве: оно обходит источники <b>невидимо</b>, по одному, с паузами —
+          на компьютере в <b>собственном Chrome в папке приложения</b>, без единого окна и вкладки на экране (кнопка «установить» при первом запуске, ~130 МБ; до установки — браузер на Chromium с отдельным профилем).
+          Окно приложения открывается как отдельное окно в браузере по умолчанию — без адресной строки и полосы вкладок, включая Firefox. На телефоне — в WebView приложения;
           ничего нажимать не нужно. Файл без подписи — система один раз спросит, запускать ли.</div></li>
       </ol>
       <p class="small">файлы выпуска (репозиторий, шаг 5): архивы помощника для каждой системы и контрольные суммы — <a id="dlSums" href="https://github.com/judgedikirsanov-dotcom/you.market/releases/latest/download/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>; <a id="dlRel" href="https://github.com/judgedikirsanov-dotcom/you.market/releases/latest" target="_blank" rel="noopener noreferrer">страница выпуска</a> — инструкция по установке и проверке файлов. Канал сбора страница выбирает сама и показывает его в строке статуса; запасной выбор — в разделе «канал сбора» ниже.</p>
@@ -692,14 +692,14 @@ html.relay-mode body{background:linear-gradient(135deg,#f6f7f9 0%,#e4e7ec 50%,#d
 
 <div id="relayDash" role="status" aria-live="polite" hidden></div>
 
-<script src="bridge-lib.js?v=3.19.0"></script>
-<script src="filter-core.js?v=3.19.0"></script>
-<script src="core.js?v=3.19.0"></script>
-<script src="registry.js?v=3.19.0"></script>
-<script src="planner.js?v=3.19.0"></script>
-<script src="shuttle.js?v=3.19.0"></script>
-<script src="channels.js?v=3.19.0"></script>
-<script src="app.js?v=3.19.0"></script>
+<script src="bridge-lib.js?v=3.20.0"></script>
+<script src="filter-core.js?v=3.20.0"></script>
+<script src="core.js?v=3.20.0"></script>
+<script src="registry.js?v=3.20.0"></script>
+<script src="planner.js?v=3.20.0"></script>
+<script src="shuttle.js?v=3.20.0"></script>
+<script src="channels.js?v=3.20.0"></script>
+<script src="app.js?v=3.20.0"></script>
 <script>
   // ссылки на скрипт-мост: абсолютные — чтобы работали и с file://
   (function(){
