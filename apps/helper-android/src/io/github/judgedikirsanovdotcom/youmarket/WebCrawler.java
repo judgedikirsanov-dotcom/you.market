@@ -153,6 +153,15 @@ final class WebCrawler implements HelperCore.Crawler {
     @SuppressLint("SetJavaScriptEnabled")   // без JS поиск не работает: страницы собирают выдачу скриптами
     private WebView createWebView() {
         WebView view = new WebView(context);
+        // согласие Google (кука SOCS): «принять все» заранее — как настольный
+        // помощник; без неё выдача Google/Youtube просит согласие и не грузится
+        try {
+            android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            cm.setCookie("https://google.com", "SOCS=CAISHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmRlIAEaBgiAo_CXBg");
+            cm.setCookie("https://youtube.com", "SOCS=CAISHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmRlIAEaBgiAo_CXBg");
+            cm.flush();
+        } catch (Throwable ignored) { }
         WebSettings s = view.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);

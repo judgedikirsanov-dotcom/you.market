@@ -143,8 +143,9 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
     console.log("архивы помощника (шаг 6)");
     const dirH = tmp("ym-helper-");
     try {
-      const B = require(path.join(versions.ROOT, "apps", "helper", "build.js"));
-      eq(dist.helperNeedle(ver.version), B.versionNeedle(ver.version), "строка-метка версии у сборщика выпуска и сборщика помощника одна");
+      // 4.0: помощник — Rust-бинарник, номер вшит env!(CARGO_PKG_VERSION);
+      // строка-метка выпуска — сам номер версии (web/version.json рядом тоже с ним)
+      eq(dist.helperNeedle(ver.version), ver.version, "строка-метка версии выпуска — сам номер (Rust env!)");
       ok(dist.HELPER_ZIPS.every(function(n){
         const f = dist.helperFiles(n);
         return f.join("|") === f.slice().sort().join("|") && f[f.length - 1] === dist.HELPER_EXE[n];
@@ -154,18 +155,14 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
         const platform = name.slice("fs-helper-".length, -".zip".length);
         // состав архива — ровно тот, что проверяет readHelpers (helperFiles):
         // по алфавиту, исполняемый файл последним; в Windows-архиве — свой 7z
-        return B.zipDeflate(dist.helperFiles(name).map(function(n){
+        return dist.zipStored(dist.helperFiles(name).map(function(n){
           let data;
           if (n === dist.HELPER_EXE[name])
             data = Buffer.concat([Buffer.from("fake"), Buffer.from(dist.helperNeedle(exeVersion || version)), Buffer.alloc(5000)]);
           else if (n === "build-info.json")
-            data = Buffer.from(JSON.stringify({ name: "you-market-helper", version: version, platform: platform, node: "v24.0.0" }) + "\n");
-          else if (n === "7z.exe" || n === "7z.dll")
-            data = Buffer.concat([Buffer.from("7z-фальшивка"), Buffer.alloc(2000)]);
-          else if (n === "LICENSE-7zip.txt")
-            data = Buffer.from("7-Zip license (LGPL)\n");
-          else if (n === "LICENSE-nodejs.txt")
-            data = Buffer.from("Node.js license\n");
+            data = Buffer.from(JSON.stringify({ name: "you-market-helper", version: version, platform: platform, runtime: "rust" }) + "\n");
+          else if (n.startsWith("web/"))
+            data = Buffer.from("файл страницы " + n + "\n");
           else if (n === "LICENSE.txt")
             data = Buffer.from("лицензия проекта\n");
           else
@@ -186,7 +183,7 @@ function rmrf(dir){ try { fs.rmSync(dir, { recursive: true, force: true }); } ca
       const hv = dist.readHelpers(dirH, ver.version, true);
       eq(hv.map(function(h){ return h.name; }), dist.HELPER_ALL, "readHelpers: два архива и APK прочитаны и проверены");
       eq(hv.map(function(h){ return h.sha256; }), dist.HELPER_ALL.map(function(n){ return sha(fs.readFileSync(path.join(dirH, n))); }), "суммы файлов помощника = crypto");
-      eq(hv.slice(0, 2).map(function(h){ return h.node; }), ["v24.0.0", "v24.0.0"], "из build-info.json читается версия Node внутри файла");
+      eq(hv.slice(0, 2).map(function(h){ return h.node; }), [null, null], "build-info.json без Node (4.0 — Rust-бинарник)");
       const hb = dist.build({ helperDir: dirH, requireHelper: true });
       eq(Object.keys(hb.files), dist.HELPER_ZIPS.concat([dist.HELPER_APK]).concat([dist.SUMS, dist.LATEST]), "с помощником в выпуске пять файлов в фиксированном порядке");
       const hl = JSON.parse(hb.files[dist.LATEST].toString("utf8"));

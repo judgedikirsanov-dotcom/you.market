@@ -234,7 +234,7 @@ async function serverTests(classes){
     ok(r.status === 200 && Array.isArray(logj.lines) && logj.lines.length > 0 && logj.lines.every((l) => typeof l === "string"),
       "/log — журнал строками (записи о поиске уже есть)", r.text.slice(0, 160));
     ok(typeof logj.v === "string" && logj.v.length > 0, "/log: версия помощника строкой");
-    ok(logj.file === null, "/log: файла журнала на Android нет — file: null");
+    ok(logj.file === "helper.log", "/log: журнал между запусками — helper.log");
     r = await req(port, "GET", "/job/no-such", { origin: SITE });
     ok(r.status === 404 && /не найден/.test(r.text), "чужой sid — 404 «поиск не найден»");
 
@@ -550,8 +550,8 @@ async function apkTests(sdk){
        "конверт «ссылки за ценами»: маркетплейс без цены — первый, по одной ссылке на магазин (pickProductTargets)");
     const prod = answer(real, env.product);
     eq(prod, { ok: 1, url: "https://shop.example/product/1", st: -1,
-               p: { url: "https://shop.example/product/1", title: "Велосипед Stella", price: 4242, currency: "RUB", img: null, via: "jsonld" } },
-       "конверт «страница товара»: цена из JSON-LD страницы (productCollect)");
+               p: { url: "https://shop.example/product/1", title: "Велосипед Stella", price: 4242, currency: "RUB", img: null, via: "jsonld", available: null } },
+       "конверт «страница товара»: цена из JSON-LD страницы (productCollect; available — есть ли товар)");
     const mark = answer(real, env.mark);
     eq(mark, { ok: 1, why: "проверка «человек или робот» (антибот сайта) — пройдите её на странице",
                f: { url: "https://www.shop.example/search?q={q}", host: "www.shop.example" } },

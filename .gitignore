@@ -26,3 +26,6 @@ helper-dist/
 helper-build.log
 
 helper-build/
+
+# сборка Rust-ядра (apps/helper-rs)
+apps/helper-rs/target/

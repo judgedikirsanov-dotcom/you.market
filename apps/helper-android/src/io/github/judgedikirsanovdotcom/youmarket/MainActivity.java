@@ -26,8 +26,9 @@ import android.widget.TextView;
  * MainActivity — окно приложения: WebView с той же страницей, что на сайте
  * (её раздаёт сам помощник с http://127.0.0.1:8765 — файлы лежат в assets).
  * Поиск и карточки работают целиком на телефоне, ничего скачивать не нужно.
- * Ссылки на магазины (карточки) открываются в браузере по умолчанию — покупка
- * проходит там, приложение остаётся целым. Сайт you.market — запасной путь.
+ * Ссылки на магазины (карточки) открываются ВО ВСТРОЕННОМ ПРОСМОТРЩИКЕ —
+ * поверх страницы, в этом же окне: и поиск, и покупка внутри приложения,
+ * браузер по умолчанию не открывается (4.0). Сайт you.market — запасной путь.
  *
  * Окно обхода (WebView помощника, в котором открываются поисковики и магазины)
  * стоит в этом же окне под страницей приложения: сайт видит обычное видимое
@@ -52,6 +53,9 @@ public final class MainActivity extends Activity {
     private WebView web;
     private LinearLayout errorBox;
     private TextView errorText;
+    private LinearLayout viewer;      // встроенный просмотрщик карточек (поверх поиска)
+    private WebView card;             // страница магазина внутри окна приложения
+    private TextView cardUrl;         // адрес страницы в плашке просмотрщика
     private final Runnable startCheck = new Runnable() {
         public void run() {
             // служба не поднялась (порт занят) — честный экран с причиной и повтором
@@ -103,6 +107,12 @@ public final class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        // просмотрщик карточки: «назад» — назад по магазину, потом к поиску
+        if (viewer != null && viewer.getVisibility() == View.VISIBLE) {
+            if (card != null && card.canGoBack()) card.goBack();
+            else closeCard();
+            return;
+        }
         // окно проверки можно закрыть и без проверки — поиск продолжится сам
         if (checkBox != null && checkBox.getVisibility() == View.VISIBLE) {
             skipCheck();
@@ -325,19 +335,111 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * Адреса приложения (петля) остаются в WebView; всё остальное — магазины,
-     * поисковики — открываются в браузере по умолчанию: покупка проходит в нём,
-     * приложение остаётся целым.
+     * Адреса приложения (петля) остаются в WebView страницы. Ссылки на магазины
+     * и поисковики (карточки) открываются ВО ВСТРОЕННОМ ПРОСМОТРЩИКЕ поверх
+     * страницы — всё внутри окна приложения, браузер по умолчанию не трогается:
+     * и поиск, и покупка проходят в одном окне (4.0: браузер — только механизм).
      */
     private boolean openOutside(WebView view, String url) {
         String u = url == null ? "" : url;
         if (u.startsWith("http://127.0.0.1:") || u.startsWith("http://localhost:")
                 || u.startsWith("http://[::1]:")) return false;
         if (!u.startsWith("http://") && !u.startsWith("https://")) return false;
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(u)));
-        } catch (Exception ignored) { }
+        openCard(u);
         return true;
+    }
+
+    // ---- встроенный просмотрщик карточек (всё внутри окна приложения) ------------------
+
+    /** Открыть страницу магазина в окне приложения, поверх поиска. */
+    private void openCard(String url) {
+        if (viewer == null) buildViewer();
+        viewer.setVisibility(View.VISIBLE);
+        card.loadUrl(url);
+        cardUrl.setText(url);
+    }
+
+    /** Закрыть просмотрщик — вернуться к поиску. */
+    private void closeCard() {
+        if (viewer == null) return;
+        viewer.setVisibility(View.GONE);
+        card.stopLoading();
+        card.loadUrl("about:blank");
+    }
+
+    /** Просмотрщик карточек: плашка «назад к поиску» + адрес + WebView магазина. */
+    private void buildViewer() {
+        viewer = new LinearLayout(this);
+        viewer.setOrientation(LinearLayout.VERTICAL);
+        viewer.setBackgroundColor(0xffffffff);
+        viewer.setVisibility(View.GONE);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(0xff1a1a2e);
+        int pad = dp(10);
+        bar.setPadding(pad, pad, pad, pad);
+
+        Button back = new Button(this);
+        back.setTextColor(Color.WHITE);
+        back.setTextSize(14);
+        back.setPadding(dp(14), dp(6), dp(14), dp(6));
+        GradientDrawable backBtn = new GradientDrawable();
+        backBtn.setColor(0xff4a6cf7);
+        backBtn.setCornerRadius(dp(8));
+        back.setBackground(backBtn);
+        back.setText("← назад к поиску");
+        back.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                closeCard();
+            }
+        });
+        bar.addView(back, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        cardUrl = new TextView(this);
+        cardUrl.setTextColor(0xccffffff);
+        cardUrl.setTextSize(12);
+        cardUrl.setSingleLine(true);
+        cardUrl.setPadding(dp(12), 0, 0, 0);
+        LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        bar.addView(cardUrl, urlLp);
+
+        card = new WebView(this);
+        WebSettings cs = card.getSettings();
+        cs.setJavaScriptEnabled(true);
+        cs.setDomStorageEnabled(true);
+        cs.setAllowFileAccess(false);
+        cs.setTextZoom(100);
+        card.setBackgroundColor(0xffffffff);
+        card.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String u) {
+                // внутри просмотрщика открываем всё, кроме адресов приложения
+                return u != null && (u.startsWith("http://127.0.0.1:") || u.startsWith("http://localhost:"));
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                String u = request.getUrl().toString();
+                return u.startsWith("http://127.0.0.1:") || u.startsWith("http://localhost:");
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String u) {
+                if (cardUrl != null && u != null) cardUrl.setText(u);
+            }
+        });
+
+        viewer.addView(bar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        viewer.addView(card, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT));
+
+        shell.addView(viewer, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
     }
 
     private View spacer(int h) {

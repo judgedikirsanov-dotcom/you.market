@@ -227,6 +227,14 @@ final class CrawlLoop {
         return r;
     }
 
+    /** клик «принять все» на баннере согласия (те же строки, что CONSENT_CLICK
+     *  в настольном помощнике): точное совпадение текста — точный клик */
+    static final String CONSENT_CLICK =
+        "(function(){try{var all=Array.prototype.slice.call(document.querySelectorAll('button,input[type=submit],a[role=button]'));"
+      + "var byExact=all.filter(function(x){return /^(принять все|принять всё|согласиться на все|accept all)$/i.test(String(x.textContent||'').trim()+' '+String(x.value||'').trim());})[0];"
+      + "var byPart=all.filter(function(x){return /принять все|принять всё|accept all/i.test(String(x.textContent||'')+String(x.value||''));})[0];"
+      + "var b=byExact||byPart;if(b){b.click();return '1';}return '0';}catch(e){return '0';}})()";
+
     private HelperCore.Result visitOnce(Page page, HelperCore.Source src, HelperCore.Job job) {
         long t0 = System.currentTimeMillis();
         long stamp = page.open(src.url);
@@ -235,6 +243,7 @@ final class CrawlLoop {
         int bestScore = 0, scrolls = 0;
         long bestHl = -1, goodSince = 0, stillSince = 0, prevLen = -1, scrollAt = 0;
         Boolean wd = null;
+        long consentTried = 0;
         // листаем витрину или выдачу, где мало результатов: остальные строки
         // выдачи ведёт отдельная страница (src.page2), её не скроллируем
         boolean scrolling = src.feed || bestScore < GOOD_ITEMS;
@@ -261,6 +270,15 @@ final class CrawlLoop {
                         diag = env.get("d") instanceof Map ? asMap(env.get("d")) : null;
                     }
                     scrolling = src.feed || bestScore < GOOD_ITEMS;
+                    // согласие cookies: баннер стоит над выдачей — пробуем принять
+                    // сами (один раз за визит), как человек
+                    if (consentTried == 0 && page.loaded() && bestScore == 0 && why.contains("согласие")) {
+                        consentTried = System.currentTimeMillis();
+                        if ("1".equals(page.eval(CONSENT_CLICK))) {
+                            // тихо: выдача должна прийти в следующих опросах
+                            goodSince = 0;
+                        }
+                    }
                     goodSince = bestScore >= GOOD_ITEMS ? (goodSince != 0 ? goodSince : System.currentTimeMillis()) : 0;
                     long now = System.currentTimeMillis();
                     if (page.loaded() && scrolls < this.scrolls && scrolling

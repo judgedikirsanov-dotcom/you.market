@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<style>
+  /* Мокапы you.market 4.0 — три варианта дизайна.
+     Вариант A «Витрина»: крупные карточки, тепло; B «Список» — компактный деловой;
+     C «Ночь» — тёмный. Каждый экран — телефон 390×780. */
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #e8e8ec; display: flex; gap: 28px; padding: 24px; }
+  .phone { width: 390px; height: 780px; border-radius: 28px; overflow: hidden; box-shadow: 0 12px 40px rgba(0,0,0,.18); flex-shrink: 0; display: flex; flex-direction: column; }
+  .cap { position: absolute; }
+  h2 { width: 100%; text-align: center; font-size: 15px; color: #444; margin-bottom: 0; font-weight: 600; align-self: flex-start; }
+  .mock { position: relative; display: flex; flex-direction: column; }
+
+  /* ───────── Вариант A «Витрина» ───────── */
+  .a { background: #faf7f2; color: #232323; }
+  .a .top { padding: 26px 18px 14px; }
+  .a .logo { font-weight: 800; font-size: 21px; color: #b3400f; letter-spacing: .2px; }
+  .a .logo span { color: #232323; }
+  .a .search { margin: 14px 18px 0; background: #fff; border: 2px solid #232323; border-radius: 14px; padding: 12px 14px; font-size: 15px; color: #9a9a92; display: flex; justify-content: space-between; box-shadow: 3px 3px 0 rgba(35,35,35,.9); }
+  .a .chips { display: flex; gap: 8px; margin: 12px 18px 0; flex-wrap: wrap; }
+  .a .chip { background: #f0e7d8; border-radius: 999px; padding: 6px 12px; font-size: 12.5px; color: #6b5b45; }
+  .a .chip.on { background: #b3400f; color: #fff; }
+  .a .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 16px 18px; overflow: hidden; flex: 1; }
+  .a .card { background: #fff; border-radius: 16px; padding: 12px; border: 1.5px solid #e8dfd0; }
+  .a .img { height: 92px; border-radius: 10px; background: linear-gradient(135deg,#f3e6d0,#e7d3b5); margin-bottom: 10px; position: relative; }
+  .a .badge { position: absolute; top: 6px; left: 6px; background: #2e7d43; color: #fff; font-size: 10px; border-radius: 6px; padding: 3px 6px; font-weight: 600; }
+  .a .badge.no { background: #b3400f; }
+  .a .name { font-size: 13px; font-weight: 600; line-height: 1.25; height: 33px; overflow: hidden; }
+  .a .price { font-size: 16px; font-weight: 800; margin-top: 6px; }
+  .a .shop { font-size: 11px; color: #8a7c66; margin-top: 3px; }
+  .a .foot { display: flex; justify-content: space-around; padding: 12px 0 18px; background: #fff; border-top: 1.5px solid #e8dfd0; font-size: 11px; color: #8a7c66; }
+  .a .foot .i { display: flex; flex-direction: column; gap: 3px; align-items: center; }
+  .a .foot .i.on { color: #b3400f; font-weight: 700; }
+
+  /* ───────── Вариант B «Список» ───────── */
+  .b { background: #f4f6f8; color: #1b2733; }
+  .b .top { background: #10512b; padding: 22px 18px 16px; color: #fff; }
+  .b .row1 { display: flex; justify-content: space-between; align-items: center; }
+  .b .logo { font-weight: 700; font-size: 18px; }
+  .b .city { font-size: 12px; opacity: .85; }
+  .b .search { margin-top: 12px; background: #fff; border-radius: 10px; padding: 11px 13px; font-size: 14px; color: #9aa7b2; display: flex; justify-content: space-between; }
+  .b .chips { display: flex; gap: 6px; margin: 12px 18px 0; }
+  .b .chip { border: 1px solid #cfd9e0; background: #fff; border-radius: 8px; padding: 5px 10px; font-size: 12px; color: #456; }
+  .b .chip.on { background: #10512b; border-color: #10512b; color: #fff; }
+  .b .sort { display: flex; justify-content: space-between; align-items: center; margin: 14px 18px 0; font-size: 12px; color: #6b7c8a; }
+  .b .sort b { color: #10512b; }
+  .b .list { padding: 10px 18px; display: flex; flex-direction: column; gap: 10px; flex: 1; overflow: hidden; }
+  .b .row { background: #fff; border-radius: 12px; padding: 10px 12px; display: flex; gap: 12px; align-items: center; border: 1px solid #e3e9ee; }
+  .b .thumb { width: 58px; height: 58px; border-radius: 9px; background: linear-gradient(135deg,#dfe9e2,#c8dcce); flex-shrink: 0; }
+  .b .mid { flex: 1; min-width: 0; }
+  .b .name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .b .meta { font-size: 11px; color: #789; margin-top: 3px; }
+  .b .price { font-size: 15px; font-weight: 800; }
+  .b .in { font-size: 10.5px; color: #2e7d43; font-weight: 600; }
+  .b .in.no { color: #c0392b; }
+  .b .foot { display: flex; justify-content: space-around; padding: 12px 0 18px; background: #fff; border-top: 1px solid #e3e9ee; font-size: 11px; color: #8a9aa8; }
+  .b .foot .i.on { color: #10512b; font-weight: 700; }
+
+  /* ───────── Вариант C «Ночь» ───────── */
+  .c { background: #0e1220; color: #e8ecf4; }
+  .c .top { padding: 26px 18px 12px; display: flex; justify-content: space-between; align-items: center; }
+  .c .logo { font-weight: 800; font-size: 20px; }
+  .c .logo i { color: #5b8cff; font-style: normal; }
+  .c .dot { width: 9px; height: 9px; border-radius: 50%; background: #35d07f; box-shadow: 0 0 8px #35d07f; }
+  .c .st { font-size: 11px; color: #7d8aa8; margin: 0 18px; }
+  .c .st b { color: #35d07f; font-weight: 600; }
+  .c .search { margin: 10px 18px 0; background: #1a2135; border: 1px solid #2a3350; border-radius: 12px; padding: 12px 14px; font-size: 14px; color: #66738f; display: flex; justify-content: space-between; }
+  .c .chips { display: flex; gap: 8px; margin: 12px 18px 0; flex-wrap: wrap; }
+  .c .chip { background: #1a2135; border: 1px solid #2a3350; border-radius: 999px; padding: 5px 11px; font-size: 12px; color: #a9b4cc; }
+  .c .chip.on { background: #5b8cff; border-color: #5b8cff; color: #fff; }
+  .c .list { padding: 14px 18px; display: flex; flex-direction: column; gap: 12px; flex: 1; overflow: hidden; }
+  .c .card { background: #161c2e; border: 1px solid #232c48; border-radius: 14px; padding: 12px; display: flex; gap: 12px; }
+  .c .thumb { width: 64px; height: 64px; border-radius: 10px; background: linear-gradient(135deg,#232c48,#1a2135); flex-shrink: 0; }
+  .c .name { font-size: 13.5px; font-weight: 600; }
+  .c .meta { font-size: 11px; color: #7d8aa8; margin-top: 4px; }
+  .c .bottom { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; }
+  .c .price { font-size: 16px; font-weight: 800; color: #8db4ff; }
+  .c .go { background: #5b8cff; color: #fff; border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 600; }
+  .c .in { font-size: 10.5px; color: #35d07f; margin-top: 2px; }
+  .c .foot { display: flex; justify-content: space-around; padding: 12px 0 18px; background: #0b0f1a; border-top: 1px solid #232c48; font-size: 11px; color: #66738f; }
+  .c .foot .i.on { color: #8db4ff; font-weight: 700; }
+</style>
+</head>
+<body>
+
+<!-- Вариант A: Витрина -->
+<div class="mock">
+<h2>Вариант A — «Витрина»</h2>
+<div class="phone a" style="margin-top:10px">
+  <div class="top">
+    <div class="logo">you<span>.market</span></div>
+    <div class="search"><span>велосипед горный</span><span>🔍</span></div>
+    <div class="chips"><span class="chip on">все</span><span class="chip">дешевле 15 000 ₽</span><span class="chip">в наличии</span></div>
+  </div>
+  <div class="grid">
+    <div class="card"><div class="img"><span class="badge">в наличии</span></div><div class="name">Велосипед Stels Navigator 900</div><div class="price">18 990 ₽</div><div class="shop">Ozon · цена с сайта</div></div>
+    <div class="card"><div class="img"><span class="badge no">под заказ</span></div><div class="name">Forward Sporting 29</div><div class="price">21 400 ₽</div><div class="shop">Wildberries</div></div>
+    <div class="card"><div class="img"></div><div class="name">Stels Missile 650B</div><div class="price">16 750 ₽</div><div class="shop">М.Видео</div></div>
+    <div class="card"><div class="img"></div><div class="name">Merida Big Nine 100</div><div class="price">44 200 ₽</div><div class="shop">DNS-магазин</div></div>
+    <div class="card"><div class="img"></div><div class="name">Altair MTB HT 26</div><div class="price">12 390 ₽</div><div class="shop">Эльдорадо</div></div>
+    <div class="card"><div class="img"></div><div class="name">Format 1415 29</div><div class="price">38 100 ₽</div><div class="shop">Спортмастер</div></div>
+  </div>
+  <div class="foot">
+    <div class="i on">▲ Поиск</div><div class="i">История цен</div><div class="i">Реестр</div><div class="i">Ещё</div>
+  </div>
+</div>
+</div>
+
+<!-- Вариант B: Список -->
+<div class="mock">
+<h2>Вариант B — «Список»</h2>
+<div class="phone b" style="margin-top:10px">
+  <div class="top">
+    <div class="row1"><div class="logo">you.market</div><div class="city">Тула ▾</div></div>
+    <div class="search"><span>велосипед горный</span><span>🔍</span></div>
+  </div>
+  <div class="chips"><span class="chip on">все магазины</span><span class="chip">рядом</span><span class="chip">с ценой</span></div>
+  <div class="sort"><span>найдено 47 · <b>сначала дешёвые</b></span><span>фильтр ▾</span></div>
+  <div class="list">
+    <div class="row"><div class="thumb"></div><div class="mid"><div class="name">Altair MTB HT 26 1.0 — горный велосипед</div><div class="meta">12 390 ₽ · Эльдорадо · <span class="in">в наличии</span></div><div class="meta">цена проверена 2 мин назад</div></div><div class="price">12 390 ₽</div></div>
+    <div class="row"><div class="thumb"></div><div class="mid"><div class="name">Stels Missile 650B V 26"</div><div class="meta">16 750 ₽ · М.Видео · <span class="in">в наличии</span></div><div class="meta">цена проверена 4 мин назад</div></div><div class="price">16 750 ₽</div></div>
+    <div class="row"><div class="thumb"></div><div class="mid"><div class="name">Велосипед Stels Navigator 900 MD</div><div class="meta">18 990 ₽ · Ozon · <span class="in no">под заказ</span></div><div class="meta">история: было 19 990 ₽</div></div><div class="price">18 990 ₽</div></div>
+    <div class="row"><div class="thumb"></div><div class="mid"><div class="name">Forward Sporting 29 2.0</div><div class="meta">21 400 ₽ · Wildberries</div><div class="meta">цена проверена 6 мин назад</div></div><div class="price">21 400 ₽</div></div>
+    <div class="row"><div class="thumb"></div><div class="mid"><div class="name">Format 1415 29 (2025)</div><div class="meta">38 100 ₽ · Спортмастер</div></div><div class="price">38 100 ₽</div></div>
+    <div class="row"><div class="thumb"></div><div class="mid"><div class="name">Merida Big Nine 100 (2025)</div><div class="meta">44 200 ₽ · DNS-магазин</div></div><div class="price">44 200 ₽</div></div>
+  </div>
+  <div class="foot">
+    <div class="i on">Поиск</div><div class="i">Цены</div><div class="i">Магазины</div><div class="i">Настройки</div>
+  </div>
+</div>
+</div>
+
+<!-- Вариант C: Ночь -->
+<div class="mock">
+<h2>Вариант C — «Ночь»</h2>
+<div class="phone c" style="margin-top:10px">
+  <div class="top"><div class="logo">you<i>.market</i></div><div class="dot"></div></div>
+  <div class="st">обход идёт невидимо · <b>7 источников живы</b> · кэш 3 мин</div>
+  <div class="search"><span>велосипед горный</span><span>⌕</span></div>
+  <div class="chips"><span class="chip on">всё</span><span class="chip">в наличии</span><span class="chip">до 20 000 ₽</span><span class="chip">график цены</span></div>
+  <div class="list">
+    <div class="card"><div class="thumb"></div><div class="mid"><div class="name">Altair MTB HT 26 1.0</div><div class="meta">Эльдорадо · проверено 2 мин назад</div><div class="bottom"><div><div class="price">12 390 ₽</div><div class="in">в наличии</div></div><div class="go">Открыть</div></div></div></div>
+    <div class="card"><div class="thumb"></div><div class="mid"><div class="name">Stels Missile 650B V</div><div class="meta">М.Видео · проверено 4 мин назад</div><div class="bottom"><div><div class="price">16 750 ₽</div><div class="in">в наличии</div></div><div class="go">Открыть</div></div></div></div>
+    <div class="card"><div class="thumb"></div><div class="mid"><div class="name">Stels Navigator 900 MD</div><div class="meta">Ozon · под заказ · было 19 990 ₽</div><div class="bottom"><div><div class="price">18 990 ₽</div></div><div class="go">Открыть</div></div></div></div>
+    <div class="card"><div class="thumb"></div><div class="mid"><div class="name">Forward Sporting 29 2.0</div><div class="meta">Wildberries · проверено 6 мин назад</div><div class="bottom"><div><div class="price">21 400 ₽</div><div class="in">в наличии</div></div><div class="go">Открыть</div></div></div></div>
+    <div class="card"><div class="thumb"></div><div class="mid"><div class="name">Format 1415 29 (2025)</div><div class="meta">Спортмастер</div><div class="bottom"><div><div class="price">38 100 ₽</div></div><div class="go">Открыть</div></div></div></div>
+  </div>
+  <div class="foot">
+    <div class="i on">Поиск</div><div class="i">Графики</div><div class="i">Магазины</div><div class="i">Журнал</div>
+  </div>
+</div>
+</div>
+
+</body>
+</html>

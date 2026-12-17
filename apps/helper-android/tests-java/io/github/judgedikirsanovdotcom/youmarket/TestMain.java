@@ -154,12 +154,12 @@ public final class TestMain {
         Map<String, Object> yandex = new LinkedHashMap<String, Object>();
         yandex.put("id", "yandex");
         yandex.put("url", "https://yandex.ru/search/?text=x");
-        for (int i = 0; i < 17; i++) many.add(yandex);
+        for (int i = 0; i < 29; i++) many.add(yandex);
         Map<String, Object> big = new LinkedHashMap<String, Object>();
         big.put("sid", "a");
         big.put("q", "x");
         big.put("sources", many);
-        eq(errOf(Json.write(big)), "источников не больше 16", "17 источников");
+        eq(errOf(Json.write(big)), "источников не больше 28", "29 источников");
         eq(errOf("{\"sid\":\"a\",\"q\":\"x\",\"sources\":[{\"id\":\"pornhub\",\"url\":\"https://example.com/\"}]}"),
                 "источник «pornhub» помощнику не известен", "неизвестный id");
         eq(errOf("{\"sid\":\"a\",\"q\":\"x\",\"sources\":[{\"id\":\"yandex\",\"url\":\"not a url\"}]}"),
@@ -657,10 +657,13 @@ public final class TestMain {
         eq(fake.visits, 3, "обойдены: Ozon (1-я), Ozon (2-я), магазин");
         eq(view.get("done"), 3.0, "три отчёта выдачи");
         eq(view.get("failed"), 0.0, "ошибок источников нет");
-        eq(view.get("products"), 3.0, "цены со страниц товаров: по одной на отчёт");
-        eq(view.get("checked"), 6.0, "страницы без цены не считаются сбоем источника");
-        eq(count(rows, "product"), 3, "строк state:product");
-        eq(count(rows, "checked"), 6, "строк state:checked");
+        // дедуп страниц товара (4.0): одна страница — одна проверка за поиск.
+        // Ozon-1 даёт 8 ссылок: /1 — цена, /2 — антибот, /3–/8 — «не загрузилась»;
+        // Ozon-2 и магазин ссылаются на те же страницы — повторно не проверяются
+        eq(view.get("products"), 1.0, "цена прочитана с единственной страницы товара");
+        eq(view.get("checked"), 7.0, "страницы без цены не считаются сбоем источника");
+        eq(count(rows, "product"), 1, "строк state:product");
+        eq(count(rows, "checked"), 7, "строк state:checked");
         Map<String, Object> pr = row(rows, "product", "price", 4242.0);
         ok(pr != null && "https://www.eldorado.ru/product/1".equals(pr.get("of")) && "Смартфон X".equals(pr.get("title"))
                 && "RUB".equals(pr.get("currency")) && "jsonld".equals(pr.get("via")) && Double.valueOf(1).equals(pr.get("page"))

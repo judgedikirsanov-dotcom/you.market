@@ -42,7 +42,7 @@ const VERSION_CODE = majorMinorPatch(VERSION.version);
 const LIBS = ["filter-core.js", "core.js", "bridge-lib.js"];
 // страница приложения (её раздаёт HelperCore и показывает WebView): те же файлы,
 // что и в настольном помощнике (apps/helper/helper.js, UI_FILES)
-const UI_FILES = ["index.html", "app.js", "bridge-lib.js", "filter-core.js", "core.js",
+const UI_FILES = ["index.html", "privacy.html", "app.js", "bridge-lib.js", "filter-core.js", "core.js",
                   "planner.js", "registry.js", "shuttle.js", "channels.js", "version.json"];
 
 function majorMinorPatch(v){

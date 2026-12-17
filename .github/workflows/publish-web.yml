@@ -25,7 +25,7 @@ jobs:
       - name: Собрать папку сайта
         run: |
           mkdir -p dist
-          cp apps/web/*.js apps/web/index.html dist/
+          cp apps/web/*.js apps/web/index.html apps/web/privacy.html dist/
           cp version.json dist/
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5

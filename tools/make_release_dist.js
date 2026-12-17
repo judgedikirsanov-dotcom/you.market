@@ -56,16 +56,24 @@ const HELPER_APK_INFO = "build-info-android.json";
 const HELPER_ALL = HELPER_ZIPS.concat([HELPER_APK]);
 const HELPER_EXE = { "fs-helper-windows-x64.zip": "you-market-helper.exe",
                      "fs-helper-linux-x64.zip": "you-market-helper" };
-// состав архива помощника — тот же, что кладёт apps/helper/build.js (по алфавиту).
-// Windows: ещё и свой распаковщик 7z (7z.dll, 7z.exe и его лицензия) — им
-// помощник вскрывает дистрибутив Chrome, не требуя установленного 7-Zip
+// файлы страницы приложения, которые кладутся в web/ рядом с бинарником
+// (те же, что раздаёт сервер петли и что на сайте)
+const WEB_FILES = ["app.js", "bookmarklet.js", "bridge-lib.js", "channels.js", "core.js",
+                   "filter-core.js", "index.html", "planner.js", "privacy.html", "registry.js",
+                   "shuttle.js", "version.json"];
+// состав архива помощника (4.0, Rust): бинарник + страница приложения (web/)
+// + лицензии и справка. web/ нужен рядом с бинарником — его раздаёт сервер
+// петли (те же файлы, что на сайте; Rust ищет папку web/ около исполняемого
+// файла). Windows: распаковщик 7z больше не нужен — deb/zip помощник вскрывает
+// сам (крейты ar/xz/tar/zip)
 function helperFiles(name){
-  const extra = name === "fs-helper-windows-x64.zip" ? ["7z.dll", "7z.exe", "LICENSE-7zip.txt"] : [];
-  return extra.concat(["LICENSE-nodejs.txt", "LICENSE.txt", "README.txt", "build-info.json", HELPER_EXE[name]]);
+  const rest = ["LICENSE.txt", "README.txt", "build-info.json"].concat(WEB_FILES.map(f => "web/" + f));
+  return rest.concat([HELPER_EXE[name]]);   // исполняемый файл — последним
 }
 // строка, по которой в исполняемом файле помощника узнаётся номер версии
-// (совпадает с versionNeedle в apps/helper/build.js)
-const helperNeedle = (v) => '"name":"you-market-helper","version":"' + v + '"';
+// (4.0, Rust: версия вшита через env!("CARGO_PKG_VERSION") и лежит в бинарнике
+// среди прочих строк; web/version.json рядом — тоже с номером)
+const helperNeedle = (v) => v;
 // страница с каналом помощника (понимает /search и /job на 127.0.0.1) — с 3.2.0
 const HELPER_MIN_PAGE = "3.2.0";
 
@@ -127,7 +135,10 @@ function zipStored(files){
     ce.writeUInt16LE(0, 32);                   // комментарий
     ce.writeUInt16LE(0, 34);                   // номер диска
     ce.writeUInt16LE(0, 36);                   // внутренние атрибуты
-    ce.writeUInt32LE((0o100644 << 16) >>> 0, 38);   // обычный файл, права 0644
+    // внешние атрибуты: unix-режим из f.mode (исполняемый файл — 0755),
+    // иначе обычный файл 0644; фейковый тест может задать mode сам
+    const mode = (f.mode != null ? f.mode : 0o100644) >>> 0;
+    ce.writeUInt32LE((mode << 16) >>> 0, 38);
     ce.writeUInt32LE(offset, 42);
     central.push(ce, name);
     offset += lh.length + name.length + f.data.length;

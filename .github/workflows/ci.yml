@@ -216,3 +216,17 @@ jobs:
           name: helper-build-android
           path: android-build.log
           if-no-files-found: warn
+
+  # 4.0: Rust-ядро помощника — сборка и тесты (без окна)
+  helper-rs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/helper-rs
+      - name: Сборка и тесты Rust-ядра
+        run: |
+          cargo build --manifest-path apps/helper-rs/Cargo.toml
+          cargo test  --manifest-path apps/helper-rs/Cargo.toml

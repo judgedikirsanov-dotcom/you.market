@@ -100,6 +100,9 @@ public final class HelperCore {
         public String block = "";       // checked: почему на странице нет цены
         public double price;
         public long ts;
+        public boolean available = true; // product: товар в наличии (со страницы товара)
+        public long verifiedAt;          // product: когда цена подтверждена (мс)
+        public long cachedMin;           // ok: выдача из кэша — возраст в минутах
         // ok без товаров: empty — «поисковик ничего не нашёл» (это не сбой разбора),
         // note — что помощник увидел на странице (для журнала)
         public String empty = "";
@@ -177,6 +180,9 @@ public final class HelperCore {
         public long verifySpent = 0;                         // сколько времени ушло на страницы товаров
         public final List<String> learned = new ArrayList<String>();   // магазины, уже записанные в реестр за этот поиск
         public boolean humanWaited;                         // страницу товара с капчей уже показывали человеку (один раз за поиск)
+        public final List<String> pageClaims = new ArrayList<String>(); // какие страницы товара уже проверяли (дедуп)
+        public volatile boolean pricedEnough;               // подтверждённых цен достаточно — остальное не открываем
+        public boolean noEarlyStop;                         // страница просила не останавливаться рано (кнопка «ещё»)
 
         Job(String sid, String q, String region, List<Source> sources) {
             this.sid = sid;
@@ -198,6 +204,7 @@ public final class HelperCore {
         public String error = "";        // страница не открылась
         public String formUrl = "";      // форма поиска магазина
         public String formHost = "";
+        public Boolean available;       // товар в наличии (null = страница не сказала)
         public long ms;
 
         public String block() { return why.isEmpty() ? error : why; }
@@ -293,14 +300,14 @@ public final class HelperCore {
     // ---- настройки, как в настольном помощнике -----------------------------------------
 
     public static final int DEFAULT_PORT = 8765;
-    public static final int MAX_SOURCES = 16;              // источников и магазинов в одном поиске (страница шлёт до 16)
+    public static final int MAX_SOURCES = 28;              // источников и магазинов в одном поиске (как настольный помощник)
     public static final int JOBS_KEEP = 4;                 // сколько последних поисков помнит помощник
     public static final long JOB_TTL_MS = 10L * 60 * 1000; // и как долго страницу ещё ждут отчёты
     public static final int PAUSE_MS = 1500;               // пауза между источниками
     public static final int PAUSE_JITTER = 600;            // …с небольшой непостоянной добавкой
     public static final long STOP_WAIT_MS = 8000;
     public static final int PAGE2_MIN_ITEMS = 8;           // вторая страница выдачи — если на первой столько же или больше
-    public static final int VERIFY_PER_SOURCE = 3;         // сколько ссылок выдачи открыть за ценами (одно окно — по очереди)
+    public static final int VERIFY_PER_SOURCE = 10;        // сколько ссылок выдачи открыть за ценами (как настольный помощник)
     public static final long VERIFY_SOURCE_MS = 30000;     // …и не дольше на один источник
     public static final long VERIFY_TOTAL_MS = 150000;     // общий лимит на страницы товаров за поиск
     public static final int REFRESH_HOSTS = 12;            // сколько новых магазинов проверяем за одно обновление реестра
@@ -308,11 +315,16 @@ public final class HelperCore {
     static final Pattern SID_RE = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
 
     // файлы страницы приложения — те же, что раздаёт настольный помощник (apps/web)
-    public static final String[] UI_FILES = { "index.html", "app.js", "bridge-lib.js", "filter-core.js",
+    public static final String[] UI_FILES = { "index.html", "privacy.html", "app.js", "bridge-lib.js", "filter-core.js",
                                               "core.js", "planner.js", "registry.js", "shuttle.js", "channels.js", "version.json" };
 
     static final String REGISTRY_FILE = "registry.json";
     static final String LAST_FILE = "last-search.json";
+    static final String HISTORY_FILE = "history.json";
+    static final String CACHE_FILE = "cache.json";
+    static final String GEO_FILE = "geo.json";
+    static final String RATES_FILE = "rates.json";
+    static final String LOG_FILE = "helper.log";
 
     private static final Pattern HOST_RE = Pattern.compile("^https?://([^/\"'?#]+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern WS_RE = Pattern.compile("\\s+");
@@ -326,6 +338,7 @@ public final class HelperCore {
     private final UiFiles ui;          // null — страницы приложения нет (только API)
     private final Stopper stopper;     // null — кнопку «закрыть» некому обслужить
     private final DataStore store;     // null — без папки данных: реестр встроенный, история в памяти
+    private final PriceHistory.Fetcher web;   // сетевой канал (архив, курсы, Nominatim)
     private final Object lock = new Object();
     private final Map<String, Job> jobs = new LinkedHashMap<String, Job>();
     private final List<String> order = new ArrayList<String>();
@@ -367,18 +380,172 @@ public final class HelperCore {
                 public String get(String url, long ms) throws IOException { throw new IOException("архив недоступен: нет папки данных"); }
             };
         }
+        this.web = fetcher;
         this.history = new PriceHistory(store, archiveBase, fetcher, logger);
+        loadHistory();
+        loadCache();
+    }
+
+    // ---- история запросов и статистика источников (history.json, как настольный) --------
+
+    /** [{ts, text}] — последние 30 запросов; engines: id → {ok, err, block}. */
+    private final List<Object[]> historyQ = new ArrayList<Object[]>();       // {ts, текст}
+    private final Map<String, int[]> engines = new LinkedHashMap<String, int[]>(); // id → {ok, err, block}
+
+    @SuppressWarnings("unchecked")
+    private void loadHistory() {
+        try {
+            Object parsed = Json.parse(store == null ? null : store.read(HISTORY_FILE));
+            if (parsed instanceof Map) {
+                Map<String, Object> h = (Map<String, Object>) parsed;
+                Object q = h.get("q");
+                if (q instanceof List) {
+                    for (Object e : (List<Object>) q) {
+                        if (e instanceof Map) {
+                            Object ts = ((Map<String, Object>) e).get("ts");
+                            Object text = ((Map<String, Object>) e).get("text");
+                            if (ts instanceof Number && text instanceof String)
+                                historyQ.add(new Object[]{((Number) ts).longValue(), text});
+                        }
+                    }
+                }
+                Object eng = h.get("eng");
+                if (eng instanceof Map) {
+                    for (Map.Entry<String, Object> en : ((Map<String, Object>) eng).entrySet()) {
+                        Object st = en.getValue();
+                        if (st instanceof Map) {
+                            int[] c = new int[3];
+                            Object ok = ((Map<String, Object>) st).get("ok");
+                            Object er = ((Map<String, Object>) st).get("err");
+                            Object bl = ((Map<String, Object>) st).get("block");
+                            if (ok instanceof Number) c[0] = ((Number) ok).intValue();
+                            if (er instanceof Number) c[1] = ((Number) er).intValue();
+                            if (bl instanceof Number) c[2] = ((Number) bl).intValue();
+                            engines.put(en.getKey(), c);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void saveHistory() {
+        if (store == null) return;
+        List<Object> q = new ArrayList<Object>();
+        for (Object[] e : historyQ) {
+            Map<String, Object> row = new LinkedHashMap<String, Object>();
+            row.put("ts", e[0]);
+            row.put("text", e[1]);
+            q.add(row);
+        }
+        Map<String, Object> eng = new LinkedHashMap<String, Object>();
+        for (Map.Entry<String, int[]> e : engines.entrySet()) {
+            Map<String, Object> st = new LinkedHashMap<String, Object>();
+            st.put("ok", e.getValue()[0]);
+            st.put("err", e.getValue()[1]);
+            st.put("block", e.getValue()[2]);
+            eng.put(e.getKey(), st);
+        }
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("q", q);
+        out.put("eng", eng);
+        store.write(HISTORY_FILE, Json.write(out));
+    }
+
+    /** записать поиск: текст наверх (дубли — один), максимум 30; статистика — по отчётам. */
+    void recordSearch(String q) {
+        synchronized (historyQ) {
+            for (Iterator<Object[]> it = historyQ.iterator(); it.hasNext(); ) {
+                if (it.next()[1].equals(q)) it.remove();
+            }
+            historyQ.add(0, new Object[]{System.currentTimeMillis(), q});
+            while (historyQ.size() > 30) historyQ.remove(historyQ.size() - 1);
+        }
+        saveHistory();
+    }
+
+    /** засчитать отчёт источника (verify = капча — прошла живой человек). */
+    void countEngine(String id, String state) {
+        if (id == null || id.isEmpty() || "shop".equals(id)) return;
+        synchronized (engines) {
+            int[] c = engines.get(id);
+            if (c == null) { c = new int[3]; engines.put(id, c); }
+            if ("ok".equals(state)) c[0]++;
+            else if ("verify".equals(state)) c[2]++;
+            else c[1]++;
+        }
+    }
+
+    private void saveEngines() { saveHistory(); }
+
+    // ---- кэш конвейера (cache.json — формат настольного помощника: {feed, pages}) -------
+
+    /** feed: «источник|запрос|страница» → {ts, r} (отчёт ok, 20 минут);
+     *  pages: адрес страницы товара → {ts, r} (payload productCollect, 24 часа). */
+    private final Map<String, Object> cacheFeed = new LinkedHashMap<String, Object>();
+    private final Map<String, Object> cachePages = new LinkedHashMap<String, Object>();
+    private static final long FEED_TTL_MS = 20L * 60 * 1000;
+    private static final long PAGE_TTL_MS = 24L * 60 * 60 * 1000;
+
+    @SuppressWarnings("unchecked")
+    private void loadCache() {
+        try {
+            Object parsed = Json.parse(store == null ? null : store.read(CACHE_FILE));
+            if (parsed instanceof Map) {
+                Map<String, Object> c = (Map<String, Object>) parsed;
+                long now = System.currentTimeMillis();
+                Object feed = c.get("feed");
+                if (feed instanceof Map) {
+                    for (Map.Entry<String, Object> e : ((Map<String, Object>) feed).entrySet()) {
+                        if (e.getValue() instanceof Map) {
+                            Object ts = ((Map<String, Object>) e.getValue()).get("ts");
+                            if (ts instanceof Number && now - ((Number) ts).longValue() < FEED_TTL_MS)
+                                cacheFeed.put(e.getKey(), e.getValue());
+                        }
+                    }
+                }
+                Object pages = c.get("pages");
+                if (pages instanceof Map) {
+                    for (Map.Entry<String, Object> e : ((Map<String, Object>) pages).entrySet()) {
+                        if (e.getValue() instanceof Map) {
+                            Object ts = ((Map<String, Object>) e.getValue()).get("ts");
+                            if (ts instanceof Number && now - ((Number) ts).longValue() < PAGE_TTL_MS)
+                                cachePages.put(e.getKey(), e.getValue());
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void saveCache() {
+        if (store == null) return;
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("feed", cacheFeed);
+        out.put("pages", cachePages);
+        store.write(CACHE_FILE, Json.write(out));
     }
 
     // ---- журнал -----------------------------------------------------------------------
 
     void log(String message, boolean warn) {
-        String line = "[" + time() + "] " + message;
+        String line = "[" + time() + "] " + (warn ? "⚠ " : "") + message;
         synchronized (lines) {
             lines.add(new String[]{line, warn ? "warn" : ""});
             while (lines.size() > 40) lines.remove(0);
         }
         if (logger != null) logger.log(message, warn);
+        // журнал между запусками (как настольный): файл в папке данных,
+        // обрезка — хвост 96 КБ, когда файл вырос за 256 КБ
+        if (store != null) {
+            try {
+                String prev = store.read(LOG_FILE);
+                StringBuilder out = new StringBuilder(prev == null ? "" : prev);
+                if (out.length() > 256 * 1024) out.delete(0, out.length() - 96 * 1024);
+                out.append(line).append('\n');
+                store.write(LOG_FILE, out.toString());
+            } catch (Exception ignored) { }
+        }
     }
 
     private static String time() {
@@ -523,12 +690,32 @@ public final class HelperCore {
                 names.append(srcLabel(s));
             }
             log("поиск " + job.sid + ": обхожу " + names, false);
+            recordSearch(job.q);
             boolean first = true;
             for (int i = 0; i < job.sources.size(); i++) {
                 if (job.cancelled) break;
+                if (job.pricedEnough && !job.noEarlyStop) {
+                    log("  подтверждённых цен достаточно — остальные источники не обхожу", false);
+                    break;
+                }
                 Source src = job.sources.get(i);
-                Result r = visit(job, src, first);
-                first = false;
+                Result r = null;
+                // кэш конвейера: свежая выдача — страницу не открываем (M1, как настольный)
+                String key = feedKey(src, job.q);
+                Object cached = feedCacheGet(key);
+                if (cached != null) {
+                    r = resultFromFeedCache(cached, src);
+                    log("  " + srcLabel(src) + ": из кэша (" + r.cachedMin + " мин назад) — " + r.items + " результатов", false);
+                }
+                if (r == null) {
+                    r = visit(job, src, first);
+                    first = false;
+                    if ("ok".equals(r.state) && r.payloadRaw != null && r.items > 0) {
+                        feedCacheStore(key, r);
+                    } else if ("ok".equals(r.state) && r.items == 0) {
+                        saveSnapshot(job, src, r);   // слепок для разбора вёрстки
+                    }
+                }
                 if ("blocked".equals(r.state)) r = unblock(job, src, r);
                 pushResult(job, src, r);
                 if ("ok".equals(r.state) && !job.cancelled) {
@@ -551,8 +738,104 @@ public final class HelperCore {
             failRest(job);
             job.running = false;
             job.finishedAt = System.currentTimeMillis();
+            // статистика источников (ok/err/капча) — самообучение страницы;
+            // цены со страниц товаров и витрины магазинов — не про поисковики
+            for (Result r : job.results) {
+                if ("product".equals(r.state) || "checked".equals(r.state)) continue;
+                countEngine(r.id, r.state);
+            }
+            saveEngines();
+            saveCache();
             log("поиск " + job.sid + " завершён за " + String.format(Locale.US, "%.1f", (job.finishedAt - t0) / 1000.0) + " с: " + summarize(job), false);
         }
+    }
+
+    /** ключ кэша выдачи: адрес страницы (+номер): один адрес — одна выдача;
+     *  в реальной работе адрес содержит запрос, так что ключ точен и для
+     *  регионов, и для тестовых адресов с параметрами */
+    static String feedKey(Source src, String q) {
+        return src.url + "|" + src.page;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object feedCacheGet(String key) {
+        synchronized (cacheFeed) {
+            Object e = cacheFeed.get(key);
+            if (e instanceof Map) {
+                Object ts = ((Map<String, Object>) e).get("ts");
+                if (ts instanceof Number && System.currentTimeMillis() - ((Number) ts).longValue() < FEED_TTL_MS)
+                    return e;
+            }
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Result resultFromFeedCache(Object entry, Source src) {
+        try {
+            Map<String, Object> e = (Map<String, Object>) entry;
+            long ts = ((Number) e.get("ts")).longValue();
+            Map<String, Object> row = (Map<String, Object>) e.get("r");
+            Result r = Result.ok((String) row.get("payloadRaw"), (String) row.get("url"),
+                    ((Number) row.get("items")).intValue(), 0, true, null);
+            r.cachedMin = Math.max(1, (System.currentTimeMillis() - ts) / 60000L);
+            r.host = src.host;
+            r.name = src.name;
+            return r;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private void feedCacheStore(String key, Result r) {
+        synchronized (cacheFeed) {
+            Map<String, Object> row = new LinkedHashMap<String, Object>();
+            row.put("payloadRaw", r.payloadRaw);
+            row.put("url", r.url);
+            row.put("items", r.items);
+            Map<String, Object> e = new LinkedHashMap<String, Object>();
+            e.put("ts", System.currentTimeMillis());
+            e.put("r", row);
+            cacheFeed.put(key, e);
+            // держим последние 80 выдач
+            while (cacheFeed.size() > 80) {
+                String first = cacheFeed.keySet().iterator().next();
+                cacheFeed.remove(first);
+            }
+        }
+    }
+
+    /** слепок выдачи без товаров (как настольный): последние 10 —
+     *  snapshots/snapshot-<время>.json; чинить разбор по живой странице */
+    private void saveSnapshot(Job job, Source src, Result r) {
+        if (store == null || r.payloadRaw == null) return;
+        // кольцо из 10 файлов snapshot-N.json через DataStore (без подпапок):
+        // перезаписывается старейший
+        try {
+            java.util.List<String> names = new ArrayList<String>();
+            for (int i = 0; i < 10; i++) names.add("snapshot-" + i + ".json");
+            // кольцо: сдвиг не делаем — просто перезаписываем старейший по времени
+            long oldest = Long.MAX_VALUE;
+            String target = names.get(0);
+            for (String n : names) {
+                String text = store.read(n);
+                if (text == null) { target = n; oldest = -1; break; }
+                int cut = text.indexOf(10);   // перевод строки
+                try {
+                    long ts = Long.parseLong(text.substring(0, cut > 0 ? cut : text.length()).trim());
+                    if (ts < oldest) { oldest = ts; target = n; }
+                } catch (NumberFormatException ignored) { target = n; break; }
+            }
+            Map<String, Object> snap = new LinkedHashMap<String, Object>();
+            snap.put("ts", System.currentTimeMillis());
+            snap.put("q", job.q);
+            snap.put("id", src.id);
+            snap.put("url", r.url);
+            snap.put("items", r.items);
+            snap.put("note", r.note);
+            snap.put("payload", r.payloadRaw);
+            store.write(target, System.currentTimeMillis() + (char) 10 + Json.write(snap));
+        } catch (Exception ignored) { }
     }
 
     /** один адрес: обход → отчёт (сбой обхода — отчёт с ошибкой, поиск продолжается) */
@@ -610,6 +893,28 @@ public final class HelperCore {
         }
     }
 
+    // ранняя остановка: подтверждённых цен достаточно, когда их дали хотя бы
+    // три источника и не меньше шести штук — остальные ссылки не открываем
+    // (как pricedEnough в настольном помощнике)
+    private void maybePricedEnough(Job job) {
+        if (job.pricedEnough) return;
+        java.util.Map<String, Integer> bySrc = new java.util.HashMap<String, Integer>();
+        int total = 0;
+        synchronized (job.results) {
+            for (Result r : job.results) {
+                if ("product".equals(r.state) && r.price > 0) {
+                    Integer n = bySrc.get(r.id);
+                    bySrc.put(r.id, n == null ? 1 : n + 1);
+                    total++;
+                }
+            }
+        }
+        if (bySrc.size() >= 3 && total >= 6) {
+            job.pricedEnough = true;
+            log("  подтверждённых цен достаточно (" + total + " от " + bySrc.size() + " источников) — остальные ссылки не открываю", false);
+        }
+    }
+
     // какие ссылки выдачи открыть за ценами: до VERIFY_PER_SOURCE ссылок на
     // источник, по очереди (одно окно), не дольше VERIFY_SOURCE_MS на источник
     // и VERIFY_TOTAL_MS на поиск
@@ -623,9 +928,15 @@ public final class HelperCore {
         for (String[] t : targets) {
             long spent = System.currentTimeMillis() - t0;
             if (job.cancelled || spent >= VERIFY_SOURCE_MS || job.verifySpent + spent >= VERIFY_TOTAL_MS) break;
+            if (job.pricedEnough) break;   // ранняя остановка: подтверждённых цен достаточно
             if (t == null || t.length < 1 || t[0] == null || t[0].isEmpty()) continue;
             String link = t[0];
             String linkTitle = t.length > 1 && t[1] != null ? t[1] : "";
+            // дедуп: одна страница товара — одна проверка за поиск
+            synchronized (job.pageClaims) {
+                if (job.pageClaims.contains(link)) continue;
+                job.pageClaims.add(link);
+            }
             Probe p;
             try { p = crawler.probe(link, job); }
             catch (Exception e) { p = Probe.fail(link, "помощник: " + e.getMessage()); }
@@ -661,7 +972,11 @@ public final class HelperCore {
             log("  " + label + ": страница товара → «" + cut(title, 50) + "» — " + fmtPrice(p.price) + " " + p.currency
                     + " (" + p.via + ", " + String.format(Locale.US, "%.1f", p.ms / 1000.0) + " с)", false);
             history.append(url, title, p.price, p.currency, src.id);
-            pushResult(job, src, Result.product(link, url, title, p.price, p.currency, p.img, p.via, p.ms));
+            Result prod = Result.product(link, url, title, p.price, p.currency, p.img, p.via, p.ms);
+            prod.available = p.available == null ? true : p.available;
+            prod.verifiedAt = System.currentTimeMillis();
+            pushResult(job, src, prod);
+            maybePricedEnough(job);
         } else {
             log("  " + label + ": страница товара без цены" + (title.isEmpty() ? "" : " («" + cut(title, 40) + "»)")
                     + (p.block().isEmpty() ? "" : " — " + p.block()), true);
@@ -793,6 +1108,7 @@ public final class HelperCore {
             row.put("items", r.items);
             row.put("loaded", r.loaded);
             row.put("webdriver", r.webdriver);
+            if (r.cachedMin > 0) row.put("cached", r.cachedMin);
         } else if ("product".equals(r.state)) {
             row.put("of", r.of);
             row.put("url", r.url);
@@ -801,7 +1117,10 @@ public final class HelperCore {
             row.put("currency", r.currency.isEmpty() ? null : r.currency);
             row.put("img", r.img.isEmpty() ? null : r.img);
             row.put("via", r.via);
+            row.put("available", r.available);
+            row.put("verifiedAt", r.verifiedAt > 0 ? r.verifiedAt : r.ts);
             row.put("ts", r.ts);
+            if (r.cachedMin > 0) row.put("cached", r.cachedMin);   // цена из кэша: сколько минут назад
         } else if ("checked".equals(r.state)) {
             row.put("of", r.of);
             row.put("url", r.url);
@@ -838,6 +1157,31 @@ public final class HelperCore {
         }
         m.put("browser", b);
         m.put("running", current != null && current.running);
+        // история запросов — подсказки-чипы на странице (последние 8)
+        List<Object> hints = new ArrayList<Object>();
+        synchronized (historyQ) {
+            for (int i = 0; i < historyQ.size() && i < 8; i++) {
+                Map<String, Object> row = new LinkedHashMap<String, Object>();
+                row.put("ts", historyQ.get(i)[0]);
+                row.put("text", historyQ.get(i)[1]);
+                hints.add(row);
+            }
+        }
+        m.put("history", hints);
+        // статистика источников: страница переставляет капченные в конец очереди
+        Map<String, Object> eng = new LinkedHashMap<String, Object>();
+        synchronized (engines) {
+            for (Map.Entry<String, int[]> e : engines.entrySet()) {
+                Map<String, Object> st = new LinkedHashMap<String, Object>();
+                st.put("ok", e.getValue()[0]);
+                st.put("err", e.getValue()[1]);
+                st.put("block", e.getValue()[2]);
+                eng.put(e.getKey(), st);
+            }
+        }
+        m.put("engines", eng);
+        // курсы валют ЦБ РФ (свежие или из кэша недели) — пересчёт цен на странице
+        try { m.put("rates", rates()); } catch (Exception e) { m.put("rates", null); }
         // реестр магазинов: сводка (весь список — в /registry)
         m.put("registry", registryView());
         m.put("update", null);
@@ -1065,7 +1409,7 @@ public final class HelperCore {
             if ("/ping".equals(r.path)) return jsonReply(200, Json.write(ping()), origin);
             if ("/log".equals(r.path)) {
                 // журнал для панели страницы — как /log настольного помощника:
-                // строки, версия; файла журнала на Android нет (file: null);
+                // строки, версия; файл журнала между запусками — helper.log;
                 // ?lines=N ограничивает выдачу (1..500)
                 int want = 150;
                 String lp = r.query.containsKey("lines") ? r.query.get("lines") : null;
@@ -1078,7 +1422,7 @@ public final class HelperCore {
                 java.util.Map<String, Object> logJson = new java.util.LinkedHashMap<String, Object>();
                 logJson.put("v", version);
                 logJson.put("lines", logLines);
-                logJson.put("file", null);
+                logJson.put("file", store == null ? null : "helper.log");
                 return jsonReply(200, Json.write(logJson), origin);
             }
             if ("/registry".equals(r.path)) return jsonReply(200, Json.write(registryFull()), origin);
@@ -1132,6 +1476,7 @@ public final class HelperCore {
                 String sid = String.valueOf(body.get("sid"));
                 String q = String.valueOf(body.get("q") == null ? "" : body.get("q"));
                 Job job = startJob(sid, q, regionOf(body), sources);
+                job.noEarlyStop = Boolean.TRUE.equals(body.get("noEarlyStop"));
                 return jsonReply(202, "{\"sid\":" + Json.write(job.sid) + ",\"accepted\":true,\"total\":" + job.sources.size() + "}", origin);
             }
             if ("/cancel".equals(r.path)) {
@@ -1141,6 +1486,28 @@ public final class HelperCore {
                 boolean had = job != null;
                 if (job != null) cancelJob(job, "отменён страницей");
                 return jsonReply(200, "{\"cancelled\":" + had + "}", origin);
+            }
+            if ("/log".equals(r.path)) {
+                // жалоба страницы (как настольный помощник): строчка в журнал
+                String msg = body.get("msg") == null ? "" : String.valueOf(body.get("msg"));
+                msg = msg.replaceAll("\\s+", " ").trim();
+                if (msg.isEmpty()) return jsonReply(400, "{\"error\":\"пустое сообщение\"}", origin);
+                if (msg.length() > 500) msg = msg.substring(0, 500);
+                log("страница: " + msg, true);
+                return jsonReply(200, "{\"ok\":true}", origin);
+            }
+            if ("/geo".equals(r.path)) {
+                // город по координатам (Nominatim, кэш geo.json) — для витрин
+                // магазинов реестра в регионе пользователя
+                double lat = num(body.get("lat")), lon = num(body.get("lon"));
+                if (lat == 0 && lon == 0 && body.get("lat") == null) return jsonReply(400, errJson("нужны lat и lon"), origin);
+                if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return jsonReply(400, errJson("нужны lat и lon"), origin);
+                try {
+                    String city = geoCity(lat, lon);
+                    return jsonReply(200, "{\"city\":" + Json.write(city) + "}", origin);
+                } catch (Exception e) {
+                    return jsonReply(502, errJson("не определился город: " + e.getMessage()), origin);
+                }
             }
             if ("/shutdown".equals(r.path)) {
                 // кнопка «закрыть» в приложении: останавливаемся после ответа
@@ -1156,6 +1523,88 @@ public final class HelperCore {
             return jsonReply(404, "{\"error\":\"нет такого адреса\"}", origin);
         }
         return jsonReply(405, "{\"error\":\"метод не поддерживается\"}", origin);
+    }
+
+    private static double num(Object v) {
+        if (v instanceof Number) return ((Number) v).doubleValue();
+        try { return Double.parseDouble(String.valueOf(v)); } catch (Exception e) { return 0; }
+    }
+
+    /** Город по координатам: Nominatim (кэш в geo.json — как настольный помощник). */
+    String geoCity(double lat, double lon) throws Exception {
+        if (web == null) throw new IllegalStateException("нет сетевого канала");
+        String key = String.format(Locale.US, "%.2f,%.2f", lat, lon);
+        java.util.Map<String, Object> cache = new java.util.LinkedHashMap<String, Object>();
+        try {
+            Object parsed = Json.parse(store == null ? null : store.read(GEO_FILE));
+            if (parsed instanceof Map) cache = (Map<String, Object>) parsed;
+            Object hit = cache.get(key);
+            if (hit instanceof String) return (String) hit;
+        } catch (Exception ignored) { }
+        String url = "https://nominatim.openstreetmap.org/reverse?format=json&lat=" + key.split(",")[0]
+                + "&lon=" + key.split(",")[1] + "&zoom=10&accept-language=ru";
+        String body = web.get(url, 15000);
+        Object parsed = Json.parse(body);
+        Object city = null;
+        if (parsed instanceof Map) {
+            Object a = ((Map<String, Object>) parsed).get("address");
+            if (a instanceof Map) {
+                Map<String, Object> addr = (Map<String, Object>) a;
+                city = addr.get("city");
+                if (city == null) city = addr.get("town");
+                if (city == null) city = addr.get("state");
+            }
+        }
+        if (!(city instanceof String) || ((String) city).isEmpty()) throw new IllegalStateException("город не найден");
+        cache.put(key, city);
+        if (store != null) store.write(GEO_FILE, Json.write(cache));
+        return (String) city;
+    }
+
+    /** Курсы валют ЦБ РФ (обновляются раз в неделю, кэш rates.json — как настольный). */
+    java.util.Map<String, Object> rates() {
+        if (web == null) return null;
+        long now = System.currentTimeMillis();
+        try {
+            Object parsed = Json.parse(store == null ? null : store.read(RATES_FILE));
+            if (parsed instanceof Map) {
+                Map<String, Object> m = (Map<String, Object>) parsed;
+                Object ts = m.get("ts");
+                if (ts instanceof Number && now - ((Number) ts).longValue() < 7L * 24 * 3600 * 1000) {
+                    Map<String, Object> fresh = new java.util.LinkedHashMap<String, Object>();
+                    fresh.put("usd", m.get("usd"));
+                    fresh.put("eur", m.get("eur"));
+                    fresh.put("kzt", m.get("kzt"));
+                    fresh.put("fresh", true);
+                    return fresh;
+                }
+            }
+        } catch (Exception ignored) { }
+        try {
+            String body = web.get("https://www.cbr-xml-daily.ru/daily_json.js", 8000);
+            Object parsed = Json.parse(body);
+            if (parsed instanceof Map) {
+                Object v = ((Map<String, Object>) parsed).get("Valute");
+                Map<String, Object> out = new java.util.LinkedHashMap<String, Object>();
+                Map<String, Object> save = new java.util.LinkedHashMap<String, Object>();
+                if (v instanceof Map) {
+                    Map<String, Object> val = (Map<String, Object>) v;
+                    Object usd = val.get("USD") instanceof Map ? ((Map<String, Object>) val.get("USD")).get("Value") : null;
+                    Object eur = val.get("EUR") instanceof Map ? ((Map<String, Object>) val.get("EUR")).get("Value") : null;
+                    Object kzt = val.get("KZT") instanceof Map ? ((Map<String, Object>) val.get("KZT")).get("Value") : null;
+                    if (usd instanceof Number) { out.put("usd", usd); save.put("usd", usd); }
+                    if (eur instanceof Number) { out.put("eur", eur); save.put("eur", eur); }
+                    if (kzt instanceof Number) { out.put("kzt", ((Number) kzt).doubleValue() / 100.0); save.put("kzt", ((Number) kzt).doubleValue() / 100.0); }
+                }
+                if (!save.isEmpty()) {
+                    save.put("ts", now);
+                    if (store != null) store.write(RATES_FILE, Json.write(save));
+                    out.put("fresh", true);
+                    return out;
+                }
+            }
+        } catch (Exception ignored) { }
+        return null;   // не вышло — страница считает «оценкой» по своей таблице
     }
 
     private static Http.Response htmlReply(String html, String origin) {
