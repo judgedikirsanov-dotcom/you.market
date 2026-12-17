@@ -148,6 +148,14 @@ jobs:
             cp apps/helper-rs/target/release/you-market-helper helper-dist/
             strip helper-dist/you-market-helper || true
           fi
+      # упаковать как ждёт make_release_dist: web/ + лицензии + build-info + бинарник
+      # (исполняемый файл последним, режим 0755 — проверяется при чтении архива)
+      - name: "Упаковать архив помощника (web/ + бинарник)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tools/pack_helper_zip.js
+          ls -la helper-dist/
       - name: "Проверка файла (ключи и HTTP API)"
         shell: bash
         run: |
