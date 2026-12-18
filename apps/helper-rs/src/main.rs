@@ -43,7 +43,19 @@ fn main() {
         let hh = h.clone();
         std::thread::spawn(move || you_market_helper::http_api::refresh_registry(&hh));
     }
-    // окно приложения: блокирует главный поток до закрытия
+    // окно приложения: блокирует главный поток до закрытия.
+    // --no-window / headless (нет DISPLAY и WAYLAND_DISPLAY) — сервер без окна
+    // (CI, smoke-проверки, Linux-серверы): то же поведение, что и сборка
+    // без фичи window
+    if opts.no_window || (cfg!(target_os = "linux")
+        && std::env::var("DISPLAY").is_err()
+        && std::env::var("WAYLAND_DISPLAY").is_err())
+    {
+        h.log.info("окно не открывается (нет экрана или --no-window) — работаю как сервер");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
     you_market_helper::window::run_window(h, port);
     std::process::exit(0);
 }

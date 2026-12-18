@@ -112,7 +112,11 @@ pub fn pick_product_targets(items: &serde_json::Value, limit: usize, q: &str) ->
         Ok(v) => v.get("urls").and_then(|x| x.as_array()).map(|a| {
             a.iter().filter_map(|u| u.as_str().map(String::from)).collect()
         }).unwrap_or_default(),
-        Err(_) => vec![],
+        Err(e) => {
+            // не глотаем молча: причина пустых целей видна в журнале тестов/CI
+            eprintln!("pick_product_targets: js-ошибка: {}", e);
+            vec![]
+        }
     }
 }
 
@@ -172,8 +176,32 @@ fn js_str(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Инициализация quickjs-контекста ДО тела каждого теста: Rust-тесты
+    /// бегут в нескольких потоках, QuickJS не потокобезопасен даже при
+    /// создании — первая инициализация обязана закончиться до того, как
+    /// второй тест войдёт в JS (в release-сборке без этого ловили гонку
+    /// «Could not convert value to string»: два потока одновременно
+    /// оказывались внутри создания контекста и загрузки библиотек).
+    /// OnceLock::get_or_init взаимно исключает: второй поток ждёт первого.
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    fn js_ready() {
+        INIT.get_or_init(|| {
+            // QuickJS-парсер (bridge-lib.js — 1300 строк) при загрузке тратит
+            // много стека: тестовым потокам Rust (2 МБ в release) его не
+            // хватало — stack overflow. Инициализируем JS в потоке с большим
+            // стеком; OnceLock держит остальные тесты до конца инициализации.
+            let t = std::thread::Builder::new()
+                .name("js-init".into())
+                .stack_size(64 * 1024 * 1024)
+                .spawn(|| Lazy::force(&JS))
+                .expect("поток js-init не создался");
+            t.join().expect("инициализация quickjs упала");
+        });
+    }
+
     #[test]
     fn detect_block_works() {
+        js_ready();
         assert_eq!(
             detect_block("<html><div class='SmartCaptcha'>Подтвердите</div></html>").as_deref(),
             Some("капча (антибот) — выдача с этой сети недоступна")
@@ -183,6 +211,7 @@ mod tests {
 
     #[test]
     fn pick_targets_works() {
+        js_ready();
         let items = serde_json::json!([
             { "url": "https://shop-1.example/products/a", "title": "Велосипед Stels", "price": 12990, "currency": "RUB" },
             { "url": "https://shop-1.example/products/b", "title": "Велосипед Forward", "price": 15990, "currency": "RUB" }
@@ -194,6 +223,7 @@ mod tests {
 
     #[test]
     fn plan_works() {
+        js_ready();
         let p = build_plan("купить горный велосипед").expect("план");
         assert_eq!(p["intent"], "buy");
         assert!(p["queries"]["market"].as_str().unwrap().contains("велосипед"));
@@ -201,6 +231,7 @@ mod tests {
 
     #[test]
     fn src_from_host() {
+        js_ready();
         assert_eq!(detect_src_from_host("yandex.ru").as_deref(), Some("yandex"));
     }
 }
