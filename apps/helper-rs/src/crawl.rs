@@ -913,13 +913,6 @@ fn inject_source(h: &Arc<Helper>) -> String {
     out
 }
 
-// VecDeque/Vec через raw указатели — рабочие потоки делят очереди (без Send).
-#[allow(clippy::missing_safety_doc)]
-unsafe fn unsafe_queue<T>(m: &Mutex<T>) -> Arc<Mutex<T>> {
-    // рабочие потоки делят очередь через Arc: владельцы живут до конца run_job
-    unsafe { Arc::from_raw(m as *const Mutex<T> as *mut Mutex<T>) }
-}
-
 impl Helper {
     /// Кэш конвейера (ленивая инициализация: живёт в Helper, но загружается
     /// при первом обращении — чтобы тесты без папки данных работали).
