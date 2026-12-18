@@ -199,15 +199,21 @@ mod tests {
         });
     }
 
+    /// Диагностика моста: печатается в stdout теста и попадает в failures-блок.
+    mod panic {
+        pub fn diagnose(info: String) {
+            eprintln!("js-диагностика: {}", info);
+        }
+    }
+
     #[test]
     fn detect_block_works() {
         js_ready();
         // диагностика Windows: если JS-мост не работает, показываем фактическую
         // ошибку движка — она попадёт в аннотации CI и в журнал
-        match eval_json("JSON.stringify({ t: typeof FSCore, d: typeof FSCore === 'object' ? typeof FSCore.detectBlock : null, n: typeof FilterCore })") {
-            Ok(info) => eprintln!("js-диагностика: {}", info),
-            Err(e) => panic!("JS-контекст не отвечает: {}", e),
-        }
+        let diag = eval_json("JSON.stringify({ t: typeof FSCore, d: typeof FSCore === 'object' ? typeof FSCore.detectBlock : null, n: typeof FilterCore, r: typeof FSRegistry, p: typeof FSPlanner })")
+            .unwrap_or_else(|e| format!("\"js-контекст не отвечает: {}\"", e));
+        panic::diagnose(diag);
         assert_eq!(
             detect_block("<html><div class='SmartCaptcha'>Подтвердите</div></html>").as_deref(),
             Some("капча (антибот) — выдача с этой сети недоступна")

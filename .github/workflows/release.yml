@@ -200,8 +200,9 @@ jobs:
             tr -d '\r' < helper-test.log 2>/dev/null | grep -a '\.\.\. FAILED' | head -3
             echo '✗ паника:'
             tr -d '\r' < helper-test.log 2>/dev/null | grep -a 'panicked at' -A2 | grep -av '^--$' | head -3
-            echo '✗ js-диагностика (typeof):'
-            tr -d '\r' < helper-test.log 2>/dev/null | grep -aA1 'js-диагностика' | grep -av '^--$' | head -2
+            tr -d '\r' < helper-test.log 2>/dev/null | grep -a 'js-диагностика' | head -1
+            echo '✗ stdout упавших тестов:'
+            tr -d '\r' < helper-test.log 2>/dev/null | sed -n '/stdout ----/,/^----/p' | grep -av '^----' | head -5
             echo '✗ cargo:'
             tr -d '\r' < helper-test.log 2>/dev/null | grep -a '^error' | head -3
           } | head -10 | while IFS= read -r line; do
