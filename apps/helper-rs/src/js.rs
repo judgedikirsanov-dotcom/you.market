@@ -46,6 +46,8 @@ unsafe impl Send for Js {}
 
 static JS: Lazy<Mutex<Js>> = Lazy::new(|| {
     let ctx = Context::builder().build().expect("quickjs-контекст не создался");
+    // стек JS-интерпретатора: дефолт 1 МБ мал для bridge-lib.js (1300 строк)
+    ctx.set_max_stack_size(8 * 1024 * 1024);
     let dir = web_dir();
     let mut prelude = String::new();
     for name in ["filter-core.js", "core.js", "bridge-lib.js", "registry.js"] {
@@ -66,6 +68,14 @@ static JS: Lazy<Mutex<Js>> = Lazy::new(|| {
 /// Выполнить JS-выражение, вернуть строку (JSON). Ошибка JS — Err.
 fn eval_json(expr: &str) -> Result<String, String> {
     let js = JS.lock().unwrap();
+    // quickjs запоминает вершину стека потока, в котором создан рантайм
+    // (у нас — поток инициализации с большим стеком), и проверяет лимит
+    // относительно неё: на Windows стеки тест-потоков лежат НИЖЕ, и движок
+    // ложно рапортовал переполнение («Could not convert value to string» —
+    // исключение stringify поверх исключения). Пересбрасываем stack_top
+    // на текущий поток перед каждым eval: лок вызовов короткий, мьютекс
+    // сериализует доступ, вызов O(1).
+    js.ctx.update_stack_top();
     let v = js.ctx.eval(expr, false).map_err(|e| format!("js: {:?}", e))?;
     v.to_string().map_err(|e| format!("js-строка: {:?}", e))
 }
@@ -199,21 +209,9 @@ mod tests {
         });
     }
 
-    /// Диагностика моста: печатается в stdout теста и попадает в failures-блок.
-    mod panic {
-        pub fn diagnose(info: String) {
-            eprintln!("js-диагностика: {}", info);
-        }
-    }
-
     #[test]
     fn detect_block_works() {
         js_ready();
-        // диагностика Windows: если JS-мост не работает, показываем фактическую
-        // ошибку движка — она попадёт в аннотации CI и в журнал
-        let diag = eval_json("JSON.stringify({ t: typeof FSCore, d: typeof FSCore === 'object' ? typeof FSCore.detectBlock : null, n: typeof FilterCore, r: typeof FSRegistry, p: typeof FSPlanner })")
-            .unwrap_or_else(|e| format!("\"js-контекст не отвечает: {}\"", e));
-        panic::diagnose(diag);
         assert_eq!(
             detect_block("<html><div class='SmartCaptcha'>Подтвердите</div></html>").as_deref(),
             Some("капча (антибот) — выдача с этой сети недоступна")
