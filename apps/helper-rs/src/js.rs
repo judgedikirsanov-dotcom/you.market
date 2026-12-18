@@ -202,6 +202,12 @@ mod tests {
     #[test]
     fn detect_block_works() {
         js_ready();
+        // диагностика Windows: если JS-мост не работает, показываем фактическую
+        // ошибку движка — она попадёт в аннотации CI и в журнал
+        match eval_json("JSON.stringify({ t: typeof FSCore, d: typeof FSCore === 'object' ? typeof FSCore.detectBlock : null, n: typeof FilterCore })") {
+            Ok(info) => eprintln!("js-диагностика: {}", info),
+            Err(e) => panic!("JS-контекст не отвечает: {}", e),
+        }
         assert_eq!(
             detect_block("<html><div class='SmartCaptcha'>Подтвердите</div></html>").as_deref(),
             Some("капча (антибот) — выдача с этой сети недоступна")
