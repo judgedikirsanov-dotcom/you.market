@@ -138,8 +138,10 @@ jobs:
       - name: Собрать помощника (Rust, окно приложения)
         shell: bash
         run: |
-          cargo build --release --features window --manifest-path apps/helper-rs/Cargo.toml
-          cargo test  --release --manifest-path apps/helper-rs/Cargo.toml
+          set -o pipefail
+          export RUST_BACKTRACE=1
+          { cargo build --release --features window --manifest-path apps/helper-rs/Cargo.toml 2>&1 | tee helper-build.log; } && \
+          { cargo test  --release --manifest-path apps/helper-rs/Cargo.toml 2>&1 | tee helper-test.log; } && \
           mkdir -p helper-dist
           if [ "$RUNNER_OS" = "Windows" ]; then
             cp apps/helper-rs/target/release/you-market-helper.exe helper-dist/
@@ -166,8 +168,12 @@ jobs:
           "$BIN" --port 8765 --data-dir /tmp/ym-smoke --no-browser --no-registry --no-window --quiet &
           PID=$!
           sleep 2
-          curl -fsS http://127.0.0.1:8765/ping | grep -o '"fsHelper":true'
-          curl -fsS http://127.0.0.1:8765/ | head -c 40
+          # pipefail+head рвёт пайп — curl получает SIGPIPE и шаг падает
+          # (exit 141/23); ответ читаем в переменную, без пайпа
+          PING=$(curl -fsS http://127.0.0.1:8765/ping)
+          echo "$PING" | grep -o '"fsHelper":true'
+          INDEX=$(curl -fsS http://127.0.0.1:8765/ || true)
+          echo "${INDEX:0:40}"
           kill $PID 2>/dev/null || true
       # настоящая установка своего Chrome: официальный дистрибутив dl.google.com,
       # распаковка (Windows — msiexec /a из MSI, Linux — tar из deb) и приёмочный
@@ -181,13 +187,21 @@ jobs:
         shell: bash
         run: |
           {
-            echo '— хвост журнала сборки:'
-            tail -n 4 helper-build.log 2>/dev/null | tr -d '\000'
+            echo '— журнал сборки: ошибки cargo:'
+            grep -aE '^error|error\[' helper-build.log 2>/dev/null | head -6 | tr -d '\000'
+            echo '— журнал сборки: строки вокруг ошибки:'
+            grep -aB2 -A6 -E '^error|error\[' helper-build.log 2>/dev/null | head -24 | tr -d '\000'
+            echo '— журнал сборки: хвост:'
+            tail -n 12 helper-build.log 2>/dev/null | tr -d '\000'
+            echo '— журнал тестов: ошибки:'
+            grep -aE '^error|panicked|FAILED' helper-test.log 2>/dev/null | head -6 | tr -d '\000'
+            echo '— журнал тестов: хвост:'
+            tail -n 8 helper-test.log 2>/dev/null | tr -d '\000'
             echo '— установка своего Chrome, ошибки:'
             grep -aE '^✗' install_test.log 2>/dev/null | head -4 | tr -d '\000'
             echo '— установка своего Chrome, хвост:'
             tail -n 8 install_test.log 2>/dev/null | tr -d '\000'
-          } | tail -n 15 | while IFS= read -r line; do
+          } | tail -n 40 | while IFS= read -r line; do
             printf '::error::%s\n' "${line:0:240}"
           done || true
       - name: Архив носит ожидаемое имя
@@ -198,7 +212,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: helper-log-${{ matrix.name }}
-          path: helper-build.log
+          path: |
+            helper-build.log
+            helper-test.log
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v7
