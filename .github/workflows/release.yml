@@ -192,11 +192,17 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          # лимит GitHub ~10 аннотаций: только строки ошибки — они всегда первые
+          # лимит GitHub ~10 аннотаций: только точные маркеры падения.
+          # (grep 'error' матчит «thiserror» в Downloaded-строках и топит
+          # лимит мусором — паттерны якорные, шум исключён)
           {
-            tr -d '\r' < helper-build.log 2>/dev/null | grep -aB1 -A7 'error' | head -8
-            tr -d '\r' < helper-test.log 2>/dev/null | grep -aB1 -A5 -E 'error|panicked|FAILED' | head -4
-          } | head -9 | while IFS= read -r line; do
+            echo '✗ упавшие тесты:'
+            tr -d '\r' < helper-test.log 2>/dev/null | grep -a '\.\.\. FAILED' | head -3
+            echo '✗ паника:'
+            tr -d '\r' < helper-test.log 2>/dev/null | grep -a 'panicked at' -A2 | grep -av '^--$' | head -4
+            echo '✗ cargo:'
+            tr -d '\r' < helper-test.log 2>/dev/null | grep -a '^error' | head -3
+          } | head -10 | while IFS= read -r line; do
             printf '::error::%s\n' "${line:0:240}"
           done || true
           # полный журнал — в сводку шага (видна на странице запуска)
@@ -206,9 +212,13 @@ jobs:
             tr -d '\r' < helper-build.log 2>/dev/null | tail -n 60
             echo '```'
             if [ -f helper-test.log ]; then
-              echo '### журнал тестов (хвост 30 строк)'
+              echo '### журнал тестов (хвост 80 строк)'
               echo '```'
-              tr -d '\r' < helper-test.log | tail -n 30
+              tr -d '\r' < helper-test.log | tail -n 80
+              echo '```'
+              echo '### секция failures'
+              echo '```'
+              tr -d '\r' < helper-test.log | sed -n '/^failures:$/,/^test result/p' | head -60
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
