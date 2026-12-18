@@ -140,9 +140,15 @@ jobs:
         run: |
           set -o pipefail
           export RUST_BACKTRACE=1
-          { cargo build --release --features window --manifest-path apps/helper-rs/Cargo.toml 2>&1 | tee helper-build.log; } && \
-          { cargo test  --release --manifest-path apps/helper-rs/Cargo.toml 2>&1 | tee helper-test.log; } && \
-          mkdir -p helper-dist || { echo '✗ mkdir helper-dist не удался'; exit 1; }
+          if ! { cargo build --release --features window --manifest-path apps/helper-rs/Cargo.toml 2>&1 | tee helper-build.log; }; then
+            echo '✗ cargo build упал'
+            exit 101
+          fi
+          if ! { cargo test  --release --manifest-path apps/helper-rs/Cargo.toml 2>&1 | tee helper-test.log; }; then
+            echo '✗ cargo test упал'
+            exit 102
+          fi
+          mkdir -p helper-dist
           if [ "$RUNNER_OS" = "Windows" ]; then
             cp apps/helper-rs/target/release/you-market-helper.exe helper-dist/
             strip helper-dist/you-market-helper.exe || true
@@ -186,17 +192,26 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          # лимит GitHub ~10 аннотаций: только строки ошибки — они всегда первые
           {
-            echo '— журнал сборки: хвост 25 строк:'
-            tr -d '\r' < helper-build.log 2>/dev/null | tail -n 25
-            echo '— журнал тестов: хвост 10 строк:'
-            tr -d '\r' < helper-test.log 2>/dev/null | tail -n 10
-            echo '— установка Chrome: ошибки и хвост:'
-            grep -aE '^✗' install_test.log 2>/dev/null | head -4
-            tail -n 6 install_test.log 2>/dev/null
-          } | tail -n 45 | while IFS= read -r line; do
+            tr -d '\r' < helper-build.log 2>/dev/null | grep -aB1 -A7 'error' | head -8
+            tr -d '\r' < helper-test.log 2>/dev/null | grep -aB1 -A5 -E 'error|panicked|FAILED' | head -4
+          } | head -9 | while IFS= read -r line; do
             printf '::error::%s\n' "${line:0:240}"
           done || true
+          # полный журнал — в сводку шага (видна на странице запуска)
+          {
+            echo '### журнал сборки (хвост 60 строк)'
+            echo '```'
+            tr -d '\r' < helper-build.log 2>/dev/null | tail -n 60
+            echo '```'
+            if [ -f helper-test.log ]; then
+              echo '### журнал тестов (хвост 30 строк)'
+              echo '```'
+              tr -d '\r' < helper-test.log | tail -n 30
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
       - name: Архив носит ожидаемое имя
         run: test -f "helper-dist/${{ matrix.name }}.zip"
         shell: bash
