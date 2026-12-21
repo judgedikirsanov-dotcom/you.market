@@ -1,6 +1,6 @@
 [package]
 name = "you-market-helper"
-version = "4.0.0"
+version = "4.0.1"
 edition = "2021"
 description = "you.market — локальный помощник: невидимый обход источников поиска, своё окно приложения"
 license = "MIT"
@@ -39,6 +39,12 @@ flate2 = "1"
 xz2 = "0.1"
 ar = "0.9"          # разбор deb (ar-контейнер)
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# вскрытие MSI обычного Chrome без msiexec (MSI с 2025 года — «луковица»):
+# cfb — потоки MSI (Compound File Binary), cab — вложенный cabinet,
+# sevenz-rust — chrome.7z и SFX-инсталляторы; всё в чистом Rust
+cfb = "0.17"
+cab = "0.6"
+sevenz-rust = { version = "0.6", default-features = false }
 windows = { version = "0.58", features = ["Win32_System_Threading", "Win32_Foundation"] , optional = true }
 url = "2"
 

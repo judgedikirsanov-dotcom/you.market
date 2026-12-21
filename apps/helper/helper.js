@@ -781,13 +781,8 @@ function warmupBrowser(H){
 // дистрибутив и больше ничего
 const CHROME_WIN_URL = "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi";
 const CHROME_LINUX_URL = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb";
-// канал Chrome for Testing: официальный прямой zip (googlechromelabs →
-// storage.googleapis.com) — плоская упаковка, без msiexec и вложенных архивов.
-// Запасной путь установки на Windows, когда официальный MSI не получился:
-// обычный Chrome — основной канал (договорённость с 3.9), а MSI с 2025 года
-// не отдаёт файлы через msiexec /a — добывается цепочкой вложенных архивов
-// своим 7z. Linux — по-прежнему deb
-const CFT_JSON_URL = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+// только обычный Chrome с dl.google.com, запасных каналов нет: Chrome for
+// Testing не используем по договорённости — ни основным, ни запасным
 const BROWSER_DIR = "browser";                    // подпапка своего Chrome в папке данных
 const DL_MAX_BYTES = 400 * 1024 * 1024;            // дистрибутив Chrome меньше 400 МБ
 const DL_MIN_BYTES = 40 * 1024 * 1024;             // …и больше 40 МБ; меньше — это не Chrome
@@ -808,23 +803,6 @@ function chromePackageUrl(platform, base){
   if (platform === "win64") return base ? base + "/chrome.msi" : CHROME_WIN_URL;
   if (platform === "linux64") return base ? base + "/chrome.deb" : CHROME_LINUX_URL;
   throw new Error("для этой системы своего Chrome нет");
-}
-
-// адрес описания канала Chrome for Testing (base — только для тестов:
-// локальный сервер с собственным описанием)
-function cftJsonUrl(base){
-  return base ? base + "/cft.json" : CFT_JSON_URL;
-}
-
-// из описания канала — ссылка и версия Chrome для платформы (win64 и т.п.);
-// null — в описании платформы нет
-function cftPick(j, platform){
-  try {
-    const ch = j && j.channels && j.channels.Stable;
-    const one = ((ch && ch.downloads && ch.downloads.chrome) || []).find(
-      (x) => x && x.platform === platform && /^https?:\/\//.test(x.url || ""));
-    return one ? { version: String(ch.version || ""), url: one.url } : null;
-  } catch (e){ return null; }
 }
 
 // свой распаковщик 7z: официальные 7z.exe и 7z.dll едут в архиве приложения
@@ -1005,53 +983,6 @@ function archiveCandidates(root){
   return out;
 }
 
-// ---- распаковка ZIP (дистрибутив Chrome for Testing) ------------------------------
-// Обычный zip без вложенных слоёв: оглавление в конце файла, методы 0 (без
-// сжатия) и 8 (deflate). Внешние распаковщики (7z, msiexec, tar) не нужны —
-// работает везде, где работает сам помощник
-function unzipTo(zipPath, outDir, log){
-  const buf = fs.readFileSync(zipPath);
-  // конец оглавления (PK\x05\x06) ищем с хвоста: перед ним до 64 КБ комментария
-  let eocd = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--){
-    if (buf.readUInt32LE(i) === 0x06054b50){ eocd = i; break; }
-  }
-  if (eocd < 0) throw new Error("в zip нет оглавления — файл повреждён");
-  const count = buf.readUInt16LE(eocd + 10);
-  let p = buf.readUInt32LE(eocd + 16);
-  if (p === 0xffffffff) throw new Error("zip64 не поддерживается — файл повреждён");
-  fs.mkdirSync(outDir, { recursive: true });
-  let done = 0;
-  for (let i = 0; i < count; i++){
-    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error("запись оглавления не на месте — zip повреждён");
-    const method = buf.readUInt16LE(p + 10);
-    const csize = buf.readUInt32LE(p + 20);
-    const usize = buf.readUInt32LE(p + 24);
-    const nlen = buf.readUInt16LE(p + 28), elen = buf.readUInt16LE(p + 30), clen = buf.readUInt16LE(p + 32);
-    const off = buf.readUInt32LE(p + 42);
-    const name = buf.toString("utf8", p + 46, p + 46 + nlen);
-    p += 46 + nlen + elen + clen;
-    if (off === 0xffffffff || csize === 0xffffffff || usize === 0xffffffff)
-      throw new Error("zip64 не поддерживается — файл повреждён");
-    if (/\/$/.test(name)) continue;                              // каталоги
-    if (/(^|\/)\.\.(\/|$)/.test(name) || /\\/.test(name)) continue; // наружу не выходим
-    if (buf.readUInt32LE(off) !== 0x04034b50) throw new Error("локальный заголовок не на месте — zip повреждён");
-    const ln = buf.readUInt16LE(off + 26), le = buf.readUInt16LE(off + 28);
-    const from = off + 30 + ln + le;
-    const data = buf.subarray(from, from + csize);
-    let out;
-    if (method === 0) out = data;
-    else if (method === 8) out = zlib.inflateRawSync(data);
-    else throw new Error("в zip неизвестный метод сжатия " + method + " (" + name + ")");
-    if (out.length !== usize) throw new Error("размер файла в zip не сошёлся (" + name + ")");
-    const dst = path.join(outDir, name.split("/").join(path.sep));
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.writeFileSync(dst, out);
-    done++;
-  }
-  if (log) log("zip распакован: записей " + done);
-}
-
 // выравниваем дерево под то, что ждёт exeOf: Google/Chrome/Application/chrome.exe
 // прямо в корне распаковки, и убираем мусор от промежуточных распаковок
 function normalizeWinTree(root, exe, tried){
@@ -1177,63 +1108,13 @@ function createBrowserEnv(o){
     if (s.current && hasVersion(s.current)) return { version: s.current, exe: exeOf(s.current) };
     return null;
   }
-  // установка Chrome for Testing: описание канала → прямой zip → своя
-  // распаковка → приёмочный запуск → атомарная замена. Версия — из описания
-  // канала: запускать ради неё распакованный exe не нужно
-  async function installCft(onProgress, onPhase, probe){
-    const phase = function(p){ if (onPhase) onPhase(p); };
-    const jsonPath = path.join(dir, ".cft.json");
-    const zipPath = path.join(dir, ".download.zip");
-    const tmpDir = path.join(dir, ".unpack-" + Date.now());
-    try {
-      phase("download");
-      await downloadFile(cftJsonUrl(o.urlBase), jsonPath, {
-        maxBytes: 4 * 1024 * 1024, minBytes: 0, fetchImpl: o.fetchImpl, timeoutMs: o.timeoutMs });
-      let pick = null;
-      try { pick = cftPick(JSON.parse(fs.readFileSync(jsonPath, "utf8")), platform); }
-      catch (e){ pick = null; }
-      if (!pick || !/^[\w.+-]{2,40}$/.test(pick.version))
-        throw new Error("в описании канала нет Chrome для " + platform);
-      log("браузер приложения: качаю Chrome for Testing " + pick.version + " (прямой zip)…");
-      const d = await downloadFile(pick.url, zipPath, {
-        maxBytes: o.maxBytes || DL_MAX_BYTES, minBytes: o.minBytes != null ? o.minBytes : DL_MIN_BYTES,
-        onProgress: onProgress, fetchImpl: o.fetchImpl, timeoutMs: o.timeoutMs });
-      log("браузер приложения: скачал " + Math.round(d.bytes / 1048576) + " МБ");
-      phase("unpack");
-      unzipTo(zipPath, tmpDir, log);
-      const exe0 = findChromeExe(tmpDir);
-      if (!exe0) throw new Error("в zip нет chrome.exe");
-      const exe = normalizeWinTree(tmpDir, exe0, []) || exe0;
-      phase("verify");
-      log("браузер приложения: проверяю приёмочным запуском…");
-      const okRun = await (probe || o.probe || probeBrowser)(exe, { log: log });
-      if (!okRun) throw new Error("скачанный Chrome не прошёл приёмочный запуск — попробуйте ещё раз");
-      const dst = path.join(dir, pick.version);
-      try { fs.rmSync(dst, { recursive: true, force: true }); } catch (e){}
-      fs.renameSync(tmpDir, dst);
-      const s = readState();
-      const prev = (s.current && s.current !== pick.version && hasVersion(s.current)) ? s.current : "";
-      writeState({ current: pick.version, previous: prev, currentAt: Date.now() });
-      prune();
-      log("браузер приложения: Chrome " + pick.version + " установлен в папку помощника" +
-          (prev ? " (прежний " + prev + " — запасной)" : ""));
-      return { version: pick.version, exe: exeOf(pick.version) };
-    } finally {
-      try { fs.unlinkSync(zipPath); } catch (e){}
-      try { fs.unlinkSync(jsonPath); } catch (e){}
-      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e){}
-    }
-  }
-
   // установка: дистрибутив → распаковка → приёмочный запуск → атомарная замена.
   // Прежняя версия остаётся запасной (на случай обновления при живом окне —
   // папки работающего Chrome на Windows не удалить, prune оставит её на потом).
   // onPhase — «download | unpack | verify» для настроек приложения.
-  // Windows: обычный Chrome — основной канал, как в 3.9–3.12 и как
-  // договорились: официальный MSI (msiexec /a, при отказе — свой 7z из архива
-  // приложения, MSI с 2025 года не отдаёт файлы административной установкой).
-  // Не вышел — Chrome for Testing: тот же официальный Chrome той же версии
-  // прямым zip (запасной канал). Linux — deb, как раньше
+  // Windows — официальный MSI, Linux — deb; канал один, запасных нет:
+  // только обычный Chrome с dl.google.com (договорённость, Chrome for
+  // Testing не используем)
   async function install(onProgress, onPhase, probe){
     if (!platform) throw new Error("для этой системы своего Chrome нет — остаются системные браузеры");
     const phase = function(p){ if (onPhase) onPhase(p); };
@@ -1241,7 +1122,7 @@ function createBrowserEnv(o){
     // чистим, чтобы каждая попытка начиналась с чистой папки
     try {
       for (const n of fs.readdirSync(dir)){
-        if (/^\.(unpack-|download\.|cft\.json|data\.tar|msiexec\.log)/.test(n))
+        if (/^\.(unpack-|download\.|data\.tar|msiexec\.log)/.test(n))
           try { fs.rmSync(path.join(dir, n), { recursive: true, force: true }); } catch (x){}
       }
     } catch (x){}
@@ -1281,19 +1162,6 @@ function createBrowserEnv(o){
       } finally {
         try { fs.unlinkSync(pkgPath); } catch (e){}
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e){}
-      }
-    }
-    if (osName === "win32"){
-      try {
-        return await installPackage();
-      } catch (e){
-        log("браузер приложения: официальный MSI не получился (" +
-            String(e && e.message || e).slice(0, 160) + ") — пробую Chrome for Testing", "warn");
-        try {
-          return await installCft(onProgress, onPhase, probe);
-        } catch (e2){
-          throw e;   // в ошибке показываем причину основного канала (MSI)
-        }
       }
     }
     return await installPackage();
@@ -3501,7 +3369,7 @@ module.exports = { createHelper: createHelper, parseArgs: parseArgs, parseOrigin
                    SOURCE_NAMES: SOURCE_NAMES, SITE_ORIGIN: SITE_ORIGIN, LATEST_URL: LATEST_URL, RELEASES_URL: RELEASES_URL,
                    LIB_FILES: LIB_FILES, UI_FILES: UI_FILES, uiAvailable: uiAvailable, uiFile: uiFile,
                    defaultBrowser: defaultBrowser, openAppWindow: openAppWindow, HELP: HELP,
-                   createBrowserEnv: createBrowserEnv, probeBrowser: probeBrowser, downloadFile: downloadFile, unzipTo: unzipTo,
+                   createBrowserEnv: createBrowserEnv, probeBrowser: probeBrowser, downloadFile: downloadFile,
                    chromePlatform: chromePlatform, chromePackageUrl: chromePackageUrl, debDataTar: debDataTar,
                    sevenZipExe: sevenZipExe,
                    archiveCandidates: archiveCandidates, normalizeWinTree: normalizeWinTree, findChromeExe: findChromeExe,

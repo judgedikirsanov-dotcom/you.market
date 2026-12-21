@@ -5,7 +5,7 @@
 //   1. без сети и браузера: версия, аргументы командной строки, папка данных,
 //      аргументы запуска браузера (фиксированный порт, без флагов автоматизации),
 //      внедряемый скрипт, проверка запроса /search, таблица источников,
-//      платформы и адреса Chrome for Testing, распаковка zip без зависимостей;
+//      платформы и адреса дистрибутивов dl.google.com;
 //   2. HTTP API без браузера: Host, CORS, тип тела, лимиты, очередь поисков,
 //      отмена, человеческая страница;
 //   3. настоящий обход: Chromium по CDP ходит по адресам источников, которые
@@ -598,7 +598,7 @@ async function browserTests(){
        "приёмочный запуск не-браузера — false, без падения");
 
     // ---- свой Chrome: e2e на поддельной сети ----
-    // Фейковая установка: настоящий бинарник лежит по пути Chrome for Testing,
+    // Фейковая установка: настоящий бинарник лежит по пути своей версии,
     // installed.json — как после приёмки. Помощник обязан взять его сам:
     // embedded по умолчанию, системные — фолбэк и ручной выбор
     console.log("свой Chrome: обход без окна");
@@ -1378,57 +1378,21 @@ async function embeddedTests(){
     let err = null; try { await nowhere.install(); } catch (e){ err = e.message; }
     ok(/своего Chrome нет/.test(err || ""), "установка без поддержки системы — понятная ошибка", err);
 
-    // windows: обычный Chrome (MSI) — основной канал, здесь его нет (404);
-    // полный цикл проходит запасной — Chrome for Testing (прямой zip)
-    const cftSrv = http.createServer(function(req, res){
-      if (req.url === "/cft.json"){
-        res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify({ channels: { Stable: {
-          version: "158.0.7410.0",
-          downloads: { chrome: [{ platform: "win64", url: "http://127.0.0.1:" + cftSrv.address().port + "/chrome-cft.zip" }] } } } }));
-      } else if (req.url === "/chrome-cft.zip"){
-        fs.createReadStream(path.join(__dirname, "chrome-cft.zip")).pipe(res);
-      } else { res.statusCode = 404; res.end("нет такого файла"); }
-    });
-    await new Promise((r) => cftSrv.listen(0, "127.0.0.1", r));
-    const cftBase = "http://127.0.0.1:" + cftSrv.address().port;
-    const cftLogs = [];
-    const cftEnv = H.createBrowserEnv({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-cft-")),
-                                       os: "win32", arch: "x64", log: (m) => cftLogs.push(m),
-                                       urlBase: cftBase, minBytes: 0, maxBytes: 1024 * 1024 });
-    eq(cftEnv.status().platform, "win64", "окружение win64 — канал Chrome for Testing");
-    const cftPhases = [];
-    let cftProbe = "";
-    const r3 = await cftEnv.install(null, (p) => cftPhases.push(p),
-                                    async (exe) => { cftProbe = exe; return fs.existsSync(exe); });
-    ok(/Google[\\\/]Chrome[\\\/]Application[\\\/]chrome\.exe$/i.test(r3.exe) && fs.existsSync(r3.exe),
-       "Chrome for Testing: zip распакован, браузер на месте", r3.exe);
-    eq(r3.version, "158.0.7410.0", "Chrome for Testing: версия — из описания канала");
-    eq(cftEnv.status().current, "158.0.7410.0", "Chrome for Testing: версия стала текущей");
-    ok(cftPhases.length >= 3 && cftPhases[0] === "download" && cftPhases.indexOf("unpack") > 0 &&
-       cftPhases.indexOf("verify") > cftPhases.indexOf("unpack"),
-       "Chrome for Testing: фазы по порядку", json(cftPhases));
-    ok(/\.unpack-/.test(cftProbe), "Chrome for Testing: приёмка — до атомарного переименования", cftProbe);
-    ok(cftLogs.some((s) => s.indexOf("Chrome for Testing") >= 0 && s.indexOf("прямой zip") >= 0),
-       "Chrome for Testing: журнал называет канал", json(cftLogs.slice(0, 3)));
-    ok(cftLogs.some((s) => s.indexOf("установлен в папку помощника") >= 0), "Chrome for Testing: журнал называет итог");
-    ok(cftLogs.some((s) => s.indexOf("официальный MSI не получился") >= 0 && s.indexOf("пробую Chrome for Testing") >= 0),
-       "MSI пробовался первым (404) — журнал назвал откат на Chrome for Testing", json(cftLogs.slice(0, 2)));
-    ok(fs.existsSync(path.join(cftEnv.dir, r3.version, "Google", "Chrome", "Application", "locales", "ru.pak")),
-       "Chrome for Testing: подкаталоги zip переехали вместе с браузером");
-    ok(noJunk(cftEnv), "Chrome for Testing: служебных файлов не осталось", json(fs.readdirSync(cftEnv.dir)));
-    // оба канала недоступны (MSI и Chrome for Testing): честная ошибка, папка чистая
+    // windows: канал один — официальный MSI с dl.google.com; запасных каналов
+    // нет: Chrome for Testing не используем по договорённости (ни основным,
+    // ни запасным). Дистрибутив недоступен — установка падает честно, папка
+    // чистая, и в журнале нет ни слова про «для тестирования»
     const badLogs = [];
-    const cftBad = H.createBrowserEnv({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-cftbad-")),
+    const msiBad = H.createBrowserEnv({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "fs-helper-msibad-")),
                                         os: "win32", arch: "x64", log: (m) => badLogs.push(m),
                                         urlBase: "http://127.0.0.1:1", minBytes: 0, maxBytes: 1024 * 1024 });
-    let err3 = null; try { await cftBad.install(null, null, async () => true); } catch (e){ err3 = e.message || String(e); }
-    ok(!!err3, "канал недоступен и запасной не спас — установка не удалась честно", err3);
-    ok(badLogs.some((s) => s.indexOf("официальный MSI не получился") >= 0 && s.indexOf("пробую Chrome for Testing") >= 0),
-       "журнал: основной MSI и откат на Chrome for Testing названы", json(badLogs));
-    ok(!fs.existsSync(cftBad.dir) || noJunk(cftBad),
-       "после неудачи служебных файлов нет (могла не создаться и папка)", cftBad.dir);
-    cftSrv.close();
+    let err3 = null; try { await msiBad.install(null, null, async () => true); } catch (e){ err3 = e.message || String(e); }
+    ok(!!err3, "MSI недоступен — установка не удалась честно (запасного канала нет)", err3);
+    ok(badLogs.some((s) => s.indexOf("MSI") >= 0), "журнал называет канал — официальный MSI", json(badLogs.slice(0, 2)));
+    ok(badLogs.every((s) => s.indexOf("Chrome for Testing") < 0 && s.toLowerCase().indexOf("for testing") < 0),
+       "в журнале нет ни слова про Chrome for Testing", json(badLogs));
+    ok(!fs.existsSync(msiBad.dir) || noJunk(msiBad),
+       "после неудачи служебных файлов нет (могла не создаться и папка)", msiBad.dir);
 
     // linux: полный цикл установки через deb
     const env = H.createBrowserEnv({ dataDir: dataDir, os: "linux", arch: "x64", log: say,

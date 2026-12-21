@@ -136,9 +136,17 @@ pub fn launch_browser_sync(
     let mut no_sandbox = false;
     for attempt in 1..=3u32 {
         let port = free_port();
-        std::fs::create_dir_all(profile).map_err(|e| format!("профиль {}: {}", profile.display(), e))?;
+        // повторная попытка — с чистым профилем: предыдущий запуск мог умереть
+        // посреди инициализации и оставить.SingletonLock, из-за которого Chrome
+        // выйдет молча. Первая попытка хранит профиль как есть (сессии обхода)
+        let profile = if attempt == 1 {
+            profile.to_path_buf()
+        } else {
+            profile.join(format!(".retry{}", attempt))
+        };
+        std::fs::create_dir_all(&profile).map_err(|e| format!("профиль {}: {}", profile.display(), e))?;
         let args = {
-            let mut a = browser_args(port, profile, headless, extra);
+            let mut a = browser_args(port, &profile, headless, extra);
             if no_sandbox {
                 a.retain(|x| x != "--no-sandbox");
                 a.push("--no-sandbox".into());
@@ -146,13 +154,38 @@ pub fn launch_browser_sync(
             a
         };
         let mut cmd = Command::new(&info.path);
-        cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::piped());
+        cmd.args(&args);
+        // stderr — не пайп: его никто не читает, и Chrome, забив буфер 64 КБ
+        // (dbus-шум в контейнерах), блокируется на записи и не открывает порт.
+        // FS_DEBUG_LAUNCH=1 — stderr в файл рядом с профилем: видно, что Chrome говорил
+        let debug = std::env::var_os("FS_DEBUG_LAUNCH").is_some();
+        if debug {
+            let err_path = profile.join("chrome-stderr.log");
+            if let Ok(f) = std::fs::File::create(&err_path) {
+                // enable-logging: Chrome печатает разобранную командную строку
+                cmd.arg("--enable-logging=stderr").arg("--v=0").stderr(Stdio::from(f));
+            } else {
+                cmd.stderr(Stdio::null());
+            }
+            cmd.stdout(Stdio::null());
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        // свой Chrome самодостаточен: чужой LD_LIBRARY_PATH/LD_PRELOAD (cargo,
+        // пользовательские окружения) подсовывает браузеру несовместимые
+        // библиотеки — вплоть до падения на инициализации ozone/X11
+        cmd.env_remove("LD_LIBRARY_PATH").env_remove("LD_PRELOAD");
         let mut proc = cmd.spawn().map_err(|e| format!("не удалось запустить {}: {}", info.path.display(), e))?;
+        if debug {
+            eprintln!("[launch] порт {}, профиль {}, аргументы: {:?}", port, profile.display(), args);
+        }
         // ждём порт отладки (20 с)
         let t0 = Instant::now();
         let mut ws_url = None;
+        let mut died: Option<std::process::ExitStatus> = None;
         while t0.elapsed() < Duration::from_secs(20) {
-            if proc.try_wait().map(|w| w.is_some()).unwrap_or(true) {
+            if let Ok(Some(status)) = proc.try_wait() {
+                died = Some(status);
                 break;
             }
             if let Ok(url) = devtools_ws(port) {
@@ -160,6 +193,10 @@ pub fn launch_browser_sync(
                 break;
             }
             std::thread::sleep(Duration::from_millis(120));
+        }
+        if debug && ws_url.is_none() {
+            eprintln!("[launch] не дождались порт за 20 с; процесс умер: {:?}; слушатели порта: {:?}",
+                      died, port_listeners(port));
         }
         let ws_url = match ws_url {
             Some(u) => u,
@@ -182,15 +219,49 @@ pub fn launch_browser_sync(
     Err("браузер не запустился за три попытки".into())
 }
 
+/// Кто слушает порт (для отладки запуска): чтение /proc/net/tcp.
+fn port_listeners(port: u16) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(text) = std::fs::read_to_string("/proc/net/tcp") else { return out };
+    let want = format!("{:04X}", port);
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() > 3 {
+            let local = cols[1].split(':').next_back().unwrap_or("");
+            if local == want {
+                out.push(format!("state={}", cols[3]));
+            }
+        }
+    }
+    out
+}
+
 /// Адрес WebSocket браузера: GET /json/version → webSocketDebuggerUrl.
+/// Читаем до появления адреса в ответе — Chrome держит keep-alive и EOF
+/// может не прийти вовсе (read_to_string висел бы до таймаута).
 fn devtools_ws(port: u16) -> Result<String, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    stream.set_read_timeout(Some(Duration::from_millis(400))).ok();
     let req = format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", port);
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    let mut buf = String::new();
-    stream.read_to_string(&mut buf).map_err(|e| e.to_string())?;
-    let body = buf.split("\r\n\r\n").nth(1).ok_or("нет тела ответа")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) => break,   // EOF — ответ целиком
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                   || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if std::str::from_utf8(&buf).map(|s| s.contains("webSocketDebuggerUrl")).unwrap_or(false) {
+            break;
+        }
+        if Instant::now() > deadline { break; }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let body = text.split("\r\n\r\n").nth(1).ok_or("нет тела ответа")?;
     let v: Value = serde_json::from_str(body.trim()).map_err(|e| e.to_string())?;
     v.get("webSocketDebuggerUrl").and_then(|u| u.as_str()).map(|s| s.to_string()).ok_or_else(|| "нет webSocketDebuggerUrl".into())
 }
@@ -212,6 +283,9 @@ impl Cdp {
         let stream = std::net::TcpStream::connect((host.as_str(), port))
             .map_err(|e| format!("не удалось подключиться к браузеру по отладочному каналу: {}", e))?;
         stream.set_nodelay(true).ok();
+        // рукопожатие — с таймаутом: без него зависший браузер подвесит и нас
+        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
         let (ws, _resp) = tungstenite::client(req, stream)
             .map_err(|e| format!("не удалось подключиться к браузеру по отладочному каналу: {}", e))?;
         Ok(Cdp { ws: Mutex::new(ws), next_id: AtomicU64::new(1), hooks: Mutex::new(vec![]) })

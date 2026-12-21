@@ -156,6 +156,23 @@ jobs:
             cp apps/helper-rs/target/release/you-market-helper helper-dist/
             strip helper-dist/you-market-helper || true
           fi
+      # живая установка обычного Chrome конвейером помощника (Rust): Windows —
+      # настоящий MSI с dl.google.com через msiexec /a, Linux — deb. Это
+      # единственный живой тест MSI-пути до выпуска: 4.0.0 провалился у
+      # пользователя именно здесь
+      - name: Живая установка обычного Chrome (Rust-конвейер)
+        shell: bash
+        run: |
+          set -o pipefail
+          FS_REAL_INSTALL=1 cargo test --release real_install --manifest-path apps/helper-rs/Cargo.toml 2>&1 | tee rust-install.log
+      - name: Журнал живой установки — артефактом
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-install-${{ matrix.name }}
+          path: rust-install.log
+          if-no-files-found: warn
+          retention-days: 7
       # упаковать как ждёт make_release_dist: web/ + лицензии + build-info + бинарник
       # (исполняемый файл последним, режим 0755 — проверяется при чтении архива)
       - name: "Упаковать архив помощника (web/ + бинарник)"
