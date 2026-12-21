@@ -245,7 +245,10 @@ impl Env {
     }
 
     /// Административная распаковка: msiexec /a <msi> /qn TARGETDIR=<папка>\.
-    /// Достаёт файлы без установки в систему; журнал — в .msiexec.log рядом.
+    /// Достаёт файлы без установки в систему. Штатная попытка, не приговор:
+    /// MSI Google Chrome с 2025 года файлы через /a не отдаёт (просто копирует
+    /// сам MSI) — как в helper.js, неудача лишь пишет в журнал и передаёт
+    /// эстафету своему разбору (peel_msi), не прерывая установку.
     fn msiexec_admin(&self, file: &Path, staging: &Path, log: &Log) -> Result<(), String> {
         if !cfg!(target_os = "windows") {
             return Ok(());   // вне Windows своего msiexec нет — сразу свой разбор
@@ -260,7 +263,10 @@ impl Env {
             .spawn();
         let mut child = match child {
             Ok(c) => c,
-            Err(e) => return Err(format!("msiexec не запустился: {}", e)),
+            Err(e) => {
+                log.warn(&format!("браузер приложения: msiexec не запустился ({}) — вскрываю MSI сами", e));
+                return Ok(());
+            }
         };
         let started = Instant::now();
         let mut said = String::new();
@@ -280,7 +286,10 @@ impl Env {
                     }
                     std::thread::sleep(Duration::from_millis(500));
                 }
-                Err(e) => return Err(format!("msiexec: {}", e)),
+                Err(e) => {
+                    said = format!("msiexec: {}", e);
+                    break;
+                }
             }
         }
         if !said.is_empty() {
@@ -288,16 +297,24 @@ impl Env {
                 .lines().filter(|s| !s.trim().is_empty()).rev().take(3).collect::<Vec<_>>()
                 .into_iter().rev().collect::<Vec<_>>().join(" | ");
             if !tail.is_empty() { said += &format!("; журнал msiexec: {}", tail); }
-            return Err(said);
+            log.warn(&format!("браузер приложения: {} — вскрываю MSI сами", said));
+        } else {
+            let _ = std::fs::remove_file(&msi_log);
         }
-        let _ = std::fs::remove_file(&msi_log);
         Ok(())
     }
 
-    /// Свой разбор MSI без внешних программ: потоки Compound File Binary
-    /// выгружаются как файлы, кандидаты (cab/7z/zip/крупные без расширения)
-    /// вскрываются своими декодерами — до пяти кругов, как в helper.js.
+    /// Свой разбор MSI — как «луковичный» цикл в helper.js: потоки Compound
+    /// File Binary выгружаются как файлы (cfb), затем кандидаты (cab/7z/zip,
+    /// крупные без расширения, SFX-PE) вскрываются — 7z, если найден (PATH,
+    /// рядом с программой, папка данных; он умеет то, что сам MSI не отдаёт:
+    /// payload updater'а — это PE с вложенными архивами), иначе своими
+    /// декодерами (cab/sevenz-rust/zip). До пяти кругов, до появления chrome.exe.
     fn peel_msi(&self, staging: &Path, log: &Log) -> Result<(), String> {
+        let sz = seven_zip_exe(&self.dir);
+        if sz.is_none() {
+            log.warn("браузер приложения: 7z не найден (PATH, рядом с программой) — вложенные архивы вскрываю своими декодерами");
+        }
         let msis = dump_msi_streams(staging, log)?;
         let mut tried: HashSet<PathBuf> = HashSet::new();
         tried.extend(msis);   // потоки этих MSI уже выгружены — вскрывать сами MSI больше не нужно
@@ -309,7 +326,11 @@ impl Env {
             for (i, f) in fresh.iter().enumerate() {
                 tried.insert(f.clone());
                 let out = staging.join(format!("x{}_{}", round, i));
-                if let Err(e) = peel_archive(f, &out) {
+                let peel = match &sz {
+                    Some(z) => peel_with_7z(z, f, &out),
+                    None => peel_archive(f, &out),
+                };
+                if let Err(e) = peel {
                     let _ = std::fs::remove_dir_all(&out);
                     log.warn(&format!("браузер приложения: {} не вскрылся ({})",
                                       f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), e));
@@ -318,6 +339,63 @@ impl Env {
             if find_chrome_exe(staging).is_some() { return Ok(()); }
         }
         Err(format!("свой разбор вскрыл MSI, но chrome.exe не нашёл ({})", tree_list(staging)))
+    }
+}
+
+/// 7z рядом с программой, в папке данных или в PATH — как sevenZipExe() в
+/// helper.js; FS_SEVENZ задаёт путь явно (проверки, разбор сбоев).
+fn seven_zip_exe(data_dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("FS_SEVENZ") {
+        let p = PathBuf::from(p);
+        if p.is_file() { return Some(p); }
+    }
+    let name = if cfg!(target_os = "windows") { "7z.exe" } else { "7z" };
+    if let Some(p) = which(name) { return Some(p); }
+    if cfg!(not(target_os = "windows")) {
+        if let Some(p) = which("7zz") { return Some(p); }
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() { dirs.push(d.to_path_buf()); }
+    }
+    dirs.push(data_dir.to_path_buf());
+    for d in dirs {
+        let p = d.join(name);
+        if p.is_file() { return Some(p); }
+    }
+    None
+}
+
+/// Вскрыть кандидат 7z в короткую папку (7z умеет и PE с вложенными
+/// архивами, и MSI-контейнер — то, что не даёт ни msiexec /a, ни сырой
+/// поиск сигнатур). Таймаут — как в helper.js, до десяти минут.
+fn peel_with_7z(z: &Path, file: &Path, out: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new(z)
+        .args(["x", "-y", &format!("-o{}", out.display())])
+        .arg(file)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("7z не запустился: {}", e))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!("7z закончил с кодом {}", status.code().unwrap_or(-1)));
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                if started.elapsed() > Duration::from_secs(EXTRACT_SECS) {
+                    let _ = child.kill();
+                    return Err("7z не ответил за 10 минут".into());
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
     }
 }
 
@@ -883,9 +961,10 @@ mod tests {
     }
 
     /// Настоящий MSI обычного Chrome (dl.google.com): MSI вскрывается как
-    /// контейнер, крупные потоки выгружаются как кандидаты; если в payload
-    /// нет знакомых архивов — свой разбор падает честно, без паники.
-    /// Запуск: FS_CHROME_MSI=/путь/chrome.msi cargo test msi_real
+    /// контейнер, крупные потоки выгружаются как кандидаты, дальше — луковица:
+    /// с 7z (FS_SEVENZ) доходит до chrome.exe (Chrome-bin/<версия>), без 7z
+    /// свой разбор падает честно, без паники.
+    /// Запуск: FS_CHROME_MSI=/путь/chrome.msi [FS_SEVENZ=/путь/7zz] cargo test msi_real
     #[test]
     fn msi_real_container() {
         let Ok(msi) = std::env::var("FS_CHROME_MSI") else { return };
@@ -898,15 +977,23 @@ mod tests {
         std::fs::copy(&msi, &copy_to).unwrap();
         let log = Log::new(dir.path(), true);
         eprintln!("[msi_real] MSI: {} ({})", msi, file_size(&Path::new(&msi)));
-        dump_msi_streams(&staging, &log).unwrap();
-        let bins = archive_candidates(&staging, &HashSet::new());
-        eprintln!("[msi_real] выгружено потоков-кандидатов: {} → {}",
-                  bins.len(), bins.iter().map(|b| file_name_str(b)).collect::<Vec<_>>().join(", "));
-        assert!(!bins.is_empty(), "крупные потоки MSI выгружены как кандидаты");
         let peel = e.peel_msi(&staging, &log);
-        eprintln!("[msi_real] свой разбор: {}", match &peel { Ok(()) => "нашёл chrome.exe".into(), Err(m) => format!("честная ошибка: {}", m) });
-        assert!(find_chrome_exe(&staging).is_some() || peel.is_err(),
-                "свой разбор не повис и не паниковал");
+        match &peel {
+            Ok(()) => {
+                let exe = find_chrome_exe(&staging).expect("peel вернул Ok — chrome.exe на месте");
+                let ver = dir_version(exe.parent().unwrap())
+                    .or_else(|| stage_version(&staging)).unwrap_or_default();
+                eprintln!("[msi_real] луковица дошла до chrome.exe, версия {}", ver);
+                if std::env::var_os("FS_SEVENZ").is_some() {
+                    assert!(version_re().is_match(&ver), "с 7z версия извлекается, а не {}", ver);
+                }
+            }
+            Err(m) => {
+                eprintln!("[msi_real] честная ошибка: {}", m);
+                assert!(std::env::var_os("FS_SEVENZ").is_none(),
+                        "с 7z луковица обязана дойти до chrome.exe, а не: {}", m);
+            }
+        }
     }
 }
 

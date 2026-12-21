@@ -165,6 +165,16 @@ jobs:
         run: |
           set -o pipefail
           FS_REAL_INSTALL=1 cargo test --release real_install --manifest-path apps/helper-rs/Cargo.toml 2>&1 | tee rust-install.log
+      - name: Причина падения живой установки — в сводке шага
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo '### живая установка (Rust): хвост журнала'
+            echo '```'
+            tail -n 40 rust-install.log 2>/dev/null || echo 'журнала нет'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Журнал живой установки — артефактом
         if: always()
         uses: actions/upload-artifact@v7
